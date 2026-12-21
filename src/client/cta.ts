@@ -1,0 +1,235 @@
+/**
+ * Single Primary CTA resolver (`resolveTaskCta`) implementing the v0.1.1
+ * "One Solid CTA per Screen" guardrail across `agent`, `human`, and `relay` tasks.
+ */
+import { requiresPermissionConfirmation } from '../core/handover.ts'
+import { resolveReviewReceipt } from '../core/review-receipt.ts'
+import type { TaskPermission, TaskRecord } from '../core/types.ts'
+
+export type TaskCtaAction =
+  | 'completed'
+  | 'approve_draft'
+  | 'confirm_permission'
+  | 'complete_human'
+  | 'complete_human_baton'
+  | 'dispatch_next_baton'
+  | 'verify_session'
+  | 'approve_review'
+  | 'open_session'
+  | 'dispatch'
+
+export type TaskCtaIcon = 'check' | 'play' | 'chat' | 'shield'
+
+export interface TaskCtaDescriptor {
+  action: TaskCtaAction
+  labelZh: string
+  labelEn: string
+  kbd?: 'A' | 'D'
+  icon: TaskCtaIcon
+  disabled: boolean
+  /** True when code changes exist and human hasn't inspected session or adversarial review yet. */
+  earnedVerifyPending?: boolean
+}
+
+export interface ResolveTaskCtaOptions {
+  sessionDefaultPermission?: TaskPermission
+  sessionViewed?: boolean
+  reviewerPassed?: boolean
+}
+
+export function resolveTaskCta(
+  task: Pick<
+    TaskRecord,
+    | 'id'
+    | 'title'
+    | 'phase'
+    | 'subPhase'
+    | 'taskKind'
+    | 'permission'
+    | 'handover'
+    | 'permissionConfirmedAt'
+    | 'worktreePath'
+    | 'refs'
+    | 'subgoals'
+    | 'subgoalRollup'
+    | 'planRevision'
+    | 'executions'
+    | 'conversations'
+    | 'blockedReason'
+    | 'nextAction'
+  >,
+  options: ResolveTaskCtaOptions = {},
+): TaskCtaDescriptor {
+  const kind = task.taskKind ?? 'agent'
+
+  if (task.phase === 'closed') {
+    return {
+      action: 'completed',
+      labelZh: '已完成',
+      labelEn: 'Completed',
+      icon: 'check',
+      disabled: true,
+    }
+  }
+
+  if (task.phase === 'todo' && task.subPhase === 'draft') {
+    return {
+      action: 'approve_draft',
+      labelZh: '审校通过',
+      labelEn: 'Approve',
+      kbd: 'A',
+      icon: 'check',
+      disabled: false,
+    }
+  }
+
+  if (
+    task.subPhase === 'permission_pending' ||
+    requiresPermissionConfirmation(task, options.sessionDefaultPermission ?? 'read-only')
+  ) {
+    return {
+      action: 'confirm_permission',
+      labelZh: '确认提权并继续',
+      labelEn: 'Confirm Permission',
+      icon: 'shield',
+      disabled: false,
+    }
+  }
+
+  if (kind === 'human') {
+    return {
+      action: 'complete_human',
+      labelZh: '我已完成此事',
+      labelEn: 'Mark Done',
+      icon: 'check',
+      disabled: false,
+    }
+  }
+
+  const receipt = resolveReviewReceipt(task)
+  const hasCodeChanges = Boolean(receipt?.hasCodeChanges)
+  const reviewerHasPass = Boolean(
+    options.reviewerPassed ||
+      task.conversations.some((c) => c.role === 'reviewer' && Boolean(c.summary?.trim())),
+  )
+  const needsCodeVerify =
+    task.phase === 'needs_you' &&
+    task.subPhase === 'review' &&
+    hasCodeChanges &&
+    !options.sessionViewed &&
+    !reviewerHasPass
+
+  if (kind === 'relay') {
+    const sortedSubgoals = [...task.subgoals].sort((a, b) => a.sortOrder - b.sortOrder)
+    const nextOpen = sortedSubgoals.find((s) => s.status === 'open' || s.status === 'in_progress')
+
+    if (
+      (task.phase === 'needs_you' && task.subPhase === 'human_turn') ||
+      (nextOpen && (nextOpen.assignee ?? 'agent') === 'human' && task.phase !== 'active')
+    ) {
+      return {
+        action: 'complete_human_baton',
+        labelZh: '完成本棒，交 AI',
+        labelEn: 'Finish Baton → AI',
+        icon: 'check',
+        disabled: false,
+      }
+    }
+
+    if (nextOpen && (nextOpen.assignee ?? 'agent') === 'agent' && task.phase !== 'active' && task.phase !== 'needs_you') {
+      return {
+        action: 'dispatch_next_baton',
+        labelZh: '启动下一棒 Agent',
+        labelEn: 'Start Next AI',
+        kbd: 'D',
+        icon: 'play',
+        disabled: false,
+      }
+    }
+
+    if (task.phase === 'needs_you' && task.subPhase === 'review') {
+      if (needsCodeVerify) {
+        return {
+          action: 'verify_session',
+          labelZh: '打开会话核验',
+          labelEn: 'Verify Session',
+          kbd: 'D',
+          icon: 'chat',
+          disabled: false,
+          earnedVerifyPending: true,
+        }
+      }
+      return {
+        action: 'approve_review',
+        labelZh: '验收通过',
+        labelEn: 'Approve',
+        kbd: 'A',
+        icon: 'check',
+        disabled: false,
+      }
+    }
+
+    if (task.phase === 'active') {
+      return {
+        action: 'open_session',
+        labelZh: '打开当前棒会话',
+        labelEn: 'Open Baton Chat',
+        kbd: 'D',
+        icon: 'chat',
+        disabled: false,
+      }
+    }
+
+    return {
+      action: 'dispatch_next_baton',
+      labelZh: '启动下一棒 Agent',
+      labelEn: 'Start Next AI',
+      kbd: 'D',
+      icon: 'play',
+      disabled: false,
+    }
+  }
+
+  // Pure Agent task
+  if (task.phase === 'needs_you' && task.subPhase === 'review') {
+    if (needsCodeVerify) {
+      return {
+        action: 'verify_session',
+        labelZh: '打开会话核验',
+        labelEn: 'Verify Session',
+        kbd: 'D',
+        icon: 'chat',
+        disabled: false,
+        earnedVerifyPending: true,
+      }
+    }
+    return {
+      action: 'approve_review',
+      labelZh: '验收通过',
+      labelEn: 'Approve',
+      kbd: 'A',
+      icon: 'check',
+      disabled: false,
+    }
+  }
+
+  if (task.phase === 'active') {
+    return {
+      action: 'open_session',
+      labelZh: '打开运行会话',
+      labelEn: 'Open Session',
+      kbd: 'D',
+      icon: 'chat',
+      disabled: false,
+    }
+  }
+
+  return {
+    action: 'dispatch',
+    labelZh: '派发到 Agent',
+    labelEn: 'Dispatch Agent',
+    kbd: 'D',
+    icon: 'play',
+    disabled: false,
+  }
+}

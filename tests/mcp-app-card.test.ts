@@ -70,13 +70,34 @@ describe('MCP App interactive card, board_create UI attachment, and cross-proces
 
     try {
       const listed = await client.listTools()
-      expect(listed.tools).toHaveLength(15)
+      const modelVisible = listed.tools.filter((t) => {
+        const vis = (t._meta as { ui?: { visibility?: string[] } } | undefined)?.ui?.visibility
+        return !vis || vis.includes('model')
+      })
+      const appOnly = listed.tools.filter((t) => {
+        const vis = (t._meta as { ui?: { visibility?: string[] } } | undefined)?.ui?.visibility
+        return Array.isArray(vis) && vis.length === 1 && vis[0] === 'app'
+      })
+      expect(modelVisible).toHaveLength(15)
+      expect(appOnly).toHaveLength(4)
 
       for (const name of ['board_create', 'board_get', 'board_card', 'board_list']) {
         const def = listed.tools.find((t) => t.name === name)
         expect((def?._meta as { ui?: { resourceUri?: string } } | undefined)?.ui?.resourceUri).toBe(
           MCP_APP_CARD_URI,
         )
+      }
+      for (const appName of [
+        'board_app_approve_draft',
+        'board_app_approve_and_dispatch',
+        'board_app_confirm_permission',
+        'board_app_save_user_notes',
+      ]) {
+        const def = listed.tools.find((t) => t.name === appName)
+        expect((def?._meta as { ui?: { resourceUri?: string; visibility?: string[] } } | undefined)?.ui).toEqual({
+          resourceUri: MCP_APP_CARD_URI,
+          visibility: ['app'],
+        })
       }
 
       const created = await client.callTool({
@@ -124,11 +145,14 @@ describe('MCP App interactive card, board_create UI attachment, and cross-proces
 
       const taskId = structured.task.id
 
-      // Human gate MUST remain enforced over MCP (explicit ready, backlog, or implicit todo)
+      // Human gate MUST remain enforced over MCP across ALL target phases (ready, backlog, todo, active, needs_you, closed)
       for (const badArgs of [
         { taskId, action: 'phase', phase: 'todo', subPhase: 'ready' },
         { taskId, action: 'phase', phase: 'todo', subPhase: 'backlog' },
         { taskId, action: 'phase', phase: 'todo' },
+        { taskId, action: 'phase', phase: 'active' },
+        { taskId, action: 'phase', phase: 'needs_you', subPhase: 'review' },
+        { taskId, action: 'phase', phase: 'closed', subPhase: 'done' },
       ]) {
         const denied = await client.callTool({ name: 'board_transition', arguments: badArgs })
         expect(denied.isError).toBe(true)
@@ -158,11 +182,42 @@ describe('MCP App interactive card, board_create UI attachment, and cross-proces
       const sgStructured = sgUpdated.structuredContent as { task: { subgoalRollup: { done: number } } }
       expect(sgStructured.task.subgoalRollup.done).toBe(1)
 
-      // Verify no new DB migration was added (stays at v5, uses board_meta KV)
+      // Verify DB migration is at v6 (0006_task_kind_and_step_inspector)
       const maxMig = db.db
         .prepare('SELECT MAX(version) as v FROM schema_migrations')
         .get() as { v: number }
-      expect(maxMig.v).toBe(5)
+      expect(maxMig.v).toBe(6)
+
+      // Verify visibility:["app"] direct card actions: userNotes save, approve_draft, approve_and_dispatch, confirm_permission
+      const notesRes = await client.callTool({
+        name: 'board_app_save_user_notes',
+        arguments: { taskId, userNotes: 'Direct card note edit.' },
+      })
+      expect(notesRes.isError).not.toBe(true)
+      expect((notesRes.structuredContent as { task: { userNotes: string } }).task.userNotes).toBe('Direct card note edit.')
+
+      const approvedRes = await client.callTool({
+        name: 'board_app_approve_draft',
+        arguments: { taskId },
+      })
+      expect(approvedRes.isError).not.toBe(true)
+      expect((approvedRes.structuredContent as { task: { subPhase: string } }).task.subPhase).toBe('ready')
+
+      const permDraft = await client.callTool({
+        name: 'board_create',
+        arguments: {
+          title: 'Elevated Card',
+          workspaceId: 'ws-card',
+          permission: 'danger-full-access',
+        },
+      })
+      const permTaskId = (permDraft.structuredContent as { task: { id: string } }).task.id
+      const confPermRes = await client.callTool({
+        name: 'board_app_confirm_permission',
+        arguments: { taskId: permTaskId },
+      })
+      expect(confPermRes.isError).not.toBe(true)
+      expect((confPermRes.structuredContent as { task: { permissionConfirmedAt?: number } }).task.permissionConfirmedAt).toBeTruthy()
     } finally {
       await client.close()
       await mcpServer.close()
@@ -329,5 +384,233 @@ describe('MCP App interactive card, board_create UI attachment, and cross-proces
     expect(skillMd).toContain('focusInBoard')
     expect(skillMd).toContain('?taskId=')
     expect(skillMd).toContain('审校通过 → Ready')
+  })
+
+  it('auto-confirms elevated permissions inside board_app_approve_and_dispatch and board_app_approve_draft without confirmation-required errors', async () => {
+    const paths = resolveHostPaths({ dbPath, geminiConfigDir, antigravityDataDir: agyDataDir })
+    const db = new BoardDatabase(paths.dbPath)
+    const launches: Array<{ projectId?: string; prompt: string }> = []
+    const service = new BoardService(db, paths, {
+      sessionDefaultPermission: 'read-only',
+      agentBridge: {
+        async startConversation(req) {
+          launches.push({ projectId: req.projectId, prompt: req.prompt })
+          return { conversationId: `conv-elev-${launches.length}`, raw: {} }
+        },
+        async sendMessage(req) {
+          return { conversationId: req.conversationId, raw: {} }
+        },
+        async getConversationMetadata(id) {
+          return { conversationId: id }
+        },
+        async jumpToConversation(id) {
+          return { ok: true, method: 'cdp', conversationId: id }
+        },
+      },
+    })
+    const mcpServer = createBoardMcpServer(service)
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+    const client = new Client({ name: 'test-card-elevated-app', version: '1.0.0' })
+    await Promise.all([mcpServer.connect(serverTransport), client.connect(clientTransport)])
+
+    try {
+      const wsWriteDraft = await client.callTool({
+        name: 'board_create',
+        arguments: {
+          title: 'Workspace Write Draft',
+          workspaceId: 'ws-card',
+          permission: 'workspace-write',
+          prompt: 'Modify codebase cleanly.',
+        },
+      })
+      const wsWriteId = (wsWriteDraft.structuredContent as { task: { id: string } }).task.id
+
+      const approveAndRunRes = await client.callTool({
+        name: 'board_app_approve_and_dispatch',
+        arguments: { taskId: wsWriteId },
+      })
+      expect(approveAndRunRes.isError).not.toBe(true)
+      const ranTask = (
+        approveAndRunRes.structuredContent as {
+          task: { phase: string; subPhase: string; permissionConfirmedAt?: number }
+        }
+      ).task
+      expect(ranTask.phase).toBe('active')
+      expect(ranTask.subPhase).toBe('running')
+      expect(ranTask.permissionConfirmedAt).toBeTruthy()
+      expect(launches).toHaveLength(1)
+
+      const fullAccessDraft = await client.callTool({
+        name: 'board_create',
+        arguments: {
+          title: 'Full Access Draft',
+          workspaceId: 'ws-card',
+          permission: 'danger-full-access',
+          prompt: 'Run system checks.',
+        },
+      })
+      const fullId = (fullAccessDraft.structuredContent as { task: { id: string } }).task.id
+      const approveFullRes = await client.callTool({
+        name: 'board_app_approve_draft',
+        arguments: { taskId: fullId },
+      })
+      expect(approveFullRes.isError).not.toBe(true)
+      const fullReady = (
+        approveFullRes.structuredContent as {
+          task: { phase: string; subPhase: string; permissionConfirmedAt?: number }
+        }
+      ).task
+      expect(fullReady.phase).toBe('todo')
+      expect(fullReady.subPhase).toBe('ready')
+      expect(fullReady.permissionConfirmedAt).toBeTruthy()
+    } finally {
+      await client.close()
+      await mcpServer.close()
+      db.close()
+    }
+  })
+
+  it('infers taskKind=human & humanSubKind=reminder on reminder creation, strips [Reminder]/[TODO] prefixes, and emits non-blocking warnings', async () => {
+    const paths = resolveHostPaths({ dbPath, geminiConfigDir, antigravityDataDir: agyDataDir })
+    const db = new BoardDatabase(paths.dbPath)
+    const service = new BoardService(db, paths)
+    const mcpServer = createBoardMcpServer(service)
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+    const client = new Client({ name: 'test-cold-start-client', version: '1.0.0' })
+
+    await Promise.all([mcpServer.connect(serverTransport), client.connect(clientTransport)])
+
+    try {
+      // 1. reminderAt without taskKind + [Reminder] prefix + <20 char description + missing nextAction
+      const res1 = await client.callTool({
+        name: 'board_create',
+        arguments: {
+          title: '[Reminder] Check XRD Slot',
+          description: 'Too brief',
+          reminderAt: Date.now() + 3600_000,
+        },
+      })
+      expect(res1.isError).not.toBe(true)
+      const json1 = JSON.parse((res1.content as Array<{ text: string }>)[0].text) as {
+        ok: boolean
+        task: { title: string; taskKind: string; humanSubKind?: string }
+        fullTask: { title: string; taskKind: string; humanSubKind?: string }
+        warnings?: string[]
+      }
+      expect(json1.ok).toBe(true)
+      expect(json1.task.title).toBe('Check XRD Slot')
+      expect(json1.task.taskKind).toBe('human')
+      expect(json1.task.humanSubKind).toBe('reminder')
+      expect(json1.warnings).toBeDefined()
+      expect(json1.warnings!.some((w) => /prefix/i.test(w))).toBe(true)
+      expect(json1.warnings!.some((w) => /< 20 chars/i.test(w))).toBe(true)
+      expect(json1.warnings!.some((w) => /nextAction/i.test(w))).toBe(true)
+
+      // 2. schedule.action='remind' without taskKind + [todo] prefix + empty description
+      const res2 = await client.callTool({
+        name: 'board_create',
+        arguments: {
+          title: '[todo]：Recompute BTO baseline',
+          schedule: { enabled: true, mode: 'cron', cron: '0 9 * * *', action: 'remind' },
+        },
+      })
+      const json2 = JSON.parse((res2.content as Array<{ text: string }>)[0].text) as {
+        task: { title: string; taskKind: string; humanSubKind?: string }
+        warnings?: string[]
+      }
+      expect(json2.task.title).toBe('Recompute BTO baseline')
+      expect(json2.task.taskKind).toBe('human')
+      expect(json2.task.humanSubKind).toBe('reminder')
+      expect(json2.warnings!.some((w) => /description is empty/i.test(w))).toBe(true)
+      expect(json2.warnings!.some((w) => /nextAction/i.test(w))).toBe(true)
+
+      // 3. Explicit taskKind='agent' is preserved even when reminderAt is set
+      const res3 = await client.callTool({
+        name: 'board_create',
+        arguments: {
+          title: 'Sync Agent Cron Check',
+          description: 'Because nightly telemetry drifted, verify ingestion pipeline and confirm zero failed rows.',
+          taskKind: 'agent',
+          reminderAt: Date.now() + 7200_000,
+        },
+      })
+      const json3 = JSON.parse((res3.content as Array<{ text: string }>)[0].text) as {
+        task: { taskKind: string; humanSubKind?: string }
+        warnings?: string[]
+      }
+      expect(json3.task.taskKind).toBe('agent')
+      expect(json3.task.humanSubKind).toBeUndefined()
+      expect(json3.warnings).toBeUndefined()
+
+      // 4. Clean human reminder card with >=20 char description + nextAction produces zero warnings
+      const res4 = await client.callTool({
+        name: 'board_create',
+        arguments: {
+          title: 'Lab B302 Calibrate Probe',
+          description: 'Because thermal drift affected yesterday loops, recalibrate probe in B302 and log baseline before next run.',
+          nextAction: 'Open room B302 booking log and run baseline calibration check.',
+          reminderAt: Date.now() + 7200_000,
+        },
+      })
+      const json4 = JSON.parse((res4.content as Array<{ text: string }>)[0].text) as {
+        task: { taskKind: string; humanSubKind?: string }
+        warnings?: string[]
+      }
+      expect(json4.task.taskKind).toBe('human')
+      expect(json4.task.humanSubKind).toBe('reminder')
+      expect(json4.warnings).toBeUndefined()
+
+      // 5. Full-width Chinese 【提醒】 / 【待办】 prefixes stripped cleanly
+      const res5 = await client.callTool({
+        name: 'board_create',
+        arguments: {
+          title: '【提醒】检查样品台零点',
+          description: '因为昨天出现温漂偏差，今天开机前先核对样品台零点并记录基线数值。',
+          nextAction: '打开 B302 设备日志并核对零点读数。',
+          reminderAt: Date.now() + 3600_000,
+        },
+      })
+      const json5 = JSON.parse((res5.content as Array<{ text: string }>)[0].text) as {
+        task: { title: string; taskKind: string; humanSubKind?: string }
+        warnings?: string[]
+      }
+      expect(json5.task.title).toBe('检查样品台零点')
+      expect(json5.task.taskKind).toBe('human')
+      expect(json5.warnings!.some((w) => /Stripped redundant title prefix/i.test(w))).toBe(true)
+
+      const res6 = await client.callTool({
+        name: 'board_create',
+        arguments: {
+          title: '【待办】：整理 XRD 测试记录',
+          description: '整理本周 BTO 薄膜 XRD 测试结果并归档至项目目录，便于后续拟合对比。',
+        },
+      })
+      const json6 = JSON.parse((res6.content as Array<{ text: string }>)[0].text) as {
+        task: { title: string }
+        warnings?: string[]
+      }
+      expect(json6.task.title).toBe('整理 XRD 测试记录')
+      expect(json6.warnings!.some((w) => /Stripped redundant title prefix/i.test(w))).toBe(true)
+
+      // 6. Pure prefix-only title "[TODO]" preserves fallback string without crashing and emits substantive-title warning
+      const res7 = await client.callTool({
+        name: 'board_create',
+        arguments: {
+          title: '[TODO]',
+          description: '补充一个完整的对象与目的标题，方便三天后冷启动直接看懂上下文。',
+        },
+      })
+      expect(res7.isError).not.toBe(true)
+      const json7 = JSON.parse((res7.content as Array<{ text: string }>)[0].text) as {
+        task: { title: string }
+        warnings?: string[]
+      }
+      expect(json7.task.title).toBe('[TODO]')
+      expect(json7.warnings!.some((w) => /contains only a redundant prefix/i.test(w))).toBe(true)
+    } finally {
+      await client.close()
+      await mcpServer.close()
+      db.close()
+    }
   })
 })

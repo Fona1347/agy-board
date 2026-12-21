@@ -1,4 +1,12 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from 'react'
 import {
   DndContext,
   PointerSensor,
@@ -15,12 +23,13 @@ import {
   ArrowLeft,
   Bell,
   Bot,
-  CalendarClock,
   Check,
   CheckCircle2,
+  ChevronDown,
   ChevronRight,
   Clock,
   Columns2,
+  CornerDownRight,
   ExternalLink,
   Eye,
   EyeOff,
@@ -29,9 +38,11 @@ import {
   GitBranch,
   GripVertical,
   Link2,
+  ListPlus,
   Lock,
   MessageSquare,
   MessageSquareReply,
+  MoreHorizontal,
   Play,
   Plus,
   RotateCcw,
@@ -48,13 +59,21 @@ import {
 import { parseFreezeRequest } from '../../core/freeze.ts'
 import { requiresPermissionConfirmation } from '../../core/handover.ts'
 import {
+  formatObjectiveReceipt,
+  isSystemReviewBoilerplate,
+  resolveReviewReceipt,
+} from '../../core/review-receipt.ts'
+import {
+  CURATED_BOARD_TAGS,
   hasOpenExecution,
   type ConversationLink,
   type ConversationRole,
   type DiscoveredConversation,
+  type StepAssignee,
   type SubgoalRecord,
   type SubgoalStatus,
   type TaskEventRecord,
+  type TaskKind,
   type TaskPermission,
   type TaskPhase,
   type TaskPriority,
@@ -71,6 +90,7 @@ import {
   type TaskCommentRecord,
   type WorktreeDiffResponse,
 } from '../api.ts'
+import { resolveTaskCta } from '../cta.ts'
 import {
   formatConversationRole,
   formatPhaseLabel,
@@ -79,28 +99,33 @@ import {
   tr,
   type Locale,
 } from '../i18n.ts'
+import { isEditableElement, type UndoActionEntry } from '../shortcuts.ts'
 import {
   buildWorkspaceFolderChoices,
   collectWorkspaceFolders,
   dateTimeLocalToEpoch,
   decodeWorkspaceFolderValue,
   epochToDateTimeLocal,
+  firstLinePreview,
   formatCreatedStamp,
   fsPathToFileUri,
   isAbsoluteFsPath,
   isSafeExternalUrl,
   latestPrimaryConversation,
+  latestReviewerConversation,
   latestSubgoalConversation,
   pathBasename,
 } from '../utils.ts'
+import { computeSnoozeTarget, isTaskSnoozed } from '../viewFilters.ts'
 import { MarkdownText } from './MarkdownText.tsx'
+import { DateTimePopover, PopoverMenu } from './PopoverMenu.tsx'
 import { RefPreviewModal, type PreviewData } from './RefPreviewModal.tsx'
 import { isRecurringActiveSchedule, TaskScheduleBar } from './ScheduleComposer.tsx'
 import { StatusGlyph } from './StatusGlyph.tsx'
-import { computeSnoozeTarget, isTaskSnoozed } from '../viewFilters.ts'
+import { StepInspector } from './StepInspector.tsx'
 
 const SUBPHASES_BY_PHASE: Record<TaskPhase, readonly TaskSubPhase[]> = {
-  needs_you: ['review', 'blocked', 'needs_input', 'permission_pending', 'reminder_due'],
+  needs_you: ['review', 'blocked', 'needs_input', 'permission_pending', 'reminder_due', 'human_turn'],
   active: ['running', 'working'],
   on_hold: ['paused', 'waiting'],
   todo: ['draft', 'ready', 'backlog'],
@@ -120,184 +145,194 @@ function extractShortMemo(raw: string): { memo: string; hasMore: boolean } {
       .match(/[^。！？.!?\n]+[。！？.!?]?/g)
       ?.map((s) => s.trim())
       .filter(Boolean) ?? [plain]
-  if (sentences.length <= 3 && plain.length <= 180) {
+  if (sentences.length <= 3 && plain.length <= 220) {
     return { memo: trimmed, hasMore: false }
   }
   const shortText = sentences.slice(0, 3).join(' ')
-  const clipped = shortText.length > 180 ? `${shortText.slice(0, 177).trim()}…` : shortText
+  const clipped = shortText.length > 220 ? `${shortText.slice(0, 217).trim()}…` : shortText
   return { memo: clipped, hasMore: true }
 }
 
-function SortableSubgoalItem({
-  subgoal,
-  linkedConv,
-  locale,
-  busy,
-  disabledDispatch,
-  onToggleStatus,
-  onToggleRequired,
-  onDispatchSubgoal,
-  onJump,
-  onDelete,
-}: {
+function formatHumanBatonPill(sg: SubgoalRecord, locale: Locale): string {
+  const isZh = locale === 'zh'
+  const who = isZh ? '我' : 'Me'
+  if (sg.reminderTime) {
+    if (sg.reminderTime === 'offset:-30m') return isZh ? `${who} · 提前30m` : `${who} · -30m`
+    return `${who} · ${sg.reminderTime}`
+  }
+  if (sg.timeSlot) return `${who} · ${sg.timeSlot}`
+  return isZh ? '我执行' : 'Human'
+}
+
+interface SortableSubgoalItemProps {
+  taskId: string
+  taskKind: TaskKind
   subgoal: SubgoalRecord
+  index: number
+  total: number
+  refs: TaskRecord['refs']
+  taskPrompt?: string
   linkedConv?: ConversationLink
   locale: Locale
   busy: boolean
+  expanded: boolean
   disabledDispatch: boolean
-  onToggleStatus: (sg: SubgoalRecord, next: SubgoalStatus) => void
-  onToggleRequired: (sg: SubgoalRecord) => void
-  onDispatchSubgoal: (
-    sg: SubgoalRecord,
-    mode: 'new' | 'resume' | 'rework',
-    options?: { conversationId?: string; reworkInstructions?: string },
-  ) => void
-  onJump: (convId: string, options?: { split?: 'right' }) => void
-  onDelete: (subgoalId: string) => void
-}) {
-  const { attributes, listeners, setNodeRef, transform, transition } = useSortable({ id: subgoal.id })
-  const [showRework, setShowRework] = useState(false)
-  const [reworkDraft, setReworkDraft] = useState('')
-  const style: CSSProperties = { transform: CSS.Transform.toString(transform), transition }
-  const conv = linkedConv ?? subgoal.conversations?.at(-1)
+  onToggleDone: (sg: SubgoalRecord, next: SubgoalStatus) => void
+  onToggleExpand: (subgoalId: string) => void
+  onUpdateSubgoal: (
+    sgId: string,
+    patch: Record<string, unknown>,
+    toastMsg?: string,
+  ) => Promise<void>
+  onMove: (sgId: string, delta: -1 | 1) => Promise<void>
+  onDelete: (subgoalId: string) => Promise<void>
+  onDispatchSubgoal: (sg: SubgoalRecord) => Promise<void>
+  onPrepStep: (sg: SubgoalRecord, prompt: string) => Promise<void>
+  onPreviewRef: (refId: string) => void
+  onJump: (convId: string) => void
+}
 
-  const submitSubgoalRework = () => {
-    const trimmed = reworkDraft.trim()
-    if (!trimmed || !conv) return
-    onDispatchSubgoal(subgoal, 'rework', {
-      conversationId: conv.conversationId,
-      reworkInstructions: trimmed,
-    })
-    setReworkDraft('')
-    setShowRework(false)
-  }
+function SortableSubgoalItem({
+  taskId,
+  taskKind,
+  subgoal,
+  index,
+  total,
+  refs,
+  taskPrompt,
+  linkedConv,
+  locale,
+  busy,
+  expanded,
+  disabledDispatch,
+  onToggleDone,
+  onToggleExpand,
+  onUpdateSubgoal,
+  onMove,
+  onDelete,
+  onDispatchSubgoal,
+  onPrepStep,
+  onPreviewRef,
+  onJump,
+}: SortableSubgoalItemProps) {
+  const { attributes, listeners, setNodeRef, transform, transition } = useSortable({
+    id: subgoal.id,
+    disabled: expanded,
+  })
+  const style: CSSProperties = { transform: CSS.Transform.toString(transform), transition }
+  const isDone = subgoal.status === 'done'
+  const assignee: StepAssignee = subgoal.assignee ?? 'agent'
+  const isHumanSg = assignee === 'human'
+  const conv = linkedConv ?? subgoal.conversations?.at(-1)
 
   return (
     <div
       ref={setNodeRef}
-      className="subgoal-row-item"
+      data-subgoal-item={subgoal.id}
+      className={`sg-item${expanded ? ' is-expanded' : ''}`}
       style={style}
     >
-      <div className="subgoal-main-row">
-        <div className="subgoal-left-group">
-          <span style={{ cursor: 'grab', color: 'var(--agy-muted-fg)', marginTop: 2, flexShrink: 0 }} {...attributes} {...listeners}>
-            <GripVertical size={13} />
-          </span>
-          <input
-            type="checkbox"
-            style={{ marginTop: 3, flexShrink: 0 }}
-            checked={subgoal.status === 'done'}
-            onChange={() => onToggleStatus(subgoal, subgoal.status === 'done' ? 'open' : 'done')}
-          />
-          <span
-            style={{
-              textDecoration: subgoal.status === 'done' ? 'line-through' : 'none',
-              opacity: subgoal.status === 'skipped' ? 0.6 : 1,
-              fontWeight: 500,
-              wordBreak: 'break-word',
-              flex: 1,
-              minWidth: 0,
-              lineHeight: 1.4,
-            }}
-          >
-            {subgoal.title}
-          </span>
-        </div>
+      <div className="sg-row-main">
+        {/* Drag Handle */}
+        <span
+          className="sg-drag-handle"
+          data-role="subgoal-drag-handle"
+          title={locale === 'zh' ? '拖拽调整步骤顺序' : 'Drag to reorder'}
+          {...attributes}
+          {...listeners}
+        >
+          <GripVertical size={13} />
+        </span>
 
-        <div className="row-wrap subgoal-right-actions">
-          <button
-            type="button"
-            className="badge"
-            style={{
-              cursor: 'pointer',
-              fontWeight: subgoal.required ? 600 : 400,
-              color: subgoal.required ? 'var(--agy-fg)' : 'var(--agy-muted-fg)',
-            }}
-            onClick={() => onToggleRequired(subgoal)}
-          >
-            {subgoal.required ? tr(locale, 'required') : tr(locale, 'optional')}
-          </button>
-          {conv && (
-            <>
-              <button
-                type="button"
-                className="btn btn-xs btn-ghost"
-                title={tr(locale, 'jumpSession')}
-                onClick={() => onJump(conv.conversationId)}
+        {/* STRICT TARGET 1: Left checkbox ONLY toggles done status */}
+        <button
+          type="button"
+          role="checkbox"
+          aria-checked={isDone}
+          aria-label={`${locale === 'zh' ? '勾选完成' : 'Toggle done'} ${subgoal.title}`}
+          data-role="subgoal-checkbox"
+          data-task-id={taskId}
+          data-sub-id={subgoal.id}
+          className={`sg-checkbox-btn${isDone ? ' is-checked' : ''}`}
+          onClick={(e) => {
+            e.stopPropagation()
+            onToggleDone(subgoal, isDone ? 'open' : 'done')
+          }}
+        >
+          {isDone && <Check size={11} strokeWidth={2.6} />}
+        </button>
+
+        {/* STRICT TARGET 2: Row body ONLY toggles StepInspector (NEVER toggles done) */}
+        <button
+          type="button"
+          data-role="subgoal-body"
+          data-task-id={taskId}
+          data-sub-id={subgoal.id}
+          aria-expanded={expanded}
+          className="sg-body-btn"
+          onClick={(e) => {
+            e.stopPropagation()
+            onToggleExpand(subgoal.id)
+          }}
+        >
+          <span className={`sg-body-title${isDone ? ' is-done' : ''}`}>{subgoal.title}</span>
+          <span className="sg-body-meta">
+            {taskKind === 'relay' || isHumanSg ? (
+              <span
+                data-role="baton-badge"
+                data-sub-id={subgoal.id}
+                className="pill"
+                style={{
+                  background: isHumanSg ? 'var(--human-bg)' : 'var(--active-bg)',
+                  color: isHumanSg ? 'var(--human-ink, var(--agy-human-fg))' : 'var(--active-ink, var(--agy-active-fg))',
+                }}
               >
-                <ExternalLink size={11} />
-              </button>
-              <button
-                type="button"
-                className="btn btn-xs btn-ghost"
-                title={tr(locale, 'splitRight')}
-                onClick={() => onJump(conv.conversationId, { split: 'right' })}
+                {isHumanSg ? <User size={10} /> : <Bot size={10} />}
+                <span>{isHumanSg ? formatHumanBatonPill(subgoal, locale) : locale === 'zh' ? 'AI 棒' : 'Agent'}</span>
+              </span>
+            ) : (
+              <span
+                className="pill"
+                style={{
+                  background: subgoal.required ? 'var(--primary-soft)' : 'var(--s1)',
+                  color: subgoal.required ? 'var(--primary-ink, var(--agy-primary))' : 'var(--fg-subtle)',
+                }}
               >
-                <Columns2 size={11} />
-              </button>
-              <button
-                type="button"
-                className="btn btn-xs btn-ghost"
-                disabled={busy || disabledDispatch}
-                title={tr(locale, 'resumeSession')}
-                onClick={() =>
-                  onDispatchSubgoal(subgoal, 'resume', { conversationId: conv.conversationId })
-                }
-              >
-                <RotateCcw size={11} />
-              </button>
-              <button
-                type="button"
-                className={`btn btn-xs btn-ghost${showRework ? ' is-active' : ''}`}
-                disabled={busy || disabledDispatch}
-                title={tr(locale, 'rework')}
-                onClick={() => setShowRework((v) => !v)}
-              >
-                <MessageSquareReply size={11} />
-              </button>
-            </>
-          )}
-          <button
-            type="button"
-            className="btn btn-xs btn-ghost"
-            disabled={busy || disabledDispatch}
-            title={conv ? tr(locale, 'relayNew') : tr(locale, 'dispatchNew')}
-            onClick={() => onDispatchSubgoal(subgoal, 'new')}
-          >
-            <Play size={11} />
-          </button>
-          <button type="button" className="btn btn-xs btn-ghost" onClick={() => onDelete(subgoal.id)} aria-label={tr(locale, 'delete')}>
-            <Trash2 size={11} />
-          </button>
-        </div>
+                {subgoal.required ? tr(locale, 'required') : tr(locale, 'optional')}
+              </span>
+            )}
+            <ChevronDown
+              size={12}
+              style={{
+                color: 'var(--fg-subtle)',
+                transform: expanded ? 'rotate(180deg)' : 'none',
+                transition: 'transform 140ms ease',
+              }}
+            />
+          </span>
+        </button>
       </div>
 
-      {showRework && conv && (
-        <div className="row-wrap">
-          <input
-            className="input-field"
-            style={{ flex: 1, fontSize: 11.5 }}
-            value={reworkDraft}
-            onChange={(e) => setReworkDraft(e.target.value)}
-            placeholder={tr(locale, 'reworkShortPlaceholder')}
-            onKeyDown={(e) => {
-              if (e.key === 'Escape') setShowRework(false)
-              if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault()
-                submitSubgoalRework()
-              }
-            }}
-          />
-          <button
-            type="button"
-            className="btn btn-xs btn-primary"
-            disabled={busy || disabledDispatch || !reworkDraft.trim()}
-            onClick={submitSubgoalRework}
-          >
-            <Send size={10} />
-            <span>{tr(locale, 'sendRework')}</span>
-          </button>
-        </div>
+      {expanded && (
+        <StepInspector
+          taskId={taskId}
+          subgoal={subgoal}
+          index={index}
+          total={total}
+          refs={refs}
+          taskPrompt={taskPrompt}
+          linkedConv={conv}
+          locale={locale}
+          busy={busy}
+          disabledDispatch={disabledDispatch}
+          onUpdateSubgoal={(patch, toastMsg) => onUpdateSubgoal(subgoal.id, patch, toastMsg)}
+          onMove={(delta) => onMove(subgoal.id, delta)}
+          onDelete={() => onDelete(subgoal.id)}
+          onDispatchSubgoal={() => onDispatchSubgoal(subgoal)}
+          onPrepStep={(prompt) => onPrepStep(subgoal, prompt)}
+          onPreviewRef={onPreviewRef}
+          onJumpSession={onJump}
+        />
       )}
     </div>
   )
@@ -305,29 +340,49 @@ function SortableSubgoalItem({
 
 export interface TaskDetailViewProps {
   task: TaskRecord
+  allTasks?: readonly TaskRecord[]
   locale: Locale
   workspaces: WorkspaceRecord[]
   recentConversations: DiscoveredConversation[]
   sessionDefaultPermission: TaskPermission
   autoOpenSession?: boolean
   defaultTimeZone?: string
+  isCurrentConversation?: boolean
   variant?: 'drawer' | 'inline'
   showBackButton?: boolean
+  backLabel?: string
+  showKanbanPin?: boolean
+  kanbanDetailPinned?: boolean
+  onToggleKanbanPin?: () => void
+  onSelectTaskId?: (taskId: string) => void
+  onDeriveFollowUp?: (sourceTask: TaskRecord) => void
+  onPushUndo?: (entry: UndoActionEntry) => void
+  onDirtyChange?: (dirty: boolean) => void
   onClose: () => void
   onTaskUpdated: () => Promise<void>
-  onToast: (msg: string) => void
+  onToast: (msg: string, opts?: { canUndo?: boolean }) => void
 }
 
 export function TaskDetailView({
   task: initialTask,
+  allTasks,
   locale,
   workspaces,
   recentConversations,
   sessionDefaultPermission,
   autoOpenSession = false,
   defaultTimeZone,
+  isCurrentConversation = false,
   variant = 'drawer',
-  showBackButton = false,
+  showBackButton = true,
+  backLabel,
+  showKanbanPin = false,
+  kanbanDetailPinned = false,
+  onToggleKanbanPin,
+  onSelectTaskId,
+  onDeriveFollowUp,
+  onPushUndo,
+  onDirtyChange,
   onClose,
   onTaskUpdated,
   onToast,
@@ -338,13 +393,17 @@ export function TaskDetailView({
   const [comments, setComments] = useState<TaskCommentRecord[]>(initialClientTask.comments ?? [])
 
   const [titleDraft, setTitleDraft] = useState(initialTask.title)
+  const [titleFocused, setTitleFocused] = useState(false)
+  const titleInputRef = useRef<HTMLTextAreaElement>(null)
   const [descDraft, setDescDraft] = useState(initialTask.description)
-  const [descEditing, setDescEditing] = useState(!initialTask.description.trim())
+  const [descEditing, setDescEditing] = useState(false)
   const [userNotesDraft, setUserNotesDraft] = useState(initialTask.userNotes ?? '')
-  const [userNotesPreview, setUserNotesPreview] = useState(false)
+  const [notesEditing, setNotesEditing] = useState(false)
   const [promptDraft, setPromptDraft] = useState(initialTask.prompt)
-  const [contractEditing, setContractEditing] = useState(!initialTask.prompt.trim())
+  const [contractEditing, setContractEditing] = useState(false)
   const [contractExpanded, setContractExpanded] = useState(false)
+  const [humanPromptOpen, setHumanPromptOpen] = useState(false)
+
   const [nextActionDraft, setNextActionDraft] = useState(initialTask.nextAction ?? '')
   const [dueAtDraft, setDueAtDraft] = useState(epochToDateTimeLocal(initialTask.dueAt))
   const [priorityDraft, setPriorityDraft] = useState<TaskPriority>(initialTask.priority)
@@ -357,7 +416,11 @@ export function TaskDetailView({
   const [useWorktreeDraft, setUseWorktreeDraft] = useState(Boolean(initialClientTask.useWorktree))
   const [workspacePathDraft, setWorkspacePathDraft] = useState(initialTask.workspacePath ?? '')
 
+  const [expandedStepId, setExpandedStepId] = useState<string | null>(null)
   const [subgoalInput, setSubgoalInput] = useState('')
+  const [newSgAssignee, setNewSgAssignee] = useState<StepAssignee>(
+    initialTask.taskKind === 'human' ? 'human' : 'agent',
+  )
   const [subgoalRequired, setSubgoalRequired] = useState(true)
   const [showBulkPlan, setShowBulkPlan] = useState(false)
   const [bulkPlanText, setBulkPlanText] = useState('')
@@ -395,9 +458,18 @@ export function TaskDetailView({
 
   const [preview, setPreview] = useState<PreviewData | null>(null)
   const [confirmDelete, setConfirmDelete] = useState(false)
+  const [showMorePopover, setShowMorePopover] = useState(false)
   const [busy, setBusy] = useState(false)
   const [activeTab, setActiveTab] = useState<'human' | 'agent'>('human')
   const [showFullNotes, setShowFullNotes] = useState(false)
+  const [briefExpanded, setBriefExpanded] = useState(false)
+  const [isBriefTruncated, setIsBriefTruncated] = useState(false)
+  const briefLineRef = useRef<HTMLSpanElement>(null)
+  const [showFullReceipt, setShowFullReceipt] = useState(false)
+  const [sessionViewedMap, setSessionViewedMap] = useState<Record<string, boolean>>({})
+  const [prepPromptInput, setPrepPromptInput] = useState('')
+  const [showPrepComposer, setShowPrepComposer] = useState(false)
+
   const syncedDraftsRef = useRef({
     taskId: initialTask.id,
     title: initialTask.title,
@@ -406,7 +478,7 @@ export function TaskDetailView({
     prompt: initialTask.prompt,
   })
 
-  // Reset transient drafts cleanly when switching tasks (in addition to key={task.id})
+  // Reset transient UI state cleanly when switching tasks
   useEffect(() => {
     setReworkText('')
     setShowReworkBox(false)
@@ -417,12 +489,18 @@ export function TaskDetailView({
     setBulkPlanText('')
     setShowPasteBox(false)
     setFreezePaste('')
-    setDescEditing(!initialTask.description.trim())
-    setUserNotesPreview(false)
-    setContractEditing(!initialTask.prompt.trim())
+    setDescEditing(false)
+    setNotesEditing(false)
+    setContractEditing(false)
     setContractExpanded(false)
+    setHumanPromptOpen(false)
+    setTitleFocused(false)
     setShowFullNotes(false)
+    setBriefExpanded(false)
+    setShowFullReceipt(false)
     setActiveTab('human')
+    setExpandedStepId(null)
+    setNewSgAssignee(initialTask.taskKind === 'human' ? 'human' : 'agent')
     setBindConvId('')
     setBindRole('primary')
     setBindSubgoalId('')
@@ -433,6 +511,9 @@ export function TaskDetailView({
     setWorktreeDiff(null)
     setShowFullDiff(false)
     setConfirmDelete(false)
+    setShowMorePopover(false)
+    setShowPrepComposer(false)
+    setPrepPromptInput('')
   }, [initialTask.id])
 
   useEffect(() => {
@@ -483,6 +564,27 @@ export function TaskDetailView({
     setHandoverRefsRaw((initialTask.handover?.references ?? []).join('\n'))
     setConfirmDelete(false)
   }, [initialTask])
+
+  useLayoutEffect(() => {
+    const el = titleInputRef.current
+    if (!el) return
+    el.style.height = 'auto'
+    if (el.scrollHeight > 0) {
+      el.style.height = `${el.scrollHeight}px`
+    }
+  }, [titleDraft, task.id])
+
+  const titleDirty = titleDraft !== task.title
+  const briefDirty = descDraft !== task.description
+  const notesDirty = userNotesDraft !== (task.userNotes ?? '')
+  const contractDirty = promptDraft !== task.prompt
+  const detailIsDirty = titleDirty || briefDirty || notesDirty || contractDirty
+
+  useEffect(() => {
+    onDirtyChange?.(detailIsDirty)
+  }, [detailIsDirty, onDirtyChange])
+
+  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange])
 
   useEffect(() => {
     let cancelled = false
@@ -539,12 +641,42 @@ export function TaskDetailView({
     }
   }, [activeTab, convLimit, convSearch, showAllConvs, task.workspaceId, task.workspacePath])
 
+  // Esc closes detail drawer (when not focused inside editable element or secondary menu)
+  useEffect(() => {
+    if (!showBackButton) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      if (showMorePopover) {
+        setShowMorePopover(false)
+        return
+      }
+      if (preview) {
+        setPreview(null)
+        return
+      }
+      if (
+        typeof document !== 'undefined' &&
+        document.querySelector(
+          '[data-testid="dispatch-confirm-dialog"], [data-testid="new-task-modal"], [data-testid="filter-popover"], [data-testid="theme-studio-popover"], [data-testid="shortcut-help-popover"], .snooze-menu, [role="listbox"]',
+        )
+      ) {
+        return
+      }
+      if (isEditableElement(e.target)) return
+      e.preventDefault()
+      onClose()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [onClose, preview, showBackButton, showMorePopover])
+
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }))
   const needsPerm = requiresPermissionConfirmation(task, sessionDefaultPermission)
   const primaryConv = latestPrimaryConversation(task)
   const openExecution = hasOpenExecution(task)
   const sidecar = getSidecar()
   const folderChoices = useMemo(() => buildWorkspaceFolderChoices(workspaces), [workspaces])
+  const taskKind: TaskKind = task.taskKind ?? 'agent'
 
   const selectedFolderChoiceKey = useMemo(() => {
     if (task.workspacePath) {
@@ -565,7 +697,11 @@ export function TaskDetailView({
     return ''
   }, [folderChoices, task.workspaceId, task.workspacePath])
 
-  const runAction = async (fn: () => Promise<unknown>, toastMsg?: string) => {
+  const runAction = async (
+    fn: () => Promise<unknown>,
+    toastMsg?: string,
+    undoEntry?: Omit<UndoActionEntry, 'id'>,
+  ) => {
     setBusy(true)
     try {
       await fn()
@@ -577,12 +713,40 @@ export function TaskDetailView({
         const nextComments = refreshed.comments ?? refreshed.task.comments
         if (nextComments) setComments(nextComments)
       }
-      if (toastMsg) onToast(toastMsg)
+      if (undoEntry && onPushUndo) {
+        onPushUndo({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          ...undoEntry,
+        })
+      }
+      if (toastMsg) onToast(toastMsg, undoEntry && onPushUndo ? { canUndo: true } : undefined)
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err))
     } finally {
       setBusy(false)
     }
+  }
+
+  const makeTransitionUndo = (
+    prevPhase: TaskPhase,
+    prevSubPhase: TaskSubPhase,
+    prevBlockedReason: string | undefined,
+    labelZh: string,
+    labelEn: string,
+  ): Omit<UndoActionEntry, 'id'> => ({
+    labelZh,
+    labelEn,
+    undo: async () => {
+      await boardApi.transitionTask(task.id, prevPhase, {
+        subPhase: prevSubPhase,
+        blockedReason: prevBlockedReason ?? null,
+      })
+    },
+  })
+
+  const jumpFromTask = async (conversationId: string, opts?: { split?: 'right' }) => {
+    setSessionViewedMap((prev) => ({ ...prev, [task.id]: true }))
+    return boardApi.jumpToConversation(conversationId, { ...opts, taskId: task.id })
   }
 
   const handleDispatchFromDetail = async (options: {
@@ -599,9 +763,21 @@ export function TaskDetailView({
       ...(effortDraft.trim() ? { reasoningEffort: effortDraft.trim() } : {}),
     })
     if (autoOpenSession && res.conversationId) {
-      void boardApi.jumpToConversation(res.conversationId).catch(() => {})
+      void jumpFromTask(res.conversationId).catch(() => {})
     }
     return res
+  }
+
+  const reorderByIds = async (orderedIds: string[]) => {
+    await runAction(async () => {
+      try {
+        await boardApi.reorderSubgoals(task.id, orderedIds)
+      } catch {
+        for (let idx = 0; idx < orderedIds.length; idx += 1) {
+          await boardApi.updateSubgoal(task.id, orderedIds[idx], { sortOrder: idx })
+        }
+      }
+    })
   }
 
   const handleSubgoalDragEnd = async (e: DragEndEvent) => {
@@ -613,16 +789,17 @@ export function TaskDetailView({
     const next = [...task.subgoals]
     const [moved] = next.splice(oldIdx, 1)
     next.splice(newIdx, 0, moved)
-    const orderedIds = next.map((s) => s.id)
-    await runAction(async () => {
-      try {
-        await boardApi.reorderSubgoals(task.id, orderedIds)
-      } catch {
-        for (let idx = 0; idx < next.length; idx += 1) {
-          await boardApi.updateSubgoal(task.id, next[idx].id, { sortOrder: idx })
-        }
-      }
-    })
+    await reorderByIds(next.map((s) => s.id))
+  }
+
+  const handleMoveSubgoal = async (sgId: string, delta: -1 | 1) => {
+    const oldIdx = task.subgoals.findIndex((s) => s.id === sgId)
+    const newIdx = oldIdx + delta
+    if (oldIdx === -1 || newIdx < 0 || newIdx >= task.subgoals.length) return
+    const next = [...task.subgoals]
+    const [moved] = next.splice(oldIdx, 1)
+    next.splice(newIdx, 0, moved)
+    await reorderByIds(next.map((s) => s.id))
   }
 
   const fallbackWorkspaceConvs = useMemo(() => {
@@ -666,42 +843,107 @@ export function TaskDetailView({
     }
   }
 
-  const handleSaveDetails = (overridePatch?: Record<string, unknown>) => {
-    const existingPrefixByName = new Map(task.tags.map((t) => [t.name, t.promptPrefix] as const))
-    const tags = tagsDraft
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean)
-      .map((name) => {
-        const promptPrefix = existingPrefixByName.get(name)
-        return promptPrefix ? { name, promptPrefix } : { name }
-      })
-    const initialDueStr = epochToDateTimeLocal(task.dueAt)
-    const dueAtEpoch = dateTimeLocalToEpoch(dueAtDraft)
-    const patch: Record<string, unknown> = {
-      priority: priorityDraft,
-      nextAction: nextActionDraft.trim() || null,
-      ...(dueAtDraft !== initialDueStr ? { dueAt: dueAtEpoch ?? null } : {}),
-      permission: permissionDraft || null,
-      reuseSession: reuseDraft,
-      mode: modeDraft.trim() || null,
-      model: modelDraft.trim() || null,
-      reasoningEffort: effortDraft.trim() || null,
-      tags,
-      ...(overridePatch ?? {}),
+  const commitInlineField = async (field: 'title' | 'description' | 'userNotes' | 'prompt', rawVal?: string) => {
+    const val = rawVal ?? (
+      field === 'title'
+        ? titleDraft
+        : field === 'description'
+          ? descDraft
+          : field === 'userNotes'
+            ? userNotesDraft
+            : promptDraft
+    )
+    if (field === 'title') {
+      const next = val.trim()
+      if (!next) {
+        setTitleDraft(task.title)
+        return
+      }
+      setTitleDraft(next)
+      if (next === task.title) return
+      await runAction(
+        () => boardApi.updateTask(task.id, { title: next }),
+        openExecution ? tr(locale, 'savedNextRoundHint') : tr(locale, 'saveSuccess'),
+      )
+      return
     }
-    if (useWorktreeDraft !== Boolean(task.useWorktree)) {
-      patch.useWorktree = useWorktreeDraft
+    const curVal =
+      field === 'description' ? task.description : field === 'userNotes' ? task.userNotes ?? '' : task.prompt
+    const trimmed = val.trim()
+    if (field === 'description') setDescDraft(trimmed)
+    if (field === 'userNotes') setUserNotesDraft(trimmed)
+    if (field === 'prompt') setPromptDraft(trimmed)
+    if (trimmed === curVal.trim()) {
+      if (field === 'description') setDescEditing(false)
+      if (field === 'userNotes') setNotesEditing(false)
+      if (field === 'prompt') setContractEditing(false)
+      return
     }
-    if (workspacePathDraft.trim() !== (task.workspacePath ?? '')) {
-      Object.assign(patch, resolveWorkspacePatchForDraft(workspacePathDraft))
+    const patch: Record<string, unknown> = { [field]: trimmed }
+    await runAction(
+      () => boardApi.updateTask(task.id, patch),
+      openExecution ? tr(locale, 'savedNextRoundHint') : tr(locale, 'saveSuccess'),
+    )
+    if (field === 'description') setDescEditing(false)
+    if (field === 'userNotes') setNotesEditing(false)
+    if (field === 'prompt') setContractEditing(false)
+  }
+
+  const savedTagsJoined = task.tags.map((t) => t.name).join(', ')
+  const execMetaDirty =
+    nextActionDraft.trim() !== (task.nextAction ?? '') ||
+    tagsDraft.trim() !== savedTagsJoined.trim() ||
+    modeDraft.trim() !== (task.mode ?? '') ||
+    modelDraft.trim() !== (task.model ?? '') ||
+    effortDraft.trim() !== (task.reasoningEffort ?? '')
+
+  const handleSaveExecMeta = () => {
+    const patch: Record<string, unknown> = {}
+    if (nextActionDraft.trim() !== (task.nextAction ?? '')) {
+      patch.nextAction = nextActionDraft.trim() || null
     }
-    patch.title = titleDraft.trim() || task.title
-    patch.description = descDraft
-    patch.userNotes = userNotesDraft
-    patch.prompt = promptDraft
+    if (tagsDraft.trim() !== savedTagsJoined.trim()) {
+      const existingPrefixByName = new Map(task.tags.map((t) => [t.name, t.promptPrefix] as const))
+      patch.tags = tagsDraft
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .map((name) => {
+          const promptPrefix = existingPrefixByName.get(name)
+          return promptPrefix ? { name, promptPrefix } : { name }
+        })
+    }
+    if (modeDraft.trim() !== (task.mode ?? '')) {
+      patch.mode = modeDraft.trim() || null
+    }
+    if (modelDraft.trim() !== (task.model ?? '')) {
+      patch.model = modelDraft.trim() || null
+    }
+    if (effortDraft.trim() !== (task.reasoningEffort ?? '')) {
+      patch.reasoningEffort = effortDraft.trim() || null
+    }
+    if (Object.keys(patch).length === 0) return
     const saveToast = openExecution ? tr(locale, 'savedNextRoundHint') : tr(locale, 'saveSuccess')
     void runAction(() => boardApi.updateTask(task.id, patch), saveToast)
+  }
+
+  const handleCancelExecMeta = () => {
+    setNextActionDraft(task.nextAction ?? '')
+    setTagsDraft(savedTagsJoined)
+    setModeDraft(task.mode ?? '')
+    setModelDraft(task.model ?? '')
+    setEffortDraft(task.reasoningEffort ?? '')
+  }
+
+  const handleExecMetaKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      e.stopPropagation()
+      handleCancelExecMeta()
+    } else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && execMetaDirty) {
+      e.preventDefault()
+      handleSaveExecMeta()
+    }
   }
 
   const handleDelete = async () => {
@@ -819,13 +1061,35 @@ export function TaskDetailView({
   )
   const rawBlocked = task.blockedReason?.trim() ?? ''
   const showBlockedCallout = Boolean(
-    rawBlocked && !(isReminderDue && /^reminder\s+due$/i.test(rawBlocked)),
+    rawBlocked &&
+      !isSystemReviewBoilerplate(rawBlocked) &&
+      !(isReminderDue && /^reminder\s+due$/i.test(rawBlocked)),
   )
+  const reviewReceipt = useMemo(() => resolveReviewReceipt(task), [task])
+  const latestReviewerConv = latestReviewerConversation(task)
   const canApproveReview = Boolean(
     task.phase === 'needs_you' && !needsPerm && !openExecution && task.subgoalRollup.requiredRemaining === 0,
   )
   const isRecurringReview = canApproveReview && isRecurringActiveSchedule(task)
   const isDraft = task.phase === 'todo' && task.subPhase === 'draft'
+  const isCompactBriefPhase =
+    task.phase === 'active' || (task.phase === 'needs_you' && task.subPhase === 'review')
+  const parentTask = useMemo(
+    () =>
+      task.discoveredFromTaskId && allTasks
+        ? allTasks.find((t) => t.id === task.discoveredFromTaskId)
+        : undefined,
+    [allTasks, task.discoveredFromTaskId],
+  )
+  const derivedTasks = useMemo(
+    () =>
+      allTasks
+        ? allTasks
+            .filter((t) => t.discoveredFromTaskId === task.id && t.archivedAt === undefined)
+            .sort((a, b) => a.createdAt - b.createdAt)
+        : [],
+    [allTasks, task.id],
+  )
   const isSnoozed = isTaskSnoozed(task, Date.now())
   const hasUnifiedStatusBanner = Boolean(
     needsPerm ||
@@ -839,6 +1103,25 @@ export function TaskDetailView({
   )
   const memoSourceText = descDraft
   const memoInfo = useMemo(() => extractShortMemo(memoSourceText), [memoSourceText])
+
+  useLayoutEffect(() => {
+    if (!isCompactBriefPhase || briefExpanded) {
+      setIsBriefTruncated(false)
+      return
+    }
+    const el = briefLineRef.current
+    const checkOverflow = () => {
+      const textTrunc = el ? el.scrollWidth > el.clientWidth + 1 : false
+      setIsBriefTruncated(Boolean(textTrunc || memoInfo.hasMore || memoSourceText.includes('\n')))
+    }
+    checkOverflow()
+    let ro: ResizeObserver | undefined
+    if (el && typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(checkOverflow)
+      ro.observe(el)
+    }
+    return () => ro?.disconnect()
+  }, [briefExpanded, isCompactBriefPhase, memoInfo.hasMore, memoSourceText])
   const advancedBadges = [
     useWorktreeDraft || task.worktreePath ? 'Worktree' : null,
     task.schedule?.enabled ? 'Cron' : null,
@@ -846,6 +1129,101 @@ export function TaskDetailView({
     task.writeGate === 'locked' ? tr(locale, 'writeGateLocked') : null,
     comments.length > 0 ? `${comments.length} ${tr(locale, 'comments')}` : null,
   ].filter(Boolean)
+
+  const reviewerPassed = Boolean(
+    latestReviewerConv?.summary && /\bPASS\b/i.test(latestReviewerConv.summary),
+  )
+  const sessionViewed = Boolean(sessionViewedMap[task.id])
+  const primaryCta = resolveTaskCta(task, {
+    sessionDefaultPermission,
+    sessionViewed,
+    reviewerPassed,
+  })
+
+  const prepConvs = task.conversations.filter((c) => c.role === 'prep')
+  const expandedSubgoal = expandedStepId ? task.subgoals.find((s) => s.id === expandedStepId) : undefined
+  const hideHumanReminderDedup = Boolean(expandedSubgoal && (expandedSubgoal.assignee ?? 'agent') === 'human')
+  const activeStepReminder = task.subgoals.find((s) => s.reminderTime)?.reminderTime
+
+  const renderPromptEditor = (opts: {
+    inputTestId: string
+    saveTestId: string
+    cancelTestId: string
+    ariaLabel: string
+    placeholder: string
+    emptyLabel: string
+  }) =>
+    contractEditing || contractDirty ? (
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+        <textarea
+          className="editable-textarea mono"
+          data-testid={opts.inputTestId}
+          aria-label={opts.ariaLabel}
+          rows={contractExpanded ? 12 : 5}
+          autoFocus={contractEditing}
+          value={promptDraft}
+          onChange={(e) => setPromptDraft(e.target.value)}
+          placeholder={opts.placeholder}
+          onBlur={() => {
+            if (!contractDirty) setContractEditing(false)
+          }}
+          onKeyDown={(e) => {
+            if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+              e.preventDefault()
+              void commitInlineField('prompt', promptDraft)
+            } else if (e.key === 'Escape') {
+              e.preventDefault()
+              setPromptDraft(task.prompt)
+              setContractEditing(false)
+            }
+          }}
+        />
+        {contractDirty && (
+          <div className="detail-dirty-actions">
+            <button
+              type="button"
+              className="btn btn-xs btn-ghost"
+              data-testid={opts.cancelTestId}
+              disabled={busy}
+              onClick={() => {
+                setPromptDraft(task.prompt)
+                setContractEditing(false)
+              }}
+            >
+              {tr(locale, 'cancel')} Esc
+            </button>
+            <button
+              type="button"
+              className="btn btn-xs btn-primary"
+              data-testid={opts.saveTestId}
+              disabled={busy}
+              onClick={() => void commitInlineField('prompt', promptDraft)}
+            >
+              {tr(locale, 'save')}
+            </button>
+          </div>
+        )}
+      </div>
+    ) : (
+      <div
+        role="button"
+        tabIndex={0}
+        className="editable-prose"
+        onClick={() => setContractEditing(true)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault()
+            setContractEditing(true)
+          }
+        }}
+      >
+        {promptDraft.trim() ? (
+          <MarkdownText content={promptDraft} />
+        ) : (
+          <span className="card-meta-line">{opts.emptyLabel}</span>
+        )}
+      </div>
+    )
 
   const handleAcceptRecurringRound = () =>
     void runAction(async () => {
@@ -867,159 +1245,573 @@ export function TaskDetailView({
       )
     })
 
+  const handleTriggerPrimaryCta = () => {
+    switch (primaryCta.action) {
+      case 'completed':
+        return
+      case 'approve_draft':
+        void runAction(
+          () => boardApi.transitionTask(task.id, 'todo', { subPhase: 'ready' }),
+          locale === 'zh' ? '已审校，移入 Ready' : 'Approved to Ready',
+          makeTransitionUndo(task.phase, task.subPhase, task.blockedReason, '放行草稿', 'Approve draft'),
+        )
+        return
+      case 'confirm_permission':
+        void runAction(() => boardApi.confirmPermission(task.id), 'Permission confirmed')
+        return
+      case 'complete_human':
+        void runAction(
+          () => boardApi.transitionTask(task.id, 'closed', { subPhase: 'done' }),
+          locale === 'zh' ? '已完成本人事项' : 'Completed',
+          makeTransitionUndo(task.phase, task.subPhase, task.blockedReason, '完成事项', 'Complete item'),
+        )
+        return
+      case 'complete_human_baton': {
+        const currentHumanSg =
+          task.subgoals.find((s) => s.status !== 'done' && s.assignee === 'human') ??
+          task.subgoals.find((s) => s.status !== 'done')
+        if (!currentHumanSg) {
+          void runAction(() => boardApi.transitionTask(task.id, 'closed', { subPhase: 'done' }))
+          return
+        }
+        void runAction(async () => {
+          const res = await boardApi.updateSubgoal(task.id, currentHumanSg.id, { status: 'done' })
+          if (res.dispatchedConversationId) {
+            onToast(
+              locale === 'zh'
+                ? `已完成本棒，已自动启动下一棒 AI (${res.dispatchedConversationId.slice(0, 8)})`
+                : `Completed baton, dispatched next AI (${res.dispatchedConversationId.slice(0, 8)})`,
+            )
+          } else {
+            onToast(locale === 'zh' ? '已完成本棒，交下一棒 AI' : 'Baton handed off')
+          }
+        })
+        return
+      }
+      case 'dispatch_next_baton': {
+        const nextAgentSg = task.subgoals.find((s) => s.status !== 'done' && (s.assignee ?? 'agent') === 'agent')
+        void runAction(async () => {
+          const res = await handleDispatchFromDetail({
+            ...(nextAgentSg ? { subgoalId: nextAgentSg.id } : {}),
+            mode: 'new',
+          })
+          onToast(
+            locale === 'zh'
+              ? `已启动下一棒 AI 会话 ${res.conversationId.slice(0, 8)}`
+              : `Dispatched next baton ${res.conversationId.slice(0, 8)}`,
+          )
+        })
+        return
+      }
+      case 'verify_session':
+      case 'open_session':
+        if (primaryConv) {
+          void jumpFromTask(primaryConv.conversationId).then((r) => onToast(r.message))
+        } else {
+          void runAction(async () => {
+            const res = await handleDispatchFromDetail({ mode: 'new' })
+            onToast(`Started conversation ${res.conversationId.slice(0, 8)}`)
+          })
+        }
+        return
+      case 'approve_review':
+        if (isRecurringReview) {
+          handleAcceptRecurringRound()
+        } else {
+          void runAction(
+            () => boardApi.transitionTask(task.id, 'closed', { subPhase: 'done' }),
+            tr(locale, 'approvePass'),
+            makeTransitionUndo(task.phase, task.subPhase, task.blockedReason, '验收通过', 'Approve review'),
+          )
+        }
+        return
+      case 'dispatch':
+      default:
+        void runAction(async () => {
+          const res = await handleDispatchFromDetail({ mode: 'new' })
+          onToast(`Started conversation ${res.conversationId.slice(0, 8)}`)
+        })
+    }
+  }
+
+  const resolvedBackLabel = backLabel ?? (locale === 'zh' ? '返回' : 'Back')
+  const titleCharCap = Math.max(30, initialTask.title.length)
+
   return (
     <div
       className={`detail-surface is-${variant}`}
       data-testid="task-detail-drawer"
     >
-      {/* Top Chrome: Pure Title + Unified 4-State Slot + Bright Connected Folder Tabs */}
-      <div className="detail-chrome-header">
-        <div className="drawer-header">
-          <div className="row-wrap" style={{ flex: 1, minWidth: 0, flexWrap: 'nowrap' }}>
-            {showBackButton && (
-              <button type="button" className="btn btn-xs btn-ghost" onClick={onClose} aria-label={tr(locale, 'backToList')}>
-                <ArrowLeft size={13} />
+      {/* 1. CLEAN 44px DETAIL TOPBAR — ZERO '✕' CLOSE BUTTON, LEFT `← 返回...` + Esc */}
+      <header className="detail-topbar" data-role="detail-topbar">
+        {showBackButton ? (
+          <button
+            type="button"
+            data-role="detail-back-btn"
+            className="detail-back-btn"
+            title={locale === 'zh' ? '按 Esc 返回' : 'Press Esc to go back'}
+            onClick={onClose}
+          >
+            <ArrowLeft size={13} />
+            <span>{resolvedBackLabel}</span>
+          </button>
+        ) : (
+          <div />
+        )}
+
+        <div className="detail-topbar-right">
+          {isCurrentConversation && (
+            <span className="current-session-pill" data-testid="detail-current-session-pill">
+              {tr(locale, 'currentSessionBadge')}
+            </span>
+          )}
+
+          {taskKind !== 'human' ? (
+            <div className="seg-track" data-role="detail-mode-seg" role="tablist" aria-label="Task detail sections">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'human'}
+                className={`seg-btn seg-btn-compact${activeTab === 'human' ? ' active' : ''}`}
+                onClick={() => setActiveTab('human')}
+              >
+                <span>{tr(locale, 'tabMyView')}</span>
+                <span className="tabular-nums" style={{ opacity: 0.75 }}>
+                  {task.subgoalRollup.done}/{task.subgoalRollup.total}
+                </span>
               </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'agent'}
+                className={`seg-btn seg-btn-compact${activeTab === 'agent' ? ' active' : ''}`}
+                onClick={() => setActiveTab('agent')}
+              >
+                <span>{tr(locale, 'tabAgentControl')}</span>
+              </button>
+            </div>
+          ) : (
+            <span
+              className="pill"
+              style={{
+                background: 'var(--human-bg)',
+                color: 'var(--human-ink, var(--agy-primary))',
+              }}
+            >
+              {locale === 'zh' ? '本人日程与提醒' : 'Human Schedule'}
+            </span>
+          )}
+
+          {showKanbanPin && onToggleKanbanPin && (
+            <button
+              type="button"
+              data-role="detail-pin-btn"
+              className={`icon-btn icon-btn-sm${kanbanDetailPinned ? ' is-active' : ''}`}
+              title={
+                kanbanDetailPinned
+                  ? locale === 'zh'
+                    ? '切换为悬浮抽屉（不压缩看板）'
+                    : 'Switch to slide-over drawer'
+                  : locale === 'zh'
+                    ? '固定为右侧并排分栏'
+                    : 'Pin side-by-side split pane'
+              }
+              onClick={onToggleKanbanPin}
+            >
+              <Columns2 size={13} />
+            </button>
+          )}
+
+          <div style={{ position: 'relative' }}>
+            <button
+              type="button"
+              data-role="detail-more-btn"
+              aria-label={locale === 'zh' ? '更多操作' : 'More actions'}
+              title={locale === 'zh' ? '更多操作' : 'More actions'}
+              className="icon-btn icon-btn-sm"
+              onClick={() => setShowMorePopover((v) => !v)}
+            >
+              <MoreHorizontal size={14} />
+            </button>
+
+            {showMorePopover && (
+              <>
+                <div className="popover-backdrop" onClick={() => setShowMorePopover(false)} />
+                <div
+                  className="popover-menu-list"
+                  style={{ position: 'absolute', top: 'calc(100% + 6px)', right: 0, width: 170 }}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <button
+                    type="button"
+                    className="popover-menu-option"
+                    onClick={() => {
+                      setShowMorePopover(false)
+                      void runAction(
+                        () => boardApi.setMarks(task.id, { ignore: !task.userMarks?.ignoredAt }),
+                        task.userMarks?.ignoredAt ? tr(locale, 'unignoreTask') : tr(locale, 'ignoreTask'),
+                      )
+                    }}
+                  >
+                    <span className="row-wrap">
+                      {task.userMarks?.ignoredAt ? <Eye size={12} /> : <EyeOff size={12} />}
+                      <span>{task.userMarks?.ignoredAt ? tr(locale, 'unignoreTask') : tr(locale, 'ignoreTask')}</span>
+                    </span>
+                  </button>
+                  {task.archivedAt === undefined ? (
+                    <button
+                      type="button"
+                      className="popover-menu-option"
+                      disabled={openExecution}
+                      onClick={() => {
+                        setShowMorePopover(false)
+                        void runAction(() => boardApi.archiveTask(task.id), 'Archived')
+                      }}
+                    >
+                      <span className="row-wrap">
+                        <Archive size={12} />
+                        <span>{tr(locale, 'archive')}</span>
+                      </span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="popover-menu-option"
+                      onClick={() => {
+                        setShowMorePopover(false)
+                        void runAction(() => boardApi.restoreTask(task.id), 'Restored')
+                      }}
+                    >
+                      <span className="row-wrap">
+                        <Archive size={12} />
+                        <span>{tr(locale, 'restore')}</span>
+                      </span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="popover-menu-option"
+                    style={{ color: 'var(--danger-ink, var(--agy-danger-fg))' }}
+                    disabled={busy || openExecution}
+                    onClick={() => void handleDelete()}
+                  >
+                    <span className="row-wrap">
+                      <Trash2 size={12} />
+                      <span>{confirmDelete ? tr(locale, 'confirmDelete') : tr(locale, 'delete')}</span>
+                    </span>
+                  </button>
+                </div>
+              </>
             )}
+          </div>
+        </div>
+      </header>
+
+      {/* 2. SCROLLABLE WORKBENCH BODY */}
+      <div className="detail-scroll-body" data-role="detail-scroll">
+        {/* Title + Inline Property Token Strip */}
+        <section style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'flex-start', gap: 9 }}>
             <button
               type="button"
               className="status-icon-btn"
+              style={{ marginTop: 3 }}
               disabled={!canManualToggle}
-              onClick={() =>
+              onClick={() => {
+                const nextPhase = task.phase === 'closed' ? 'todo' : 'closed'
+                const nextSub = task.phase === 'closed' ? 'ready' : 'done'
                 void runAction(
                   () =>
-                    boardApi.transitionTask(
-                      task.id,
-                      task.phase === 'closed' ? 'todo' : 'closed',
-                      { subPhase: task.phase === 'closed' ? 'ready' : 'done' },
-                    ),
+                    boardApi.transitionTask(task.id, nextPhase, {
+                      subPhase: nextSub,
+                    }),
+                  nextPhase === 'closed' ? tr(locale, 'approvePass') : tr(locale, 'restore'),
+                  makeTransitionUndo(
+                    task.phase,
+                    task.subPhase,
+                    task.blockedReason,
+                    nextPhase === 'closed' ? '标记完成' : '恢复未完成',
+                    nextPhase === 'closed' ? 'Mark complete' : 'Reopen',
+                  ),
                 )
-              }
+              }}
               aria-label={task.phase === 'closed' ? tr(locale, 'restore') : tr(locale, 'approvePass')}
             >
               <StatusGlyph phase={task.phase} subPhase={task.subPhase} size={17} />
             </button>
 
             <div style={{ flex: 1, minWidth: 0 }}>
-              <input
-                className="detail-title-input"
+              <textarea
+                ref={titleInputRef}
+                rows={1}
+                className="frameless-title-input"
                 aria-label={tr(locale, 'title')}
                 value={titleDraft}
+                maxLength={titleCharCap}
+                onFocus={() => setTitleFocused(true)}
                 onChange={(e) => setTitleDraft(e.target.value)}
+                onBlur={() => {
+                  setTitleFocused(false)
+                }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') {
                     e.preventDefault()
-                    handleSaveDetails()
+                    void commitInlineField('title', titleDraft)
+                    e.currentTarget.blur()
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault()
+                    setTitleDraft(task.title)
+                    setTitleFocused(false)
+                    e.currentTarget.blur()
                   }
                 }}
               />
+              {(titleFocused || titleDirty) && (
+                <div
+                  className="row-wrap"
+                  style={{
+                    justifyContent: 'space-between',
+                    fontSize: 'var(--t-micro)',
+                    color: titleDraft.length > 25 ? 'var(--warn-ink, var(--agy-warn-fg))' : 'var(--fg-subtle)',
+                    marginTop: 3,
+                  }}
+                >
+                  <span className="mono tabular-nums" data-testid="detail-title-counter">
+                    {locale === 'zh' ? '建议 ~15 字 · ' : 'Target ~15 · '}
+                    {titleDraft.length}/25
+                  </span>
+                  {titleDirty && (
+                    <div className="detail-dirty-actions" style={{ marginTop: 0 }}>
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-ghost"
+                        data-testid="cancel-title-btn"
+                        disabled={busy}
+                        onClick={() => {
+                          setTitleDraft(task.title)
+                          setTitleFocused(false)
+                        }}
+                      >
+                        {tr(locale, 'cancel')} Esc
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-primary"
+                        data-testid="save-title-btn"
+                        disabled={busy || !titleDraft.trim()}
+                        onClick={() => void commitInlineField('title', titleDraft)}
+                      >
+                        {tr(locale, 'save')}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           </div>
 
-          <div className="row-wrap" style={{ flexShrink: 0 }}>
-            <button
-              type="button"
-              className={`btn btn-xs btn-ghost focus-pin-btn${task.userMarks?.pinnedAt ? ' is-pinned' : ''}`}
-              onClick={() =>
-                void runAction(
-                  () => boardApi.setMarks(task.id, { pin: !task.userMarks?.pinnedAt }),
-                  task.userMarks?.pinnedAt ? tr(locale, 'unpinFromFocus') : tr(locale, 'pinToFocus'),
-                )
+          {/* Inline Property Tokens (Status, SubPhase, Priority, DueAt, Kind, Workspace, Slot) */}
+          <div className="row-wrap" style={{ paddingLeft: 26, gap: 6 }}>
+            <PopoverMenu
+              compact
+              ariaLabel={tr(locale, 'status')}
+              value={
+                task.phase === 'todo' && task.subPhase === 'backlog'
+                  ? 'todo:backlog'
+                  : task.phase === 'todo' && task.subPhase === 'draft'
+                    ? 'todo:draft'
+                    : task.phase
               }
-              aria-label={task.userMarks?.pinnedAt ? (locale === 'zh' ? '取消星标' : 'Unstar') : (locale === 'zh' ? '星标置顶' : 'Star')}
-              title={`${task.userMarks?.pinnedAt ? tr(locale, 'unpinFromFocus') : tr(locale, 'pinToFocus')} (F)`}
-            >
-              <Star size={12} fill={task.userMarks?.pinnedAt ? 'currentColor' : 'none'} />
-            </button>
-
-            {task.phase !== 'closed' && (
-              <button
-                type="button"
-                className={`btn btn-xs btn-ghost detail-snooze-btn${isSnoozed ? ' is-snoozed' : ''}`}
-                data-testid="detail-snooze-btn"
-                disabled={busy}
-                onClick={() =>
+              options={[
+                { value: 'needs_you', label: formatPhaseLabel('needs_you', locale) },
+                { value: 'active', label: formatPhaseLabel('active', locale) },
+                { value: 'on_hold', label: formatPhaseLabel('on_hold', locale) },
+                { value: 'todo', label: formatPhaseLabel('todo', locale) },
+                ...(task.createdBy === 'ai' || isDraft
+                  ? [
+                      {
+                        value: 'todo:draft',
+                        label: isDraft
+                          ? formatPhaseSubPhaseLabel('todo', 'draft', locale)
+                          : tr(locale, 'returnToDraft'),
+                      },
+                    ]
+                  : []),
+                { value: 'todo:backlog', label: formatPhaseSubPhaseLabel('todo', 'backlog', locale) },
+                { value: 'closed', label: formatPhaseLabel('closed', locale) },
+              ]}
+              onChange={(nextVal) => {
+                const undoEntry = makeTransitionUndo(
+                  task.phase,
+                  task.subPhase,
+                  task.blockedReason,
+                  '变更状态',
+                  'Status change',
+                )
+                if (nextVal === 'todo:backlog') {
                   void runAction(
-                    () =>
-                      boardApi.setMarks(task.id, {
-                        snoozeUntil: isSnoozed ? null : computeSnoozeTarget('2h', Date.now()),
-                      }),
-                    isSnoozed
-                      ? tr(locale, 'unsnooze')
-                      : locale === 'zh'
-                        ? '已延后 2 小时'
-                        : 'Snoozed +2h',
+                    () => boardApi.transitionTask(task.id, 'todo', { subPhase: 'backlog' }),
+                    tr(locale, 'saveSuccess'),
+                    undoEntry,
                   )
+                  return
                 }
-                aria-label={isSnoozed ? tr(locale, 'unsnooze') : tr(locale, 'snooze')}
-                title={`${isSnoozed ? tr(locale, 'unsnooze') : `${tr(locale, 'snooze')} (+2h)`} (S)`}
-              >
-                <Clock size={12} />
-              </button>
-            )}
-
-            <button
-              type="button"
-              className="btn btn-xs btn-ghost"
-              onClick={() =>
+                if (nextVal === 'todo:draft') {
+                  void runAction(
+                    () => boardApi.transitionTask(task.id, 'todo', { subPhase: 'draft' }),
+                    tr(locale, 'returnToDraft'),
+                    undoEntry,
+                  )
+                  return
+                }
                 void runAction(
-                  () => boardApi.setMarks(task.id, { ignore: !task.userMarks?.ignoredAt }),
-                  task.userMarks?.ignoredAt ? tr(locale, 'unignoreTask') : tr(locale, 'ignoreTask'),
+                  () => boardApi.transitionTask(task.id, nextVal as TaskPhase),
+                  tr(locale, 'saveSuccess'),
+                  undoEntry,
                 )
-              }
-              title={task.userMarks?.ignoredAt ? tr(locale, 'unignoreTask') : tr(locale, 'ignoreTask')}
-            >
-              {task.userMarks?.ignoredAt ? <Eye size={12} /> : <EyeOff size={12} />}
-            </button>
+              }}
+            />
 
-            {task.archivedAt === undefined ? (
-              <button
-                type="button"
-                className="btn btn-xs btn-ghost"
-                disabled={openExecution}
-                onClick={() => void runAction(() => boardApi.archiveTask(task.id), 'Archived')}
-                title={tr(locale, 'archive')}
-              >
-                <Archive size={12} />
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="btn btn-xs"
-                onClick={() => void runAction(() => boardApi.restoreTask(task.id), 'Restored')}
-              >
-                {tr(locale, 'restore')}
-              </button>
+            {taskKind !== 'human' &&
+              !(task.phase === 'todo' && task.subPhase === 'backlog') &&
+              formatPhaseLabel(task.phase, locale) !== formatPhaseSubPhaseLabel(task.phase, task.subPhase, locale) && (
+                <PopoverMenu
+                  compact
+                  ariaLabel={tr(locale, 'subPhase')}
+                  value={task.subPhase}
+                  options={SUBPHASES_BY_PHASE[task.phase].map((sp) => ({
+                    value: sp,
+                    label: formatPhaseSubPhaseLabel(task.phase, sp, locale),
+                  }))}
+                  onChange={(nextSp) =>
+                    void runAction(
+                      () => boardApi.transitionTask(task.id, task.phase, { subPhase: nextSp as TaskSubPhase }),
+                      tr(locale, 'saveSuccess'),
+                    )
+                  }
+                />
+              )}
+
+            <PopoverMenu
+              compact
+              ariaLabel={tr(locale, 'priority')}
+              value={priorityDraft}
+              options={(['urgent', 'high', 'normal', 'low'] as const).map((p) => ({
+                value: p,
+                label: formatPriorityLabel(p, locale),
+              }))}
+              onChange={(nextP) => {
+                setPriorityDraft(nextP as TaskPriority)
+                void runAction(() => boardApi.updateTask(task.id, { priority: nextP }), tr(locale, 'saveSuccess'))
+              }}
+            />
+
+            <DateTimePopover
+              locale={locale}
+              ariaLabel={tr(locale, 'dueAt')}
+              value={dueAtDraft}
+              onChange={(nextDueStr) => {
+                setDueAtDraft(nextDueStr)
+                const dueEpoch = dateTimeLocalToEpoch(nextDueStr)
+                void runAction(() => boardApi.updateTask(task.id, { dueAt: dueEpoch ?? null }), tr(locale, 'saveSuccess'))
+              }}
+            />
+
+            <PopoverMenu
+              compact
+              ariaLabel={locale === 'zh' ? '执行模式' : 'Task Mode'}
+              value={taskKind}
+              options={[
+                { value: 'agent', label: locale === 'zh' ? 'AI 任务' : 'AI Task' },
+                { value: 'human', label: locale === 'zh' ? '本人事项' : 'Human' },
+                { value: 'relay', label: locale === 'zh' ? '人机接力' : 'Relay' },
+              ]}
+              onChange={(nextKind) => {
+                if (nextKind === taskKind) return
+                void runAction(
+                  () => boardApi.updateTask(task.id, { taskKind: nextKind as TaskKind }),
+                  locale === 'zh' ? '已切换任务模式' : 'Updated task mode',
+                )
+              }}
+            />
+
+            {wsShortName && (
+              <span className="pill">
+                <FolderGit2 size={10} />
+                <span>{wsShortName}</span>
+              </span>
             )}
 
-            <button
-              type="button"
-              className={`btn btn-xs ${confirmDelete ? 'btn-danger' : 'btn-ghost'}`}
-              disabled={busy || openExecution}
-              title={openExecution ? 'Settle open execution before deleting' : tr(locale, 'delete')}
-              onClick={() => void handleDelete()}
-            >
-              <Trash2 size={12} />
-              {confirmDelete && <span>{tr(locale, 'confirmDelete')}</span>}
-            </button>
-
-            {variant === 'drawer' && (
-              <button type="button" className="btn btn-xs btn-ghost" onClick={onClose} aria-label={tr(locale, 'close')}>
-                <X size={14} />
-              </button>
+            {(activeStepReminder || task.timeSlot) && (
+              <span
+                className="pill mono"
+                data-role="task-header-slot-chip"
+                style={{
+                  background: 'var(--human-bg)',
+                  color: 'var(--human-ink, var(--agy-primary))',
+                }}
+              >
+                <Clock size={10} />
+                <span>{activeStepReminder ?? task.timeSlot}</span>
+              </span>
             )}
+
+            <span
+              className="tabular-nums"
+              style={{ fontSize: 'var(--t-micro)', color: 'var(--fg-subtle)', marginLeft: 'auto' }}
+              title={formatCreatedStamp(task.createdAt, Date.now(), locale).full}
+              data-testid="detail-created-at"
+            >
+              {locale === 'zh'
+                ? `加入于 ${formatCreatedStamp(task.createdAt, Date.now(), locale).full}`
+                : `Added ${formatCreatedStamp(task.createdAt, Date.now(), locale).full}`}
+            </span>
           </div>
-        </div>
 
-        {/* Unified Fixed 4-State Slot (persists above tabs; hidden 0px in normal state) */}
+          {/* Bidirectional Lineage Strip (Predecessor <-> Follow-up Cards) */}
+          {(task.discoveredFromTaskId || derivedTasks.length > 0) && (
+            <div className="detail-lineage-strip" style={{ paddingLeft: 26 }} data-testid="detail-lineage-strip">
+              {task.discoveredFromTaskId && (
+                <button
+                  type="button"
+                  className="lineage-pill"
+                  data-testid="lineage-parent-link"
+                  disabled={!parentTask || !onSelectTaskId}
+                  title={parentTask?.title ?? task.discoveredFromTaskId}
+                  onClick={() => {
+                    if (parentTask && onSelectTaskId) onSelectTaskId(parentTask.id)
+                  }}
+                >
+                  <span>← {tr(locale, 'predecessorTask')}：</span>
+                  <span className="lineage-pill-title">
+                    {parentTask?.title ?? task.discoveredFromTaskId.slice(0, 8)}
+                  </span>
+                </button>
+              )}
+              {derivedTasks.map((child) => (
+                <button
+                  key={child.id}
+                  type="button"
+                  className="lineage-pill"
+                  data-testid={`lineage-child-link-${child.id}`}
+                  disabled={!onSelectTaskId}
+                  title={child.title}
+                  onClick={() => onSelectTaskId?.(child.id)}
+                >
+                  <span>{tr(locale, 'followupTask')}：</span>
+                  <span className="lineage-pill-title">{child.title}</span>
+                  <span>→</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </section>
+
+        {/* Contextual Status Slot (Draft / Perm / Blocked / Running / Review / Reminder) */}
         {hasUnifiedStatusBanner && (
           <div className="detail-status-slot" data-testid="detail-status-slot">
             {isDraft && (
-              <div
-                className="detail-status-banner is-warn detail-draft-bar"
-                data-testid="draft-banner"
-                title={tr(locale, 'draftBanner')}
-              >
+              <div className="detail-status-banner is-warn detail-draft-bar" data-testid="draft-banner">
                 <span className="row-wrap text-warn" style={{ fontSize: 12, fontWeight: 600, gap: 5 }}>
                   <Sparkles size={13} />
                   <span>{locale === 'zh' ? 'AI 草稿 · 待审' : 'AI Draft · Review'}</span>
@@ -1029,11 +1821,11 @@ export function TaskDetailView({
                     type="button"
                     className="btn btn-xs btn-ok"
                     disabled={busy}
-                    title={`${tr(locale, 'approveDraft')} (A)`}
                     onClick={() =>
                       void runAction(
                         () => boardApi.transitionTask(task.id, 'todo', { subPhase: 'ready' }),
                         locale === 'zh' ? '已审校，移入 Ready' : 'Approved to Ready',
+                        makeTransitionUndo(task.phase, task.subPhase, task.blockedReason, '放行草稿', 'Approve draft'),
                       )
                     }
                   >
@@ -1048,6 +1840,7 @@ export function TaskDetailView({
                       void runAction(
                         () => boardApi.transitionTask(task.id, 'todo', { subPhase: 'backlog' }),
                         locale === 'zh' ? '已移入备选池' : 'Moved to Backlog',
+                        makeTransitionUndo(task.phase, task.subPhase, task.blockedReason, '移入备选池', 'Move to backlog'),
                       )
                     }
                   >
@@ -1056,28 +1849,13 @@ export function TaskDetailView({
                 </div>
               </div>
             )}
+
             {needsPerm && (
               <div className="detail-status-banner is-warn">
-                <div className="row-wrap" style={{ flex: 1, minWidth: 0 }}>
-                  <span className="row-wrap text-warn" style={{ fontSize: 12 }}>
-                    <ShieldAlert size={14} />
-                    <span>{tr(locale, 'permissionPendingBanner')}</span>
-                  </span>
-                  {task.handover && (
-                    <div className="handover-inline-summary" style={{ width: '100%' }}>
-                      <strong>{tr(locale, 'handoverBundle')}:</strong>{' '}
-                      {task.handover.workspaceId ? `ws=${task.handover.workspaceId} · ` : ''}
-                      {task.handover.mode ? `mode=${task.handover.mode} · ` : ''}
-                      {task.handover.permission ? `perm=${task.handover.permission} · ` : ''}
-                      refs={task.handover.references.length}
-                      {task.handover.references.length > 0 && (
-                        <div className="card-meta-line" style={{ whiteSpace: 'normal', marginTop: 2 }}>
-                          {task.handover.references.join(', ')}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
+                <span className="row-wrap text-warn" style={{ fontSize: 12 }}>
+                  <ShieldAlert size={14} />
+                  <span>{tr(locale, 'permissionPendingBanner')}</span>
+                </span>
                 <button
                   type="button"
                   className="btn btn-xs btn-primary"
@@ -1104,16 +1882,7 @@ export function TaskDetailView({
               <div className="detail-status-banner is-warn">
                 <span className="row-wrap text-warn" style={{ fontWeight: 600 }}>
                   <Bell size={13} />
-                  <span className="tabular-nums">
-                    {tr(locale, 'reminderDueNow')}
-                    {task.reminderAt !== undefined
-                      ? ` · ${new Date(task.reminderAt).toLocaleTimeString(locale === 'zh' ? 'zh-CN' : 'en-US', {
-                          hour: '2-digit',
-                          minute: '2-digit',
-                          hour12: false,
-                        })}`
-                      : ''}
-                  </span>
+                  <span className="tabular-nums">{tr(locale, 'reminderDueNow')}</span>
                 </span>
                 <div className="row-wrap">
                   <button
@@ -1169,9 +1938,7 @@ export function TaskDetailView({
                     <button
                       type="button"
                       className="btn btn-xs"
-                      onClick={() =>
-                        void boardApi.jumpToConversation(primaryConv.conversationId).then((r) => onToast(r.message))
-                      }
+                      onClick={() => void jumpFromTask(primaryConv.conversationId).then((r) => onToast(r.message))}
                     >
                       <ExternalLink size={11} />
                       <span>{tr(locale, 'openSession')}</span>
@@ -1215,35 +1982,30 @@ export function TaskDetailView({
                   <button
                     type="button"
                     className="btn btn-xs"
-                    onClick={() => setActiveTab('agent')}
-                  >
-                    {tr(locale, 'viewArtifacts')}
-                  </button>
-                  {canApproveReview && (
-                    isRecurringReview ? (
-                      <button
-                        type="button"
-                        className="btn btn-xs btn-ok"
-                        disabled={busy}
-                        onClick={handleAcceptRecurringRound}
-                      >
-                        {tr(locale, 'acceptRound')}
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        className="btn btn-xs btn-ok"
-                        disabled={busy}
-                        onClick={() =>
-                          void runAction(
-                            () => boardApi.transitionTask(task.id, 'closed', { subPhase: 'done' }),
-                            tr(locale, 'approvePass'),
-                          )
+                    disabled={busy}
+                    data-testid="adversarial-review-btn"
+                    onClick={() =>
+                      void runAction(async () => {
+                        const res = await boardApi.dispatchAdversarialReview(task.id)
+                        if (autoOpenSession && res.conversationId) {
+                          void jumpFromTask(res.conversationId).catch(() => {})
                         }
-                      >
-                        {tr(locale, 'approvePass')}
-                      </button>
-                    )
+                      }, tr(locale, 'adversarialReviewDispatched'))
+                    }
+                  >
+                    <ShieldAlert size={11} />
+                    <span>{tr(locale, 'adversarialReview')}</span>
+                  </button>
+                  {latestReviewerConv && (
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-ghost"
+                      data-testid="open-reviewer-session-btn"
+                      onClick={() => void jumpFromTask(latestReviewerConv.conversationId).then((r) => onToast(r.message))}
+                    >
+                      <ExternalLink size={11} />
+                      <span>{tr(locale, 'openReviewerSession')}</span>
+                    </button>
                   )}
                 </div>
               </div>
@@ -1271,198 +2033,208 @@ export function TaskDetailView({
           </div>
         )}
 
-        <details className="detail-capsule" data-testid="handoff-capsule">
-          <summary>
-            <span className="row-wrap" style={{ gap: 6 }}>
-              <Sparkles size={12} />
-              <span style={{ fontWeight: 600 }}>{tr(locale, 'handoffCapsule')}</span>
-              <span className="badge">
-                {task.conversations.filter((c) => c.includeInHandoff && c.summary?.trim()).length}
-              </span>
-            </span>
-            <span className="card-meta-line">{tr(locale, 'handoffCapsuleHint')}</span>
-          </summary>
-          <div className="detail-capsule-body">
-            {task.createdBy === 'ai' && (
-              <div className="card-meta-line">
-                <Bot size={11} /> {tr(locale, 'createdByAi')}
-                {task.discoveredFromTaskId ? ` · ${tr(locale, 'discoveredFrom')} ${task.discoveredFromTaskId.slice(0, 8)}` : ''}
-              </div>
-            )}
-            {task.userNotes?.trim() && (
-              <div>
-                <strong>{tr(locale, 'capsuleHumanNotes')}:</strong> {task.userNotes.trim()}
-              </div>
-            )}
-            <div>
-              <strong>{tr(locale, 'capsuleGoal')}:</strong> {task.title}
-              {task.description.trim() ? ` — ${task.description.replace(/[#*`>]/g, '').replace(/\s+/g, ' ').trim().slice(0, 200)}` : ''}
-            </div>
-            <div>
-              <strong>{tr(locale, 'capsuleDecisions')}:</strong>
-              {(() => {
-                const promoted = task.conversations.filter((c) => c.includeInHandoff && c.summary?.trim())
-                if (promoted.length === 0) return <span className="card-meta-line"> {tr(locale, 'capsuleEmpty')}</span>
-                return (
-                  <ul style={{ margin: '4px 0 0 16px', padding: 0 }}>
-                    {promoted.map((c) => (
-                      <li key={`${c.subgoalId ?? ''}:${c.conversationId}`}>
-                        <span className="badge">{formatConversationRole(c.role, locale)}</span> {c.summary}
-                      </li>
-                    ))}
-                  </ul>
-                )
-              })()}
-            </div>
-            {(task.refs.length > 0 || (task.handover?.references?.length ?? 0) > 0) && (
-              <div>
-                <strong>{tr(locale, 'capsuleFiles')}:</strong>
-                <ul style={{ margin: '4px 0 0 16px', padding: 0 }}>
-                  {task.refs.slice(0, 8).map((r) => (
-                    <li key={r.id}>
-                      [{r.kind}] {r.target}
-                    </li>
-                  ))}
-                  {(task.handover?.references ?? [])
-                    .filter((href) => !task.refs.some((r) => r.target === href))
-                    .slice(0, 8)
-                    .map((href) => (
-                      <li key={href}>[handover] {href}</li>
-                    ))}
-                </ul>
-              </div>
-            )}
-            <div>
-              <strong>{tr(locale, 'capsuleNext')}:</strong> {task.nextAction?.trim() || task.prompt.trim().slice(0, 200) || '—'}
-            </div>
-            <button
-              type="button"
-              className="btn btn-xs"
-              onClick={() => {
-                const lines = [
-                  ...(task.userNotes?.trim() ? [`${tr(locale, 'capsuleHumanNotes')}: ${task.userNotes.trim()}`] : []),
-                  `${tr(locale, 'capsuleGoal')}: ${task.title}`,
-                  ...(task.description.trim() ? [task.description.trim()] : []),
-                  ...task.conversations
-                    .filter((c) => c.includeInHandoff && c.summary?.trim())
-                    .map((c) => `- (${c.role}) ${c.summary!.trim()}`),
-                  ...task.refs.map((r) => `- [${r.kind}] ${r.target}`),
-                  `${tr(locale, 'capsuleNext')}: ${task.nextAction?.trim() || task.prompt.trim() || '—'}`,
-                ]
-                if (navigator.clipboard?.writeText) {
-                  void navigator.clipboard
-                    .writeText(lines.join('\n'))
-                    .then(() => onToast(locale === 'zh' ? '交接胶囊已复制' : 'Capsule copied'))
-                    .catch(() => onToast(locale === 'zh' ? '复制失败' : 'Copy failed'))
-                } else {
-                  onToast(locale === 'zh' ? '当前环境不支持剪贴板' : 'Clipboard unavailable')
-                }
-              }}
-            >
-              {tr(locale, 'copyCapsule')}
-            </button>
-          </div>
-        </details>
-
-        {/* Bright Connected Folder Tabs */}
-        <div className="detail-folder-tabs" role="tablist" aria-label="Task detail sections">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'human'}
-            className={`detail-folder-tab${activeTab === 'human' ? ' is-active' : ''}`}
-            onClick={() => setActiveTab('human')}
-          >
-            <User size={13} />
-            <span>{tr(locale, 'tabMyView')}</span>
-            {task.subgoalRollup.total > 0 && (
-              <span className="tabular-nums" style={{ fontWeight: 400, color: 'var(--agy-muted-fg)' }}>
-                {task.subgoalRollup.done}/{task.subgoalRollup.total}
-              </span>
-            )}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'agent'}
-            className={`detail-folder-tab${activeTab === 'agent' ? ' is-active' : ''}`}
-            onClick={() => setActiveTab('agent')}
-          >
-            <Bot size={13} />
-            <span>{tr(locale, 'tabAgentControl')}</span>
-          </button>
-        </div>
-      </div>
-
-      {/* Connected Bright Tab Body */}
-      <div className="drawer-body">
-        {activeTab === 'human' ? (
+        {activeTab === 'human' || taskKind === 'human' ? (
           <>
-            {/* Zone 1A: Task Brief (1-3 sentence human-readable summary; extractShortMemo folds legacy over-long descriptions) */}
-            <div className="detail-memo-card" data-testid="detail-memo-card">
-              <div className="section-title">
-                <span className="row-wrap" style={{ gap: 6 }}>
-                  <Sparkles size={13} style={{ color: 'var(--agy-primary-text)' }} />
-                  <span>{tr(locale, 'taskBrief')}</span>
-                  {memoInfo.hasMore && (
-                    <span style={{ fontSize: 11, fontWeight: 400, color: 'var(--agy-muted-fg)' }}>
-                      · {tr(locale, 'memoAutoDistilled')}
+            {/* Review Receipt Dossier */}
+            {reviewReceipt && (
+              <div className="detail-receipt-card" data-testid="detail-review-receipt">
+                <div className="section-title">
+                  <span className="row-wrap" style={{ gap: 6 }}>
+                    <Bot size={13} className="receipt-bot-icon" />
+                    <span>
+                      {reviewReceipt.source === 'error'
+                        ? tr(locale, 'errorReceiptTitle')
+                        : reviewReceipt.source === 'ai'
+                          ? tr(locale, 'reviewReceiptTitle')
+                          : tr(locale, 'objectiveReceiptTitle')}
                     </span>
-                  )}
-                </span>
-                <div className="row-wrap">
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-ghost"
-                    onClick={() => setDescEditing((v) => !v)}
-                  >
-                    {descEditing ? tr(locale, 'previewMode') : tr(locale, 'editMode')}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-primary"
-                    disabled={busy}
-                    onClick={() => handleSaveDetails()}
-                  >
-                    {tr(locale, 'save')}
-                  </button>
-                </div>
-              </div>
-
-              {!descEditing ? (
-                <>
-                  <div className="markdown-box" style={{ border: 'none', background: 'transparent', padding: 0 }}>
-                    {memoSourceText.trim() ? (
-                      memoInfo.hasMore && !showFullNotes ? (
-                        <div style={{ fontSize: 12.5, lineHeight: 1.55, color: 'var(--agy-fg)' }}>{memoInfo.memo}</div>
-                      ) : (
-                        <MarkdownText content={memoSourceText} />
-                      )
-                    ) : (
-                      <span className="card-meta-line">{tr(locale, 'emptyNone')}</span>
+                  </span>
+                  <div className="row-wrap" style={{ gap: 5 }}>
+                    {reviewReceipt.subgoalTotal > 0 && (
+                      <span className="badge tabular-nums">
+                        {reviewReceipt.subgoalDone}/{reviewReceipt.subgoalTotal} {tr(locale, 'subgoalsLabel')}
+                      </span>
                     )}
+                    <button
+                      type="button"
+                      className="badge tabular-nums"
+                      style={{ cursor: 'pointer' }}
+                      data-testid="detail-receipt-files-badge"
+                      onClick={() => {
+                        if (taskKind !== 'human') setActiveTab('agent')
+                      }}
+                    >
+                      <FileText size={10} />
+                      <span>
+                        {reviewReceipt.fileRefCount} {tr(locale, 'fileChangesCount')}
+                      </span>
+                    </button>
                   </div>
-                  {memoInfo.hasMore && (
-                    <div className="detail-memo-footer">
+                </div>
+
+                {(() => {
+                  const receiptText =
+                    reviewReceipt.source === 'objective'
+                      ? showBlockedCallout
+                        ? rawBlocked
+                        : formatObjectiveReceipt(reviewReceipt, locale)
+                      : reviewReceipt.fullSummary
+                  const isLongReceipt = receiptText.length > 110
+                  return (
+                    <>
+                      <div
+                        className={`detail-receipt-body${!showFullReceipt && isLongReceipt ? ' is-compact' : ''}${
+                          reviewReceipt.source === 'error' ? ' text-danger' : ''
+                        }`}
+                      >
+                        {receiptText}
+                      </div>
+                      {isLongReceipt && (
+                        <div className="detail-memo-footer">
+                          <button
+                            type="button"
+                            className="btn btn-xs btn-ghost"
+                            onClick={() => setShowFullReceipt((v) => !v)}
+                          >
+                            {showFullReceipt ? `${tr(locale, 'collapseReceipt')} ▴` : `${tr(locale, 'expandReceipt')} ▾`}
+                          </button>
+                        </div>
+                      )}
+                      {latestReviewerConv?.summary?.trim() && (
+                        <div className="detail-reviewer-note" data-testid="detail-reviewer-summary">
+                          <span className="badge">{tr(locale, 'roleReviewer')}</span>{' '}
+                          <span>{latestReviewerConv.summary.trim()}</span>
+                        </div>
+                      )}
+                    </>
+                  )
+                })()}
+              </div>
+            )}
+
+            {/* Frameless Click-to-Edit Task Brief (auto 1-line collapsed during active / review) */}
+            <section data-testid="detail-memo-card" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <div className="row-wrap" style={{ justifyContent: 'space-between' }}>
+                <span className="popover-label">{tr(locale, 'taskBrief')}</span>
+                {!descEditing && !briefDirty && memoSourceText.trim() && (
+                  isCompactBriefPhase ? (
+                    briefExpanded ? (
                       <button
                         type="button"
                         className="btn btn-xs btn-ghost"
-                        style={{ padding: '2px 4px' }}
-                        onClick={() => setShowFullNotes((v) => !v)}
+                        data-testid="toggle-brief-collapse-btn"
+                        onClick={() => setBriefExpanded(false)}
                       >
-                        {showFullNotes ? `${tr(locale, 'collapseFullNotes')} ▴` : `${tr(locale, 'expandFullNotes')} ▾`}
+                        {`${tr(locale, 'collapseFullNotes')} ▴`}
+                      </button>
+                    ) : null
+                  ) : memoInfo.hasMore ? (
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-ghost"
+                      onClick={() => setShowFullNotes((v) => !v)}
+                    >
+                      {showFullNotes ? `${tr(locale, 'collapseFullNotes')} ▴` : `${tr(locale, 'expandFullNotes')} ▾`}
+                    </button>
+                  ) : null
+                )}
+              </div>
+
+              {descEditing || briefDirty ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  <textarea
+                    className="editable-textarea"
+                    aria-label={tr(locale, 'taskBrief')}
+                    rows={3}
+                    autoFocus={descEditing}
+                    value={descDraft}
+                    onChange={(e) => setDescDraft(e.target.value)}
+                    placeholder={tr(locale, 'briefPlaceholder')}
+                    onBlur={() => {
+                      if (!briefDirty) setDescEditing(false)
+                    }}
+                    onKeyDown={(e) => {
+                      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                        e.preventDefault()
+                        void commitInlineField('description', descDraft)
+                      } else if (e.key === 'Escape') {
+                        e.preventDefault()
+                        setDescDraft(task.description)
+                        setDescEditing(false)
+                      }
+                    }}
+                  />
+                  {briefDirty && (
+                    <div className="detail-dirty-actions">
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-ghost"
+                        data-testid="cancel-brief-btn"
+                        disabled={busy}
+                        onClick={() => {
+                          setDescDraft(task.description)
+                          setDescEditing(false)
+                        }}
+                      >
+                        {tr(locale, 'cancel')} Esc
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-primary"
+                        data-testid="save-brief-btn"
+                        disabled={busy}
+                        onClick={() => void commitInlineField('description', descDraft)}
+                      >
+                        {tr(locale, 'save')}
                       </button>
                     </div>
                   )}
-                </>
+                </div>
+              ) : memoSourceText.trim() ? (
+                isCompactBriefPhase && !briefExpanded ? (
+                  <button
+                    type="button"
+                    className="brief-single-line"
+                    data-testid="brief-collapsed-summary"
+                    title={memoSourceText}
+                    onClick={() => setBriefExpanded(true)}
+                  >
+                    <span ref={briefLineRef} className="brief-single-line-text">
+                      {memoInfo.memo.replace(/\s+/g, ' ')}
+                    </span>
+                    {isBriefTruncated && (
+                      <ChevronDown size={12} style={{ flexShrink: 0, color: 'var(--fg-subtle)' }} />
+                    )}
+                  </button>
+                ) : (
+                  <div
+                    role="button"
+                    tabIndex={0}
+                    className="editable-prose"
+                    title={locale === 'zh' ? '点击编辑任务简述' : 'Click to edit brief'}
+                    onClick={() => setDescEditing(true)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault()
+                        setDescEditing(true)
+                      }
+                    }}
+                  >
+                    {memoInfo.hasMore && !showFullNotes && !isCompactBriefPhase ? (
+                      <div style={{ fontSize: 'var(--t-body)', lineHeight: 1.55, color: 'var(--fg)' }}>{memoInfo.memo}</div>
+                    ) : (
+                      <MarkdownText content={memoSourceText} />
+                    )}
+                  </div>
+                )
               ) : (
-                <textarea
-                  className="textarea-field"
-                  rows={2}
-                  value={descDraft}
-                  onChange={(e) => setDescDraft(e.target.value)}
-                  placeholder={tr(locale, 'briefPlaceholder')}
-                />
+                <button
+                  type="button"
+                  className="note-callout-empty"
+                  onClick={() => setDescEditing(true)}
+                >
+                  {locale === 'zh' ? '+ 添加任务简述…' : '+ Add task brief…'}
+                </button>
               )}
 
               {task.originSummary?.trim() && (
@@ -1470,121 +2242,363 @@ export function TaskDetailView({
                   <span style={{ fontWeight: 600 }}>{tr(locale, 'originSummary')}:</span> {task.originSummary.trim()}
                 </div>
               )}
-            </div>
+            </section>
 
-            {/* Zone 1B: Human-Exclusive Never-Locked Notes & Alignment Control */}
-            <div className="detail-human-notes-card" data-testid="human-notes-card">
-              <div className="section-title">
-                <span className="row-wrap" style={{ gap: 6 }}>
-                  <User size={13} style={{ color: 'var(--agy-primary-text)' }} />
-                  <span>{tr(locale, 'humanNotesTitle')}</span>
-                  <span className="detail-ownership-pill">{tr(locale, 'humanNotesOwnershipHint')}</span>
-                </span>
-                <div className="row-wrap">
-                  {userNotesDraft.trim() && (
-                    <button
-                      type="button"
-                      className="btn btn-xs btn-ghost"
-                      onClick={() => setUserNotesPreview((v) => !v)}
-                    >
-                      {userNotesPreview ? tr(locale, 'editMode') : tr(locale, 'previewMode')}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-primary"
-                    disabled={busy}
-                    onClick={() => handleSaveDetails()}
-                  >
-                    {tr(locale, 'save')}
-                  </button>
-                </div>
-              </div>
-
+            {/* Frameless Human-Exclusive Notes */}
+            <section data-testid="human-notes-card" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
               {openExecution && (
                 <div className="detail-nonblocking-hint" data-testid="human-notes-running-hint">
                   {tr(locale, 'editingWhileRunningHint')}
                 </div>
               )}
 
-              {userNotesPreview && userNotesDraft.trim() ? (
-                <div className="markdown-box" style={{ border: 'none', background: 'transparent', padding: 0 }}>
-                  <MarkdownText content={userNotesDraft} />
+              {notesEditing || notesDirty ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  <span className="popover-label">{tr(locale, 'humanNotesTitle')}</span>
+                  <textarea
+                    className="editable-textarea"
+                    data-testid="human-notes-input"
+                    aria-label={tr(locale, 'humanNotesTitle')}
+                    rows={2}
+                    autoFocus={notesEditing}
+                    value={userNotesDraft}
+                    onChange={(e) => setUserNotesDraft(e.target.value)}
+                    placeholder={tr(locale, 'humanNotesPlaceholder')}
+                    onBlur={() => {
+                      if (!notesDirty) setNotesEditing(false)
+                    }}
+                    onKeyDown={(e) => {
+                      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                        e.preventDefault()
+                        void commitInlineField('userNotes', userNotesDraft)
+                      } else if (e.key === 'Escape') {
+                        e.preventDefault()
+                        setUserNotesDraft(task.userNotes ?? '')
+                        setNotesEditing(false)
+                      }
+                    }}
+                  />
+                  {notesDirty && (
+                    <div className="detail-dirty-actions">
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-ghost"
+                        data-testid="cancel-notes-btn"
+                        disabled={busy}
+                        onClick={() => {
+                          setUserNotesDraft(task.userNotes ?? '')
+                          setNotesEditing(false)
+                        }}
+                      >
+                        {tr(locale, 'cancel')} Esc
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-primary"
+                        data-testid="save-notes-btn"
+                        disabled={busy}
+                        onClick={() => void commitInlineField('userNotes', userNotesDraft)}
+                      >
+                        {tr(locale, 'save')}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ) : userNotesDraft.trim() ? (
+                <div
+                  role="button"
+                  tabIndex={0}
+                  className="note-callout"
+                  title={locale === 'zh' ? '点击编辑我的备注' : 'Click to edit human note'}
+                  onClick={() => setNotesEditing(true)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault()
+                      setNotesEditing(true)
+                    }
+                  }}
+                >
+                  <div className="popover-label" style={{ color: 'var(--active-ink, var(--agy-active-fg))' }}>
+                    {tr(locale, 'humanNotesTitle')}
+                  </div>
+                  <div style={{ fontSize: 'var(--t-body)', whiteSpace: 'pre-line', color: 'var(--fg)' }}>
+                    {userNotesDraft}
+                  </div>
                 </div>
               ) : (
-                <textarea
-                  className="textarea-field"
-                  data-testid="human-notes-input"
-                  aria-label={tr(locale, 'humanNotesTitle')}
-                  rows={3}
-                  value={userNotesDraft}
-                  onChange={(e) => setUserNotesDraft(e.target.value)}
-                  placeholder={tr(locale, 'humanNotesPlaceholder')}
-                />
+                <button
+                  type="button"
+                  data-role="notes-empty-trigger"
+                  className="note-callout-empty"
+                  onClick={() => setNotesEditing(true)}
+                >
+                  {locale === 'zh' ? '+ 添加我的备注…' : '+ Add note…'}
+                </button>
               )}
-            </div>
+            </section>
 
-            {/* Zone 2: Subgoals Checklist & Progress */}
-            <div className="detail-section">
-              <div className="section-title">
-                <span className="tabular-nums">
-                  {tr(locale, 'subgoals')}
-                  {task.subgoalRollup.total > 0 && ` (${task.subgoalRollup.done}/${task.subgoalRollup.total})`}
-                </span>
+            {/* Human Task Supplementary Details / Follow-up Steps (surfaces non-empty prompt when Tab 2 is hidden) */}
+            {taskKind === 'human' && (Boolean(task.prompt.trim()) || contractEditing || contractDirty) && (
+              <section className="detail-capsule" data-testid="human-prompt-fold">
+                <button
+                  type="button"
+                  className="human-prompt-fold-toggle"
+                  aria-expanded={humanPromptOpen}
+                  data-testid="human-prompt-toggle"
+                  onClick={() => setHumanPromptOpen((v) => !v)}
+                >
+                  <span className="row-wrap" style={{ gap: 6, minWidth: 0 }}>
+                    <FileText size={12} aria-hidden="true" />
+                    <span style={{ fontWeight: 600 }}>
+                      {locale === 'zh' ? '补充细则 / 后续步骤' : 'Supplementary Details / Steps'}
+                    </span>
+                    {contractDirty && (
+                      <span className="badge badge-warn" data-testid="human-prompt-dirty-badge">
+                        {locale === 'zh' ? '未保存' : 'Unsaved'}
+                      </span>
+                    )}
+                  </span>
+                  <span className="row-wrap" style={{ gap: 6, flexShrink: 0 }}>
+                    {!humanPromptOpen && promptDraft.trim() && (
+                      <span className="human-prompt-fold-preview">{firstLinePreview(promptDraft)}</span>
+                    )}
+                    <ChevronDown
+                      size={13}
+                      style={{
+                        color: 'var(--fg-subtle)',
+                        transform: humanPromptOpen ? 'rotate(180deg)' : 'none',
+                        transition: 'transform 140ms ease',
+                      }}
+                    />
+                  </span>
+                </button>
+                {humanPromptOpen && (
+                  <div className="detail-capsule-body" data-testid="human-prompt-body">
+                    {contractEditing && (
+                      <div className="row-wrap" style={{ justifyContent: 'flex-end', gap: 4 }}>
+                        <button
+                          type="button"
+                          className="btn btn-xs btn-ghost"
+                          onClick={() => setContractExpanded((v) => !v)}
+                        >
+                          {contractExpanded ? tr(locale, 'collapseEditor') : tr(locale, 'expandEditor')}
+                        </button>
+                      </div>
+                    )}
+                    {renderPromptEditor({
+                      inputTestId: 'human-prompt-input',
+                      saveTestId: 'save-human-prompt-btn',
+                      cancelTestId: 'cancel-human-prompt-btn',
+                      ariaLabel: locale === 'zh' ? '补充细则 / 后续步骤' : 'Supplementary Details / Steps',
+                      placeholder:
+                        locale === 'zh'
+                          ? '补充细则或后续复算步骤 (Markdown)…'
+                          : 'Supplementary details or follow-up steps (Markdown)…',
+                      emptyLabel: locale === 'zh' ? '+ 添加补充细则…' : '+ Add supplementary details…',
+                    })}
+                  </div>
+                )}
+              </section>
+            )}
+
+            {/* Human Task Schedule + AI Prep Card (role: 'prep') */}
+            {taskKind === 'human' && (
+              <section style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                {!hideHumanReminderDedup && (
+                  <div data-role="human-task-reminder-card" className="fold-subpanel">
+                    <TaskScheduleBar
+                      task={task}
+                      locale={locale}
+                      defaultTimeZone={defaultTimeZone}
+                      sessionDefaultPermission={sessionDefaultPermission}
+                      busy={busy}
+                      onRunAction={runAction}
+                    />
+                  </div>
+                )}
+
+                <div className="fold-subpanel" data-testid="human-prep-card">
+                  <div className="row-wrap" style={{ justifyContent: 'space-between' }}>
+                    <span className="row-wrap" style={{ fontWeight: 600, fontSize: 'var(--t-label)' }}>
+                      <MessageSquare size={12} />
+                      <span>{locale === 'zh' ? '开工前 AI 准备 / 方案讨论' : 'Pre-work AI Prep (Optional)'}</span>
+                    </span>
+                    <button
+                      type="button"
+                      className="choice-chip"
+                      disabled={busy}
+                      onClick={() => setShowPrepComposer((v) => !v)}
+                    >
+                      {locale === 'zh' ? '+ 让 AI 准备方案' : '+ AI Prep'}
+                    </button>
+                  </div>
+
+                  {showPrepComposer && (
+                    <div className="row-wrap" style={{ gap: 6 }}>
+                      <input
+                        className="input-field"
+                        style={{ flex: 1, fontSize: 'var(--t-label)' }}
+                        value={prepPromptInput}
+                        onChange={(e) => setPrepPromptInput(e.target.value)}
+                        placeholder={
+                          locale === 'zh'
+                            ? '输入想让 AI 整理的方案或核对清单（不抢占本人执行权）…'
+                            : 'Ask AI for prep notes or protocol check…'
+                        }
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-primary"
+                        disabled={busy || !prepPromptInput.trim()}
+                        onClick={() =>
+                          void runAction(async () => {
+                            const res = await boardApi.dispatchPrepConversation(task.id, {
+                              prompt: prepPromptInput.trim(),
+                            })
+                            setPrepPromptInput('')
+                            setShowPrepComposer(false)
+                            onToast(
+                              locale === 'zh'
+                                ? `已创建 AI 准备会话 ${res.conversationId.slice(0, 8)}`
+                                : `Prep session started (${res.conversationId.slice(0, 8)})`,
+                            )
+                          })
+                        }
+                      >
+                        <Send size={11} />
+                        <span>{locale === 'zh' ? '开始准备' : 'Start Prep'}</span>
+                      </button>
+                    </div>
+                  )}
+
+                  {prepConvs.length > 0 && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      {prepConvs.map((c) => (
+                        <div key={c.conversationId} className="comment-card" style={{ padding: 8 }}>
+                          <div className="row-wrap" style={{ justifyContent: 'space-between' }}>
+                            <strong style={{ fontSize: 'var(--t-label)' }}>
+                              {c.title || c.conversationId.slice(0, 8)}
+                            </strong>
+                            <button
+                              type="button"
+                              className="btn btn-xs btn-ghost"
+                              onClick={() => void jumpFromTask(c.conversationId).then((r) => onToast(r.message))}
+                            >
+                              <ExternalLink size={11} />
+                              <span>{locale === 'zh' ? '查看会话' : 'Open'}</span>
+                            </button>
+                          </div>
+                          {c.summary && (
+                            <div style={{ fontSize: 'var(--t-micro)', color: 'var(--fg-muted)', marginTop: 3 }}>
+                              {c.summary}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </section>
+            )}
+
+            {/* Active Schedule / Reminder Bar promoted in Tab 1 */}
+            {taskKind !== 'human' && (task.schedule || task.reminderAt !== undefined) && (
+              <TaskScheduleBar
+                task={task}
+                locale={locale}
+                defaultTimeZone={defaultTimeZone}
+                sessionDefaultPermission={sessionDefaultPermission}
+                busy={busy}
+                onRunAction={runAction}
+              />
+            )}
+
+            {/* Complete Subgoals / Relay Batons Section + Anti-Misfire Dual Hotspots */}
+            <section data-role="subgoals-section" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div className="row-wrap" style={{ justifyContent: 'space-between' }}>
+                <div className="row-wrap" style={{ gap: 8 }}>
+                  <span style={{ fontSize: 'var(--t-label)', fontWeight: 600 }}>
+                    {taskKind === 'relay'
+                      ? locale === 'zh'
+                        ? '多棒接力流程'
+                        : 'Relay Batons'
+                      : taskKind === 'human'
+                        ? locale === 'zh'
+                          ? '我的执行步骤'
+                          : 'My Steps'
+                        : tr(locale, 'subgoals')}
+                  </span>
+                  {task.subgoalRollup.total > 0 && (
+                    <span className="mono tabular-nums" style={{ fontSize: 'var(--t-micro)', color: 'var(--fg-muted)' }}>
+                      {task.subgoalRollup.done}/{task.subgoalRollup.total}
+                    </span>
+                  )}
+                </div>
+
                 <div className="row-wrap">
                   {task.subgoalRollup.readyForReview && (
                     <span className="badge badge-ok">{tr(locale, 'readyForReview')}</span>
                   )}
-                  <button type="button" className="btn btn-xs btn-ghost" onClick={() => setShowBulkPlan((v) => !v)}>
-                    {tr(locale, 'planBreakdown')}
+                  <button
+                    type="button"
+                    data-role="subgoal-bulk-btn"
+                    className={`btn btn-xs btn-ghost${showBulkPlan ? ' is-active' : ''}`}
+                    onClick={() => setShowBulkPlan((v) => !v)}
+                  >
+                    <ListPlus size={12} />
+                    <span>{locale === 'zh' ? '+ 快捷拆解' : '+ Bulk Split'}</span>
                   </button>
                 </div>
               </div>
+
               {task.subgoalRollup.total > 0 && (
                 <div className="detail-progress-track">
                   <div
                     className="detail-progress-fill"
-                    style={{ width: `${Math.round((task.subgoalRollup.done / task.subgoalRollup.total) * 100)}%` }}
+                    style={{
+                      width: `${Math.round((task.subgoalRollup.done / task.subgoalRollup.total) * 100)}%`,
+                    }}
                   />
                 </div>
               )}
 
               {showBulkPlan && (
-                <div className="form-label">
+                <div className="fold-subpanel" data-role="subgoal-bulk-panel">
+                  <div className="step-hint-subtle">
+                    {locale === 'zh'
+                      ? '每行一条步骤；支持行首 [我] 设为本人执行、[可选] 设为可选项：'
+                      : 'One step per line; supports leading [human]/[我] and [optional]/[可选]:'}
+                  </div>
                   <textarea
+                    data-role="subgoal-bulk-input"
                     className="textarea-field"
                     rows={3}
                     value={bulkPlanText}
                     onChange={(e) => setBulkPlanText(e.target.value)}
-                    placeholder={tr(locale, 'subgoalsPlaceholder')}
+                    placeholder={
+                      locale === 'zh'
+                        ? '[AI] 提取实验组原始收敛误差\n[我] 目视核对异常样本点\n[可选] 导出补充材料对比表'
+                        : '[agent] Generate baseline table\n[human] Review chart labels\n[optional] Export SVG'
+                    }
                   />
                   <div className="row-wrap" style={{ justifyContent: 'flex-end' }}>
+                    <button type="button" className="btn btn-xs btn-ghost" onClick={() => setShowBulkPlan(false)}>
+                      {tr(locale, 'cancel')}
+                    </button>
                     <button
                       type="button"
+                      data-role="subgoal-bulk-submit"
                       className="btn btn-xs btn-primary"
-                      disabled={!bulkPlanText.trim()}
+                      disabled={busy || !bulkPlanText.trim()}
                       onClick={() =>
                         void runAction(async () => {
-                          const subgoals = bulkPlanText
-                            .split(/\r?\n/)
-                            .map((line) => line.trim())
-                            .filter(Boolean)
-                            .map((line) => {
-                              const isOpt = /^\[opt\]\s*/i.test(line)
-                              return {
-                                title: line.replace(/^\[opt\]\s*/i, '').trim(),
-                                required: !isOpt,
-                              }
-                            })
-                          if (subgoals.length > 0) {
-                            await boardApi.planBreakdown({ taskId: task.id, subgoals })
-                            setBulkPlanText('')
-                            setShowBulkPlan(false)
-                          }
-                        }, 'Added plan breakdown')
+                          await boardApi.planBreakdown({ taskId: task.id, linesText: bulkPlanText })
+                          setBulkPlanText('')
+                          setShowBulkPlan(false)
+                        }, locale === 'zh' ? '已批量拆解步骤' : 'Bulk steps added')
                       }
                     >
-                      {tr(locale, 'save')}
+                      {locale === 'zh' ? '批量拆解添加' : 'Add Steps'}
                     </button>
                   </div>
                 </div>
@@ -1597,36 +2611,75 @@ export function TaskDetailView({
                   onDragEnd={(e) => void handleSubgoalDragEnd(e)}
                 >
                   <SortableContext items={task.subgoals.map((s) => s.id)} strategy={verticalListSortingStrategy}>
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-                      {task.subgoals.map((sg) => (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                      {task.subgoals.map((sg, idx) => (
                         <SortableSubgoalItem
                           key={sg.id}
+                          taskId={task.id}
+                          taskKind={taskKind}
                           subgoal={sg}
+                          index={idx}
+                          total={task.subgoals.length}
+                          refs={task.refs}
+                          taskPrompt={task.prompt}
                           linkedConv={latestSubgoalConversation(task, sg)}
                           locale={locale}
                           busy={busy}
+                          expanded={expandedStepId === sg.id}
                           disabledDispatch={needsPerm || openExecution}
-                          onToggleStatus={(item, next) =>
-                            void runAction(() => boardApi.updateSubgoal(task.id, item.id, { status: next }))
+                          onToggleDone={(item, next) =>
+                            void runAction(
+                              () => boardApi.updateSubgoal(task.id, item.id, { status: next }),
+                              next === 'done'
+                                ? locale === 'zh'
+                                  ? `已完成：${item.title}`
+                                  : `Done: ${item.title}`
+                                : locale === 'zh'
+                                  ? `已重开：${item.title}`
+                                  : `Reopened: ${item.title}`,
+                              {
+                                labelZh: '步骤状态',
+                                labelEn: 'Step status',
+                                undo: async () => {
+                                  await boardApi.updateSubgoal(task.id, item.id, { status: item.status })
+                                },
+                              },
+                            )
                           }
-                          onToggleRequired={(item) =>
-                            void runAction(() => boardApi.updateSubgoal(task.id, item.id, { required: !item.required }))
+                          onToggleExpand={(id) => setExpandedStepId((cur) => (cur === id ? null : id))}
+                          onUpdateSubgoal={(sgId, patch, toastMsg) =>
+                            runAction(() => boardApi.updateSubgoal(task.id, sgId, patch), toastMsg)
                           }
-                          onDispatchSubgoal={(item, mode, opts) =>
-                            void runAction(async () => {
-                              const res = await handleDispatchFromDetail({
-                                subgoalId: item.id,
-                                mode,
-                                conversationId: opts?.conversationId,
-                                reworkInstructions: opts?.reworkInstructions,
-                              })
-                              onToast(`Dispatched subgoal (${mode}) -> ${res.conversationId.slice(0, 8)}`)
+                          onMove={handleMoveSubgoal}
+                          onDelete={(id) =>
+                            runAction(async () => {
+                              await boardApi.deleteSubgoal(task.id, id)
+                              if (expandedStepId === id) setExpandedStepId(null)
                             })
                           }
-                          onJump={(convId, opts) =>
-                            void boardApi.jumpToConversation(convId, opts).then((r) => onToast(r.message))
+                          onDispatchSubgoal={(item) =>
+                            runAction(async () => {
+                              const res = await handleDispatchFromDetail({ subgoalId: item.id, mode: 'new' })
+                              onToast(`Dispatched step -> ${res.conversationId.slice(0, 8)}`)
+                            })
                           }
-                          onDelete={(id) => void runAction(() => boardApi.deleteSubgoal(task.id, id))}
+                          onPrepStep={(item, prompt) =>
+                            runAction(async () => {
+                              const res = await boardApi.dispatchPrepConversation(task.id, {
+                                subgoalId: item.id,
+                                prompt,
+                              })
+                              onToast(
+                                locale === 'zh'
+                                  ? `已创建本步 AI 准备会话 ${res.conversationId.slice(0, 8)}`
+                                  : `Prep session started (${res.conversationId.slice(0, 8)})`,
+                              )
+                            })
+                          }
+                          onPreviewRef={(refId) =>
+                            void boardApi.previewRef(task.id, refId).then((res) => setPreview(res))
+                          }
+                          onJump={(convId) => void jumpFromTask(convId).then((r) => onToast(r.message))}
                         />
                       ))}
                     </div>
@@ -1634,360 +2687,92 @@ export function TaskDetailView({
                 </DndContext>
               )}
 
-              <div className="row-wrap">
+              {/* ALWAYS-VISIBLE BOTTOM INLINE ADD COMPOSER */}
+              <div className="subgoal-add-bar" data-role="subgoal-add-bar">
+                <Plus size={13} style={{ color: 'var(--fg-subtle)', flexShrink: 0 }} />
+                <button
+                  type="button"
+                  data-role="new-subgoal-assignee"
+                  className={`choice-chip${newSgAssignee === 'human' ? ' is-on' : ''}`}
+                  title={locale === 'zh' ? '切换步骤执行方（AI / 我执行）' : 'Toggle assignee'}
+                  onClick={() => setNewSgAssignee((cur) => (cur === 'human' ? 'agent' : 'human'))}
+                >
+                  {newSgAssignee === 'human' ? (
+                    <>
+                      <User size={10} />
+                      <span>{locale === 'zh' ? '我执行' : 'Human'}</span>
+                    </>
+                  ) : (
+                    <>
+                      <Bot size={10} />
+                      <span>{locale === 'zh' ? 'AI 步' : 'Agent'}</span>
+                    </>
+                  )}
+                </button>
                 <input
-                  className="input-field"
-                  style={{ flex: 1 }}
+                  data-role="new-subgoal-input"
+                  className="subgoal-add-input"
                   value={subgoalInput}
                   onChange={(e) => setSubgoalInput(e.target.value)}
-                  placeholder={tr(locale, 'addSubgoal')}
+                  placeholder={locale === 'zh' ? '添加步骤，回车确认…' : tr(locale, 'addSubgoal')}
+                  aria-label={tr(locale, 'addSubgoal')}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' && subgoalInput.trim()) {
                       e.preventDefault()
                       void runAction(async () => {
-                        await boardApi.addSubgoal(task.id, { title: subgoalInput.trim(), required: subgoalRequired })
+                        await boardApi.addSubgoal(task.id, {
+                          title: subgoalInput.trim(),
+                          required: subgoalRequired,
+                          assignee: newSgAssignee,
+                        })
                         setSubgoalInput('')
                       })
                     }
                   }}
                 />
-                <label className="row-wrap" style={{ fontSize: 11.5 }}>
-                  <input
-                    type="checkbox"
-                    checked={subgoalRequired}
-                    onChange={(e) => setSubgoalRequired(e.target.checked)}
-                  />
-                  <span>{tr(locale, 'required')}</span>
-                </label>
                 <button
                   type="button"
+                  data-role="new-subgoal-req"
+                  className={`choice-chip${subgoalRequired ? ' is-on' : ''}`}
+                  onClick={() => setSubgoalRequired((v) => !v)}
+                >
+                  {subgoalRequired ? tr(locale, 'required') : tr(locale, 'optional')}
+                </button>
+                <button
+                  type="button"
+                  data-role="new-subgoal-submit"
                   className="btn btn-xs"
-                  disabled={!subgoalInput.trim()}
+                  style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                  disabled={!subgoalInput.trim() || busy}
                   onClick={() =>
                     void runAction(async () => {
-                      await boardApi.addSubgoal(task.id, { title: subgoalInput.trim(), required: subgoalRequired })
+                      await boardApi.addSubgoal(task.id, {
+                        title: subgoalInput.trim(),
+                        required: subgoalRequired,
+                        assignee: newSgAssignee,
+                      })
                       setSubgoalInput('')
                     })
                   }
-                  aria-label={tr(locale, 'addSubgoal')}
                 >
-                  <Plus size={12} />
+                  {locale === 'zh' ? '添加' : 'Add'}
                 </button>
               </div>
-            </div>
-
-            {/* Zone 3: Properties & Neutral Schedule/Reminder Config */}
-            <div className="detail-section">
-              <div className="section-title">
-                <span>{tr(locale, 'propsAndSchedule')}</span>
-                <span
-                  className="text-muted tabular-nums"
-                  style={{ fontSize: 11, fontWeight: 400 }}
-                  title={formatCreatedStamp(task.createdAt, Date.now(), locale).full}
-                  data-testid="detail-created-at"
-                >
-                  {locale === 'zh'
-                    ? `加入于 ${formatCreatedStamp(task.createdAt, Date.now(), locale).full}`
-                    : `Added ${formatCreatedStamp(task.createdAt, Date.now(), locale).full}`}
-                </span>
-              </div>
-
-              <div className="detail-prop-3col">
-                <label className="detail-prop-cell">
-                  <span className="detail-prop-cell-label">{tr(locale, 'status')}</span>
-                  <div className="row-wrap" style={{ flexWrap: 'nowrap', gap: 4 }}>
-                    <select
-                      className="select-field"
-                      style={{ flex: 1, minWidth: 0, padding: '3px 6px' }}
-                      aria-label={tr(locale, 'status')}
-                      value={task.phase}
-                      onChange={(e) =>
-                        void runAction(
-                          () => boardApi.transitionTask(task.id, e.target.value as TaskPhase),
-                          tr(locale, 'saveSuccess'),
-                        )
-                      }
-                    >
-                      <option value="needs_you">{formatPhaseLabel('needs_you', locale)}</option>
-                      <option value="active">{formatPhaseLabel('active', locale)}</option>
-                      <option value="on_hold">{formatPhaseLabel('on_hold', locale)}</option>
-                      <option value="todo">{formatPhaseLabel('todo', locale)}</option>
-                      <option value="closed">{formatPhaseLabel('closed', locale)}</option>
-                    </select>
-                    <select
-                      className="select-field"
-                      style={{ flex: 1, minWidth: 0, padding: '3px 6px' }}
-                      aria-label={tr(locale, 'subPhase')}
-                      value={task.subPhase}
-                      onChange={(e) =>
-                        void runAction(
-                          () =>
-                            boardApi.transitionTask(task.id, task.phase, {
-                              subPhase: e.target.value as TaskSubPhase,
-                            }),
-                          tr(locale, 'saveSuccess'),
-                        )
-                      }
-                    >
-                      {SUBPHASES_BY_PHASE[task.phase].map((sp) => (
-                        <option key={sp} value={sp}>
-                          {formatPhaseSubPhaseLabel(task.phase, sp, locale)}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                </label>
-
-                <label className="detail-prop-cell">
-                  <span className="detail-prop-cell-label">{tr(locale, 'priority')}</span>
-                  <select
-                    className="select-field"
-                    style={{ padding: '3px 6px' }}
-                    aria-label={tr(locale, 'priority')}
-                    value={priorityDraft}
-                    onChange={(e) => setPriorityDraft(e.target.value as TaskPriority)}
-                  >
-                    <option value="urgent">{formatPriorityLabel('urgent', locale)}</option>
-                    <option value="high">{formatPriorityLabel('high', locale)}</option>
-                    <option value="normal">{formatPriorityLabel('normal', locale)}</option>
-                    <option value="low">{formatPriorityLabel('low', locale)}</option>
-                  </select>
-                </label>
-
-                <label className="detail-prop-cell">
-                  <span className="detail-prop-cell-label">
-                    <CalendarClock size={11} />
-                    <span>{tr(locale, 'dueAt')}</span>
-                  </span>
-                  <div className="row-wrap" style={{ flexWrap: 'nowrap', gap: 3 }}>
-                    <input
-                      className="input-field"
-                      type="datetime-local"
-                      style={{ flex: 1, minWidth: 0, padding: '3px 6px', fontSize: 11.5 }}
-                      value={dueAtDraft}
-                      onChange={(e) => setDueAtDraft(e.target.value)}
-                    />
-                    {dueAtDraft && (
-                      <button
-                        type="button"
-                        className="btn btn-xs btn-ghost"
-                        onClick={() => setDueAtDraft('')}
-                        title={tr(locale, 'clear')}
-                        aria-label={tr(locale, 'clear')}
-                      >
-                        <X size={11} />
-                      </button>
-                    )}
-                  </div>
-                </label>
-              </div>
-
-              <TaskScheduleBar
-                task={task}
-                locale={locale}
-                defaultTimeZone={defaultTimeZone}
-                sessionDefaultPermission={sessionDefaultPermission}
-                busy={busy}
-                onRunAction={runAction}
-              />
-            </div>
+            </section>
           </>
         ) : (
+          /* ==================== TAB 2: AGENT CONTROL PLANE ==================== */
           <>
-            {/* Tab 2 Zone 1: Agent Session & Human Intervention */}
-            <div className="detail-cta-bar">
-              <div className="row-wrap">
-                {openExecution ? (
-                  <>
-                    {primaryConv && (
-                      <button
-                        type="button"
-                        className="btn btn-primary"
-                        onClick={() =>
-                          void boardApi.jumpToConversation(primaryConv.conversationId).then((r) => onToast(r.message))
-                        }
-                      >
-                        <ExternalLink size={12} />
-                        <span>{tr(locale, 'openSession')}</span>
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="btn btn-ok"
-                      onClick={() =>
-                        void runAction(() => boardApi.settle(task.id, 'succeeded', 'Settled from UI'), 'Execution settled')
-                      }
-                    >
-                      {tr(locale, 'settleTurn')}
-                    </button>
-                  </>
-                ) : (
-                  <>
-                    {primaryConv ? (
-                      <>
-                        <button
-                          type="button"
-                          className="btn btn-primary"
-                          onClick={() =>
-                            void boardApi.jumpToConversation(primaryConv.conversationId).then((r) => onToast(r.message))
-                          }
-                        >
-                          <ExternalLink size={12} />
-                          <span>{tr(locale, 'openSession')}</span>
-                        </button>
-                        {canApproveReview && (
-                          isRecurringReview ? (
-                            <>
-                              <button type="button" className="btn btn-ok" onClick={handleAcceptRecurringRound}>
-                                <CheckCircle2 size={12} />
-                                <span>{tr(locale, 'acceptRound')}</span>
-                              </button>
-                              <button
-                                type="button"
-                                className="btn btn-xs btn-ghost"
-                                onClick={() =>
-                                  void runAction(async () => {
-                                    await boardApi.setSchedule(task.id, { enabled: false })
-                                    await boardApi.transitionTask(task.id, 'closed', { subPhase: 'done' })
-                                  }, locale === 'zh' ? '已完结并停用定时' : 'Closed & stopped schedule')
-                                }
-                              >
-                                <span>{tr(locale, 'closeAndStop')}</span>
-                              </button>
-                            </>
-                          ) : (
-                            <button
-                              type="button"
-                              className="btn btn-ok"
-                              onClick={() =>
-                                void runAction(
-                                  () => boardApi.transitionTask(task.id, 'closed', { subPhase: 'done' }),
-                                  tr(locale, 'approvePass'),
-                                )
-                              }
-                            >
-                              <CheckCircle2 size={12} />
-                              <span>{tr(locale, 'approvePass')}</span>
-                            </button>
-                          )
-                        )}
-                        {task.phase !== 'closed' && (
-                          <button
-                            type="button"
-                            className="btn"
-                            disabled={busy || needsPerm}
-                            onClick={() =>
-                              void runAction(
-                                () =>
-                                  handleDispatchFromDetail({
-                                    mode: 'resume',
-                                    conversationId: primaryConv.conversationId,
-                                  }),
-                                'Resumed session',
-                              )
-                            }
-                          >
-                            <RotateCcw size={12} />
-                            <span>{tr(locale, 'continueSession')}</span>
-                          </button>
-                        )}
-                      </>
-                    ) : (
-                      <>
-                        {isRecurringReview && (
-                          <>
-                            <button type="button" className="btn btn-ok" onClick={handleAcceptRecurringRound}>
-                              <CheckCircle2 size={12} />
-                              <span>{tr(locale, 'acceptRound')}</span>
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-xs btn-ghost"
-                              onClick={() =>
-                                void runAction(async () => {
-                                  await boardApi.setSchedule(task.id, { enabled: false })
-                                  await boardApi.transitionTask(task.id, 'closed', { subPhase: 'done' })
-                                }, locale === 'zh' ? '已完结并停用定时' : 'Closed & stopped schedule')
-                              }
-                            >
-                              <span>{tr(locale, 'closeAndStop')}</span>
-                            </button>
-                          </>
-                        )}
-                        <button
-                          type="button"
-                          className="btn btn-primary"
-                          disabled={busy || needsPerm}
-                          onClick={() =>
-                            void runAction(async () => {
-                              const res = await handleDispatchFromDetail({ mode: 'new' })
-                              onToast(`Started conversation ${res.conversationId.slice(0, 8)}`)
-                            })
-                          }
-                        >
-                          <Play size={12} />
-                          <span>
-                            {wsShortName ? `${tr(locale, 'startSessionIn')} ${wsShortName}` : tr(locale, 'startSession')}
-                          </span>
-                        </button>
-                      </>
-                    )}
-                  </>
-                )}
-              </div>
-
-              {!openExecution && primaryConv && (
-                <div className="row-wrap">
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-ghost"
-                    onClick={() =>
-                      void boardApi
-                        .jumpToConversation(primaryConv.conversationId, { split: 'right' })
-                        .then((r) => onToast(r.message))
-                    }
-                  >
-                    <Columns2 size={11} />
-                    <span>{tr(locale, 'splitRight')}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className={`btn btn-xs btn-ghost${showReworkBox ? ' is-active' : ''}`}
-                    disabled={busy || needsPerm}
-                    onClick={() => setShowReworkBox((v) => !v)}
-                  >
-                    <MessageSquareReply size={11} />
-                    <span>{tr(locale, 'rework')}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-ghost"
-                    disabled={busy || needsPerm}
-                    onClick={() =>
-                      void runAction(async () => {
-                        const res = await handleDispatchFromDetail({ mode: 'new' })
-                        onToast(`Started conversation ${res.conversationId.slice(0, 8)}`)
-                      })
-                    }
-                  >
-                    <Plus size={11} />
-                    <span>{tr(locale, 'relayNew')}</span>
-                  </button>
-                </div>
-              )}
-            </div>
-
-            {/* Inline Rework Input */}
-            {showReworkBox && primaryConv && !openExecution && (
-              <div className="row-wrap">
+            {/* Rework Box if active */}
+            {primaryConv && showReworkBox && (
+              <div className="detail-inline-rework">
                 <input
                   className="input-field"
-                  style={{ flex: 1 }}
+                  style={{ flex: 1, fontSize: 12 }}
                   value={reworkText}
                   onChange={(e) => setReworkText(e.target.value)}
                   placeholder={tr(locale, 'reworkPlaceholder')}
                   onKeyDown={(e) => {
-                    if (e.key === 'Escape') setShowReworkBox(false)
                     if (e.key === 'Enter' && !e.shiftKey && reworkText.trim() && !needsPerm && !busy) {
                       e.preventDefault()
                       void runAction(async () => {
@@ -2025,7 +2810,34 @@ export function TaskDetailView({
               </div>
             )}
 
-            {/* Tab 2 Zone 2: Agent Execution Contract / Task Plan (Markdown preview + expandable non-blocking editor) */}
+            {/* Handoff Capsule */}
+            <details className="detail-capsule" data-testid="handoff-capsule">
+              <summary>
+                <span className="row-wrap" style={{ gap: 6 }}>
+                  <Sparkles size={12} />
+                  <span style={{ fontWeight: 600 }}>{tr(locale, 'handoffCapsule')}</span>
+                  <span className="badge">
+                    {task.conversations.filter((c) => c.includeInHandoff && c.summary?.trim()).length}
+                  </span>
+                </span>
+              </summary>
+              <div className="detail-capsule-body">
+                {task.userNotes?.trim() && (
+                  <div>
+                    <strong>{tr(locale, 'capsuleHumanNotes')}:</strong> {task.userNotes.trim()}
+                  </div>
+                )}
+                <div>
+                  <strong>{tr(locale, 'capsuleGoal')}:</strong> {task.title}
+                </div>
+                <div>
+                  <strong>{tr(locale, 'capsuleNext')}:</strong>{' '}
+                  {task.nextAction?.trim() || task.prompt.trim().slice(0, 200) || '—'}
+                </div>
+              </div>
+            </details>
+
+            {/* Agent Execution Contract (Markdown Preview + Click-to-Edit Auto-Save) */}
             <div className="detail-contract-card" data-testid="agent-contract-card">
               <div className="section-title">
                 <span className="row-wrap" style={{ gap: 6 }}>
@@ -2049,17 +2861,18 @@ export function TaskDetailView({
                   <button
                     type="button"
                     className="btn btn-xs btn-ghost"
-                    onClick={() => setContractEditing((v) => !v)}
+                    onClick={() =>
+                      void runAction(
+                        () =>
+                          boardApi.updateTask(task.id, {
+                            writeGate: task.writeGate === 'locked' ? 'unlocked' : 'locked',
+                          }),
+                        task.writeGate === 'locked' ? 'Write Gate unlocked' : 'Write Gate locked',
+                      )
+                    }
                   >
-                    {contractEditing ? tr(locale, 'previewMode') : tr(locale, 'editMode')}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-primary"
-                    disabled={busy}
-                    onClick={() => handleSaveDetails()}
-                  >
-                    {tr(locale, 'save')}
+                    {task.writeGate === 'locked' ? <Lock size={11} /> : <Unlock size={11} />}
+                    <span>{task.writeGate === 'locked' ? tr(locale, 'writeGateLocked') : tr(locale, 'writeGateUnlocked')}</span>
                   </button>
                 </div>
               </div>
@@ -2070,36 +2883,51 @@ export function TaskDetailView({
                 </div>
               )}
 
-              {contractEditing ? (
-                <textarea
-                  className="textarea-field"
-                  data-testid="agent-contract-input"
-                  aria-label={tr(locale, 'agentContractTitle')}
-                  rows={contractExpanded ? 12 : 5}
-                  value={promptDraft}
-                  onChange={(e) => setPromptDraft(e.target.value)}
-                  placeholder={tr(locale, 'agentContractPlaceholder')}
-                />
-              ) : (
-                <div className="markdown-box" style={{ border: 'none', background: 'transparent', padding: 0 }}>
-                  {promptDraft.trim() ? (
-                    <MarkdownText content={promptDraft} />
-                  ) : (
-                    <span className="card-meta-line">{tr(locale, 'emptyNone')}</span>
-                  )}
-                </div>
-              )}
+              {renderPromptEditor({
+                inputTestId: 'agent-contract-input',
+                saveTestId: 'save-contract-btn',
+                cancelTestId: 'cancel-contract-btn',
+                ariaLabel: tr(locale, 'agentContractTitle'),
+                placeholder: tr(locale, 'agentContractPlaceholder'),
+                emptyLabel: locale === 'zh' ? '+ 添加执行指令…' : '+ Add contract…',
+              })}
             </div>
 
-            {/* Workspace Binding inside Agent Environment */}
-            <label className="form-label">
+            {!(task.schedule || task.reminderAt !== undefined) && (
+              <TaskScheduleBar
+                task={task}
+                locale={locale}
+                defaultTimeZone={defaultTimeZone}
+                sessionDefaultPermission={sessionDefaultPermission}
+                busy={busy}
+                onRunAction={runAction}
+              />
+            )}
+
+            {/* Workspace Binding */}
+            <div className="form-label">
               <span>{tr(locale, 'workspace')}</span>
-              <select
-                className="select-field"
-                aria-label={tr(locale, 'workspace')}
+              <PopoverMenu
+                compact
+                ariaLabel={tr(locale, 'workspace')}
                 value={selectedFolderChoiceKey}
-                onChange={(e) => {
-                  const val = e.target.value
+                options={[
+                  { value: '', label: `-- ${tr(locale, 'unboundBadge')} --` },
+                  ...(selectedFolderChoiceKey === '__custom_path__' && task.workspacePath
+                    ? [
+                        {
+                          value: '__custom_path__',
+                          label: `${task.workspaceLabel ? `${task.workspaceLabel} — ` : ''}${task.workspacePath}`,
+                        },
+                      ]
+                    : []),
+                  ...folderChoices.map((c) => ({
+                    value: c.key,
+                    label: `${c.pinned ? '★ ' : ''}${c.label}`,
+                    hint: c.folderPath,
+                  })),
+                ]}
+                onChange={(val) => {
                   if (!val) {
                     void runAction(
                       () => boardApi.updateTask(task.id, { workspaceId: null, workspacePath: null }),
@@ -2119,956 +2947,814 @@ export function TaskDetailView({
                     )
                   }
                 }}
-              >
-                <option value="">-- {tr(locale, 'unboundBadge')} --</option>
-                {selectedFolderChoiceKey === '__custom_path__' && task.workspacePath && (
-                  <option value="__custom_path__">
-                    {task.workspaceLabel ? `${task.workspaceLabel} — ` : ''}
-                    {task.workspacePath}
-                  </option>
-                )}
-                {folderChoices.map((c) => (
-                  <option key={c.key} value={c.key}>
-                    {c.pinned ? '★ ' : ''}
-                    {c.label}
-                  </option>
-                ))}
-              </select>
-            </label>
-
-            {/* Auxiliary Links, Refs & Collapsed Advanced Settings */}
-            <div className="detail-aux-zone">
-          {/* Linked Conversations */}
-          <div className="detail-aux-section">
-          <div className="section-title">
-            <span>{tr(locale, 'conversations')}</span>
-            <div className="row-wrap">
-              {task.workspacePath && (
-                <label className="row-wrap" style={{ fontSize: 11, fontWeight: 400 }}>
-                  <input
-                    type="checkbox"
-                    checked={showAllConvs}
-                    onChange={(e) => setShowAllConvs(e.target.checked)}
-                  />
-                  <span>{tr(locale, 'allWorkspaces')}</span>
-                </label>
-              )}
-              <span className="badge">{task.conversations.length}</span>
+              />
             </div>
-          </div>
 
-          {task.conversations.map((c) => {
-            const linkedSg = c.subgoalId ? task.subgoals.find((s) => s.id === c.subgoalId) : undefined
-            return (
-              <div key={`${c.subgoalId ?? ''}:${c.conversationId}`} className="row-wrap" style={{ justifyContent: 'space-between' }}>
-                <span className="card-meta-line" style={{ flex: 1, minWidth: 0 }}>
-                  <span className="badge">{formatConversationRole(c.role, locale)}</span>{' '}
-                  <FolderGit2 size={11} /> {c.title || c.conversationId.slice(0, 8)}
-                  {linkedSg ? ` · ${linkedSg.title}` : ''}
-                  {c.isIdle !== undefined ? (c.isIdle ? ' · idle' : ' · running') : ''}
-                  {c.summary?.trim() && (
-                    <span style={{ display: 'block', whiteSpace: 'normal', color: 'var(--agy-muted-fg)' }}>
-                      {c.summary.trim().slice(0, 160)}
-                    </span>
-                  )}
-                </span>
-                <div className="row-wrap">
-                  <button
-                    type="button"
-                    className={`btn btn-xs ${c.includeInHandoff ? 'btn-ok' : 'btn-ghost'}`}
-                    title={tr(locale, 'includeInHandoff')}
-                    disabled={busy}
-                    onClick={() =>
-                      void runAction(
-                        () =>
-                          boardApi.updateConversationMeta(task.id, {
-                            conversationId: c.conversationId,
-                            subgoalId: c.subgoalId,
-                            includeInHandoff: !c.includeInHandoff,
-                          }),
-                        c.includeInHandoff
-                          ? locale === 'zh'
-                            ? '已移出交接胶囊'
-                            : 'Removed from handoff'
-                          : locale === 'zh'
-                            ? '已纳入交接胶囊'
-                            : 'Added to handoff',
-                      )
-                    }
-                  >
-                    <Star size={11} fill={c.includeInHandoff ? 'currentColor' : 'none'} />
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-ghost"
-                    onClick={() => void boardApi.jumpToConversation(c.conversationId).then((r) => onToast(r.message))}
-                    title={tr(locale, 'openSession')}
-                  >
-                    <ExternalLink size={11} />
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-ghost"
-                    title={tr(locale, 'splitRight')}
-                    onClick={() =>
-                      void boardApi
-                        .jumpToConversation(c.conversationId, { split: 'right' })
-                        .then((r) => onToast(r.message))
-                    }
-                  >
-                    <Columns2 size={11} />
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-ghost"
-                    onClick={() =>
-                      void runAction(() => boardApi.unlinkConversation(task.id, c.conversationId, c.subgoalId ?? ''))
-                    }
-                    title={tr(locale, 'delete')}
-                  >
-                    <X size={11} />
-                  </button>
-                </div>
-              </div>
-            )
-          })}
-
-          <div className="row-wrap" style={{ marginBottom: 6 }}>
-            <input
-              className="input-field"
-              style={{ flex: '1 1 160px', fontSize: 11.5 }}
-              value={convSearch}
-              onChange={(e) => {
-                setConvSearch(e.target.value)
-                setConvLimit(100)
-              }}
-              placeholder={tr(locale, 'searchConversationsPlaceholder')}
-              data-testid="conv-search-input"
-            />
-            {convLoading && (
-              <span className="card-meta-line" style={{ fontSize: 11 }}>
-                {tr(locale, 'loadingConversations')}
-              </span>
-            )}
-            {convHasMore && (
-              <button
-                type="button"
-                className="btn btn-xs"
-                disabled={convLoading}
-                data-testid="conv-load-more-btn"
-                onClick={() => setConvLimit((n) => n + 100)}
-              >
-                {tr(locale, 'loadMoreConversations')}
-              </button>
-            )}
-          </div>
-
-          <div className="row-wrap">
-            <select
-              className="select-field"
-              style={{ flex: '1 1 160px' }}
-              value={bindConvId}
-              onChange={(e) => setBindConvId(e.target.value)}
-            >
-              <option value="">{tr(locale, 'bindConversation')}</option>
-              {workspaceConvs.map((c) => (
-                <option key={c.conversationId} value={c.conversationId}>
-                  {c.title} ({c.conversationId.slice(0, 8)})
-                </option>
-              ))}
-            </select>
-            <select
-              className="select-field"
-              style={{ width: 90 }}
-              value={bindRole}
-              onChange={(e) => setBindRole(e.target.value as ConversationRole)}
-              aria-label="Conversation role"
-            >
-              <option value="primary">{locale === 'zh' ? '主会话' : 'primary'}</option>
-              <option value="origin">{locale === 'zh' ? '来源' : 'origin'}</option>
-              <option value="worker">{locale === 'zh' ? '协作' : 'worker'}</option>
-              <option value="reviewer">{locale === 'zh' ? '审阅' : 'reviewer'}</option>
-              <option value="reference">{locale === 'zh' ? '参考' : 'reference'}</option>
-            </select>
-            {task.subgoals.length > 0 && (
-              <select
-                className="select-field"
-                style={{ maxWidth: 140 }}
-                value={bindSubgoalId}
-                onChange={(e) => {
-                  const nextSg = e.target.value
-                  setBindSubgoalId(nextSg)
-                  if (nextSg && bindRole === 'primary') setBindRole('worker')
-                }}
-                aria-label="Subgoal target"
-              >
-                <option value="">{tr(locale, 'taskLevel')}</option>
-                {task.subgoals.map((sg) => (
-                  <option key={sg.id} value={sg.id}>
-                    {sg.title}
-                  </option>
-                ))}
-              </select>
-            )}
-            <button
-              type="button"
-              className="btn btn-xs"
-              disabled={!bindConvId}
-              onClick={() =>
-                void runAction(async () => {
-                  await boardApi.linkConversation(task.id, {
-                    conversationId: bindConvId,
-                    role: bindRole,
-                    ...(bindSubgoalId ? { subgoalId: bindSubgoalId } : {}),
-                  })
-                  setBindConvId('')
-                }, 'Conversation linked')
-              }
-              aria-label={tr(locale, 'bindConversation')}
-            >
-              <Link2 size={11} />
-            </button>
-          </div>
-        </div>
-
-        {/* TaskSpace Deliverables / Refs */}
-        <div className="detail-aux-section">
-          <div className="section-title">
-            <span>{tr(locale, 'deliverables')}</span>
-            <span className="badge">{task.refs.length}</span>
-          </div>
-
-          {task.refs.map((ref) => {
-            const trimmedTarget = ref.target.trim()
-            const hasNonFileUriScheme =
-              /^[a-zA-Z][a-zA-Z0-9+.-]{1,}:/.test(trimmedTarget) && !trimmedTarget.toLowerCase().startsWith('file://')
-            const canFileView =
-              Boolean(sidecar?.ui?.toggleAuxPane) &&
-              (ref.kind === 'file' || ref.kind === 'artifact' || ref.kind === 'doc') &&
-              !hasNonFileUriScheme
-            const safeUrl = isSafeExternalUrl(trimmedTarget)
-            return (
-              <div key={ref.id} className="row-wrap" style={{ justifyContent: 'space-between' }}>
-                <span className="card-meta-line" style={{ flex: 1, minWidth: 0 }} title={ref.target}>
-                  <span className="badge">{ref.kind}</span>{' '}
-                  {ref.label ? <strong>{ref.label}: </strong> : null}
-                  {safeUrl ? (
-                    <a
-                      href={ref.target}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="md-link"
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      {ref.target}
-                    </a>
-                  ) : (
-                    ref.target
-                  )}
-                </span>
-                <div className="row-wrap">
-                  {safeUrl && (
-                    <a
-                      className="btn btn-xs btn-ghost"
-                      href={ref.target}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                    >
-                      <ExternalLink size={11} />
-                    </a>
-                  )}
-                  {canFileView && (
-                    <button
-                      type="button"
-                      className="btn btn-xs btn-ghost"
-                      onClick={() => void handleOpenRefInFileView(ref)}
-                      title={tr(locale, 'openInAuxFileView')}
-                    >
-                      <ExternalLink size={11} />
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="btn btn-xs"
-                    onClick={() => void boardApi.previewRef(task.id, ref.id).then((res) => setPreview(res))}
-                  >
-                    <Eye size={11} />
-                    <span>{tr(locale, 'preview')}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-ghost"
-                    onClick={() => void runAction(() => boardApi.removeRef(task.id, ref.id))}
-                    aria-label={tr(locale, 'delete')}
-                  >
-                    <Trash2 size={11} />
-                  </button>
-                </div>
-              </div>
-            )
-          })}
-
-          <div className="row-wrap">
-            <select
-              className="select-field"
-              value={refKind}
-              onChange={(e) => setRefKind(e.target.value as TaskRefKind)}
-            >
-              <option value="file">{locale === 'zh' ? '文件' : 'file'}</option>
-              <option value="url">{locale === 'zh' ? '链接' : 'url'}</option>
-              <option value="artifact">{locale === 'zh' ? '产物' : 'artifact'}</option>
-              <option value="command">{locale === 'zh' ? '命令' : 'command'}</option>
-              <option value="doc">{locale === 'zh' ? '文档' : 'doc'}</option>
-            </select>
-            <input
-              className="input-field"
-              style={{ flex: '1 1 130px' }}
-              value={refTarget}
-              onChange={(e) => setRefTarget(e.target.value)}
-              placeholder={tr(locale, 'addRefPlaceholder')}
-            />
-            <input
-              className="input-field"
-              style={{ width: 95 }}
-              value={refLabel}
-              onChange={(e) => setRefLabel(e.target.value)}
-              placeholder={tr(locale, 'refLabelPlaceholder')}
-            />
-            <button
-              type="button"
-              className="btn btn-xs"
-              disabled={!refTarget.trim()}
-              onClick={() =>
-                void runAction(async () => {
-                  await boardApi.addRef(task.id, {
-                    kind: refKind,
-                    target: refTarget.trim(),
-                    ...(refLabel.trim() ? { label: refLabel.trim() } : {}),
-                  })
-                  setRefTarget('')
-                  setRefLabel('')
-                })
-              }
-              aria-label={tr(locale, 'deliverables')}
-            >
-              <Plus size={12} />
-            </button>
-          </div>
-        </div>
-
-        {/* Progressive Disclosure: Collapsed Advanced Settings */}
-        <details className="fold-section" data-testid="advanced-settings-fold">
-          <summary className="fold-summary">
-            <span className="row-wrap">
-              <Sliders size={12} />
-              <span>{tr(locale, 'advancedSettings')}</span>
-              {advancedBadges.length > 0 && (
-                <span className="text-muted" style={{ fontWeight: 400, fontSize: 11 }}>
-                  · {advancedBadges.join(' · ')}
-                </span>
-              )}
-            </span>
-            <ChevronRight size={13} />
-          </summary>
-
-          <div className="fold-body">
-            {/* Sub-fold 1: Execution Prompt, Subfolder Override, Worktree & Model */}
-            <details className="fold-subitem">
-              <summary className="fold-summary">
-                <span className="row-wrap">
-                  <GitBranch size={12} />
-                  <span>{tr(locale, 'execAndWorktree')}</span>
-                </span>
-                <ChevronRight size={12} />
-              </summary>
-              <div className="fold-body">
-                <label className="form-label">
-                  <span>{tr(locale, 'nextAction')}</span>
-                  <input
-                    className="input-field"
-                    value={nextActionDraft}
-                    onChange={(e) => setNextActionDraft(e.target.value)}
-                    placeholder="Next concrete step"
-                  />
-                </label>
-
-                <div className="row-wrap">
-                  <input
-                    className="input-field"
-                    style={{ flex: 1, fontSize: 11.5 }}
-                    value={workspacePathDraft}
-                    onChange={(e) => setWorkspacePathDraft(e.target.value)}
-                    placeholder="Workspace subfolder path (optional)"
-                  />
-                  <button
-                    type="button"
-                    className="btn btn-xs"
-                    disabled={busy || workspacePathDraft.trim() === (task.workspacePath ?? '')}
-                    onClick={() =>
-                      void runAction(
-                        () => boardApi.updateTask(task.id, resolveWorkspacePatchForDraft(workspacePathDraft)),
-                        'Workspace path saved',
-                      )
-                    }
-                  >
-                    {tr(locale, 'applyPath')}
-                  </button>
-                </div>
-
-                <label className="form-label">
-                  <span>{tr(locale, 'tags')}</span>
-                  <input
-                    className="input-field"
-                    value={tagsDraft}
-                    onChange={(e) => setTagsDraft(e.target.value)}
-                  />
-                </label>
-
-                <div className="row-wrap">
-                  <label className="form-label" style={{ flex: '1 1 95px' }}>
-                    <span>{tr(locale, 'modeLabel')}</span>
-                    <input
-                      className="input-field"
-                      value={modeDraft}
-                      onChange={(e) => setModeDraft(e.target.value)}
-                      placeholder="code / plan"
-                    />
-                  </label>
-                  <label className="form-label" style={{ flex: '1 1 110px' }}>
-                    <span>{tr(locale, 'modelLabel')}</span>
-                    <input
-                      className="input-field"
-                      value={modelDraft}
-                      onChange={(e) => setModelDraft(e.target.value)}
-                      placeholder="optional"
-                    />
-                  </label>
-                  <label className="form-label" style={{ flex: '1 1 105px' }}>
-                    <span>{tr(locale, 'reasoningEffortLabel')}</span>
-                    <input
-                      className="input-field"
-                      value={effortDraft}
-                      onChange={(e) => setEffortDraft(e.target.value)}
-                      placeholder="low/med/high"
-                    />
-                  </label>
-                </div>
-
-                <div className="row-wrap" style={{ justifyContent: 'space-between' }}>
+            {/* Linked Conversations & TaskSpace Deliverables */}
+            <div className="detail-aux-zone">
+              <div className="detail-aux-section">
+                <div className="section-title">
+                  <span>{tr(locale, 'conversations')}</span>
                   <div className="row-wrap">
-                    <label className="row-wrap" style={{ fontSize: 11.5 }}>
-                      <input
-                        type="checkbox"
-                        checked={reuseDraft}
-                        onChange={(e) => setReuseDraft(e.target.checked)}
-                      />
-                      <span>{tr(locale, 'reuseSession')}</span>
-                    </label>
-                    <label className="row-wrap" style={{ fontSize: 11.5 }}>
-                      <input
-                        type="checkbox"
-                        checked={useWorktreeDraft}
-                        onChange={(e) => setUseWorktreeDraft(e.target.checked)}
-                      />
-                      <span>{tr(locale, 'useWorktree')}</span>
-                    </label>
-                  </div>
-                  <button type="button" className="btn btn-xs btn-primary" disabled={busy} onClick={() => handleSaveDetails()}>
-                    {tr(locale, 'save')}
-                  </button>
-                </div>
-
-                {(useWorktreeDraft || Boolean(task.worktreePath) || Boolean(worktreeDiff)) && (
-                  <div className="fold-subpanel">
-                    <div className="section-title">
-                      <span>Git Worktree</span>
-                      <div className="row-wrap">
-                        <button type="button" className="btn btn-xs" disabled={busy} onClick={() => void handleLoadDiff()}>
-                          {tr(locale, 'worktreeDiff')}
-                        </button>
-                        {(task.worktreePath || worktreeDiff?.worktreePath || worktreeDiff?.exists) && (
-                          <button
-                            type="button"
-                            className="btn btn-xs btn-danger"
-                            disabled={busy || openExecution}
-                            onClick={() =>
-                              void runAction(async () => {
-                                await boardApi.cleanupWorktree(task.id)
-                                setWorktreeDiff(null)
-                              }, 'Worktree cleaned up')
-                            }
-                          >
-                            {tr(locale, 'cleanupWorktree')}
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                    {(task.worktreePath || worktreeDiff?.worktreePath) && (
-                      <div className="card-meta-line" style={{ whiteSpace: 'normal' }}>
-                        {task.worktreeBranch || worktreeDiff?.branch ? `[${task.worktreeBranch || worktreeDiff?.branch}] ` : ''}
-                        {task.worktreePath || worktreeDiff?.worktreePath}
-                      </div>
+                    {task.workspacePath && (
+                      <label className="row-wrap" style={{ fontSize: 11, fontWeight: 400 }}>
+                        <input
+                          type="checkbox"
+                          checked={showAllConvs}
+                          onChange={(e) => setShowAllConvs(e.target.checked)}
+                        />
+                        <span>{tr(locale, 'allWorkspaces')}</span>
+                      </label>
                     )}
-                    {worktreeDiff && renderWorktreeDiffBox(worktreeDiff)}
-                  </div>
-                )}
-              </div>
-            </details>
-
-            {/* Sub-fold 2: Write Gate, Permission & Handover Bundle */}
-            <details className="fold-subitem">
-              <summary className="fold-summary">
-                <span className="row-wrap">
-                  <Lock size={12} />
-                  <span>{tr(locale, 'gateAndHandover')}</span>
-                </span>
-                <ChevronRight size={12} />
-              </summary>
-              <div className="fold-body">
-                <div className="row-wrap" style={{ justifyContent: 'space-between' }}>
-                  <button
-                    type="button"
-                    className={`btn btn-xs ${task.writeGate === 'locked' ? 'btn-danger' : ''}`}
-                    onClick={() =>
-                      void runAction(
-                        () =>
-                          boardApi.updateTask(task.id, {
-                            writeGate: task.writeGate === 'locked' ? 'unlocked' : 'locked',
-                          }),
-                        task.writeGate === 'locked' ? 'Write Gate unlocked' : 'Write Gate locked',
-                      )
-                    }
-                  >
-                    {task.writeGate === 'locked' ? <Lock size={11} /> : <Unlock size={11} />}
-                    <span>{task.writeGate === 'locked' ? tr(locale, 'writeGateLocked') : tr(locale, 'writeGateUnlocked')}</span>
-                  </button>
-
-                  {task.phase !== 'closed' && !openExecution && (
-                    <div className="row-wrap">
-                      {task.subgoalRollup.requiredRemaining > 0 && (
-                        <button
-                          type="button"
-                          className="btn btn-xs"
-                          onClick={() =>
-                            void runAction(
-                              () => boardApi.transitionTask(task.id, 'closed', { subPhase: 'done', force: true }),
-                              'Force closed',
-                            )
-                          }
-                        >
-                          {tr(locale, 'forceClose')}
-                        </button>
-                      )}
+                    <span className="badge">{task.conversations.length}</span>
+                    {!openExecution && (
                       <button
                         type="button"
                         className="btn btn-xs"
+                        disabled={busy || needsPerm}
                         onClick={() =>
-                          void runAction(
-                            () => boardApi.transitionTask(task.id, 'closed', { subPhase: 'cancelled' }),
-                            'Task cancelled',
-                          )
+                          void runAction(async () => {
+                            const res = await handleDispatchFromDetail({ mode: 'new' })
+                            onToast(`Started conversation ${res.conversationId.slice(0, 8)}`)
+                          })
                         }
                       >
-                        {tr(locale, 'cancelTask')}
+                        <Play size={10} />
+                        <span>{primaryConv ? tr(locale, 'relayNew') : tr(locale, 'startSession')}</span>
                       </button>
+                    )}
+                  </div>
+                </div>
+
+                {task.conversations.map((c) => {
+                  const linkedSg = c.subgoalId ? task.subgoals.find((s) => s.id === c.subgoalId) : undefined
+                  return (
+                    <div key={`${c.subgoalId ?? ''}:${c.conversationId}`} className="row-wrap" style={{ justifyContent: 'space-between' }}>
+                      <span className="card-meta-line" style={{ flex: 1, minWidth: 0 }}>
+                        <span className="badge">{formatConversationRole(c.role, locale)}</span>{' '}
+                        <FolderGit2 size={11} /> {c.title || c.conversationId.slice(0, 8)}
+                        {linkedSg ? ` · ${linkedSg.title}` : ''}
+                      </span>
+                      <div className="row-wrap">
+                        <button
+                          type="button"
+                          className={`btn btn-xs ${c.includeInHandoff ? 'btn-ok' : 'btn-ghost'}`}
+                          title={tr(locale, 'includeInHandoff')}
+                          disabled={busy}
+                          onClick={() =>
+                            void runAction(() =>
+                              boardApi.updateConversationMeta(task.id, {
+                                conversationId: c.conversationId,
+                                subgoalId: c.subgoalId,
+                                includeInHandoff: !c.includeInHandoff,
+                              }),
+                            )
+                          }
+                        >
+                          <Star size={11} fill={c.includeInHandoff ? 'currentColor' : 'none'} />
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-xs btn-ghost"
+                          onClick={() => void jumpFromTask(c.conversationId).then((r) => onToast(r.message))}
+                        >
+                          <ExternalLink size={11} />
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-xs btn-ghost"
+                          onClick={() =>
+                            void jumpFromTask(c.conversationId, { split: 'right' }).then((r) => onToast(r.message))
+                          }
+                          title={tr(locale, 'splitRight')}
+                        >
+                          <Columns2 size={11} />
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-xs btn-ghost"
+                          onClick={() =>
+                            void runAction(() => boardApi.unlinkConversation(task.id, c.conversationId, c.subgoalId ?? ''))
+                          }
+                        >
+                          <X size={11} />
+                        </button>
+                      </div>
                     </div>
+                  )
+                })}
+
+                <div className="row-wrap" style={{ marginBottom: 6 }}>
+                  <input
+                    className="input-field"
+                    style={{ flex: '1 1 160px', fontSize: 11.5 }}
+                    value={convSearch}
+                    onChange={(e) => {
+                      setConvSearch(e.target.value)
+                      setConvLimit(100)
+                    }}
+                    placeholder={tr(locale, 'searchConversationsPlaceholder')}
+                    data-testid="conv-search-input"
+                  />
+                  {convLoading && <span className="card-meta-line">{tr(locale, 'loadingConversations')}</span>}
+                  {convHasMore && (
+                    <button
+                      type="button"
+                      className="btn btn-xs"
+                      disabled={convLoading}
+                      data-testid="conv-load-more-btn"
+                      onClick={() => setConvLimit((n) => n + 100)}
+                    >
+                      {tr(locale, 'loadMoreConversations')}
+                    </button>
                   )}
                 </div>
 
                 <div className="row-wrap">
-                  <label className="form-label" style={{ width: 155 }}>
-                    <span>{tr(locale, 'permission')}</span>
-                    <select
-                      className="select-field"
-                      value={permissionDraft}
-                      onChange={(e) => setPermissionDraft(e.target.value as TaskPermission | '')}
-                    >
-                      <option value="">inherit</option>
-                      <option value="read-only">read-only</option>
-                      <option value="workspace-write">workspace-write</option>
-                      <option value="danger-full-access">danger-full-access</option>
-                    </select>
-                  </label>
+                  <PopoverMenu
+                    compact
+                    ariaLabel={tr(locale, 'bindConversation')}
+                    value={bindConvId}
+                    options={[
+                      { value: '', label: tr(locale, 'bindConversation') },
+                      ...workspaceConvs.map((c) => ({
+                        value: c.conversationId,
+                        label: `${c.title || c.conversationId.slice(0, 8)} (${c.conversationId.slice(0, 8)})`,
+                      })),
+                    ]}
+                    onChange={(val) => setBindConvId(val)}
+                  />
+                  <PopoverMenu
+                    compact
+                    ariaLabel="Conversation role"
+                    value={bindRole}
+                    options={[
+                      { value: 'primary', label: locale === 'zh' ? '主会话' : 'primary' },
+                      { value: 'origin', label: locale === 'zh' ? '来源' : 'origin' },
+                      { value: 'worker', label: locale === 'zh' ? '协作' : 'worker' },
+                      { value: 'reviewer', label: locale === 'zh' ? '审阅' : 'reviewer' },
+                      { value: 'prep', label: locale === 'zh' ? '准备' : 'prep' },
+                      { value: 'reference', label: locale === 'zh' ? '参考' : 'reference' },
+                    ]}
+                    onChange={(val) => setBindRole(val as ConversationRole)}
+                  />
+                  {task.subgoals.length > 0 && (
+                    <PopoverMenu
+                      compact
+                      ariaLabel="Subgoal target"
+                      value={bindSubgoalId}
+                      options={[
+                        { value: '', label: tr(locale, 'taskLevel') },
+                        ...task.subgoals.map((sg) => ({ value: sg.id, label: sg.title })),
+                      ]}
+                      onChange={(nextSg) => {
+                        setBindSubgoalId(nextSg)
+                        if (nextSg && bindRole === 'primary') setBindRole('worker')
+                      }}
+                    />
+                  )}
                   <button
                     type="button"
                     className="btn btn-xs"
-                    style={{ alignSelf: 'flex-end' }}
-                    disabled={busy}
-                    onClick={() => handleSaveDetails()}
+                    disabled={!bindConvId}
+                    onClick={() =>
+                      void runAction(async () => {
+                        await boardApi.linkConversation(task.id, {
+                          conversationId: bindConvId,
+                          role: bindRole,
+                          ...(bindSubgoalId ? { subgoalId: bindSubgoalId } : {}),
+                        })
+                        setBindConvId('')
+                      }, 'Conversation linked')
+                    }
+                    aria-label={tr(locale, 'bindConversation')}
                   >
-                    {tr(locale, 'save')}
+                    <Link2 size={11} />
                   </button>
                 </div>
+              </div>
 
-                <div className="fold-subpanel">
-                  <div className="section-title">
-                    <span>{tr(locale, 'handoverBundle')}</span>
-                    {task.handover && (
-                      <span className="badge">
-                        {task.handover.permission ?? 'inherit'} · {task.handover.references.length} refs
+              <div className="detail-aux-section">
+                <div className="section-title">
+                  <span>{tr(locale, 'deliverables')}</span>
+                  <span className="badge">{task.refs.length}</span>
+                </div>
+
+                {task.refs.map((ref) => {
+                  const trimmedTarget = ref.target.trim()
+                  const hasNonFileUriScheme =
+                    /^[a-zA-Z][a-zA-Z0-9+.-]{1,}:/.test(trimmedTarget) &&
+                    !trimmedTarget.toLowerCase().startsWith('file://')
+                  const canFileView =
+                    Boolean(sidecar?.ui?.toggleAuxPane) &&
+                    (ref.kind === 'file' || ref.kind === 'artifact' || ref.kind === 'doc') &&
+                    !hasNonFileUriScheme
+                  const safeUrl = isSafeExternalUrl(trimmedTarget)
+                  return (
+                    <div key={ref.id} className="row-wrap" style={{ justifyContent: 'space-between' }}>
+                      <span className="card-meta-line" style={{ flex: 1, minWidth: 0 }} title={ref.target}>
+                        <span className="badge">{ref.kind}</span>{' '}
+                        {ref.label ? <strong>{ref.label}: </strong> : null}
+                        {safeUrl ? (
+                          <a href={ref.target} target="_blank" rel="noopener noreferrer" className="md-link">
+                            {ref.target}
+                          </a>
+                        ) : (
+                          ref.target
+                        )}
+                      </span>
+                      <div className="row-wrap">
+                        {canFileView && (
+                          <button
+                            type="button"
+                            className="btn btn-xs btn-ghost"
+                            onClick={() => void handleOpenRefInFileView(ref)}
+                            title={tr(locale, 'openInAuxFileView')}
+                          >
+                            <ExternalLink size={11} />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="btn btn-xs"
+                          onClick={() => void boardApi.previewRef(task.id, ref.id).then((res) => setPreview(res))}
+                        >
+                          <Eye size={11} />
+                          <span>{tr(locale, 'preview')}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-xs btn-ghost"
+                          onClick={() => void runAction(() => boardApi.removeRef(task.id, ref.id))}
+                          aria-label={tr(locale, 'delete')}
+                        >
+                          <Trash2 size={11} />
+                        </button>
+                      </div>
+                    </div>
+                  )
+                })}
+
+                <div className="row-wrap">
+                  <PopoverMenu
+                    compact
+                    ariaLabel="Ref kind"
+                    value={refKind}
+                    options={[
+                      { value: 'file', label: locale === 'zh' ? '文件' : 'file' },
+                      { value: 'url', label: locale === 'zh' ? '链接' : 'url' },
+                      { value: 'artifact', label: locale === 'zh' ? '产物' : 'artifact' },
+                      { value: 'command', label: locale === 'zh' ? '命令' : 'command' },
+                      { value: 'doc', label: locale === 'zh' ? '文档' : 'doc' },
+                    ]}
+                    onChange={(val) => setRefKind(val as TaskRefKind)}
+                  />
+                  <input
+                    className="input-field"
+                    style={{ flex: '1 1 130px' }}
+                    value={refTarget}
+                    onChange={(e) => setRefTarget(e.target.value)}
+                    placeholder={tr(locale, 'addRefPlaceholder')}
+                  />
+                  <input
+                    className="input-field"
+                    style={{ width: 95 }}
+                    value={refLabel}
+                    onChange={(e) => setRefLabel(e.target.value)}
+                    placeholder={tr(locale, 'refLabelPlaceholder')}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    disabled={!refTarget.trim()}
+                    onClick={() =>
+                      void runAction(async () => {
+                        await boardApi.addRef(task.id, {
+                          kind: refKind,
+                          target: refTarget.trim(),
+                          ...(refLabel.trim() ? { label: refLabel.trim() } : {}),
+                        })
+                        setRefTarget('')
+                        setRefLabel('')
+                      })
+                    }
+                    aria-label={tr(locale, 'deliverables')}
+                  >
+                    <Plus size={12} />
+                  </button>
+                </div>
+              </div>
+
+              {/* Collapsed Advanced Settings */}
+              <details className="fold-section" data-testid="advanced-settings-fold">
+                <summary className="fold-summary">
+                  <span className="row-wrap">
+                    <Sliders size={12} />
+                    <span>{tr(locale, 'advancedSettings')}</span>
+                    {advancedBadges.length > 0 && (
+                      <span className="text-muted" style={{ fontWeight: 400, fontSize: 11 }}>
+                        · {advancedBadges.join(' · ')}
                       </span>
                     )}
-                  </div>
-                  <div className="row-wrap">
-                    <label className="form-label" style={{ flex: '1 1 140px' }}>
-                      <span>{tr(locale, 'workspace')}</span>
-                      <select
-                        className="select-field"
-                        value={handoverWsId}
-                        onChange={(e) => setHandoverWsId(e.target.value)}
-                      >
-                        <option value="">-- Inherit task workspace --</option>
-                        {workspaces.map((ws) => (
-                          <option key={ws.id} value={ws.id}>
-                            {ws.name} ({ws.id})
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                    <label className="form-label" style={{ width: 105 }}>
-                      <span>{tr(locale, 'handoverMode')}</span>
-                      <input
-                        className="input-field"
-                        value={handoverMode}
-                        onChange={(e) => setHandoverMode(e.target.value)}
-                        placeholder="code / plan"
-                      />
-                    </label>
-                    <label className="form-label" style={{ width: 135 }}>
-                      <span>{tr(locale, 'permission')}</span>
-                      <select
-                        className="select-field"
-                        value={handoverPerm}
-                        onChange={(e) => setHandoverPerm(e.target.value as TaskPermission | '')}
-                      >
-                        <option value="">inherit</option>
-                        <option value="read-only">read-only</option>
-                        <option value="workspace-write">workspace-write</option>
-                        <option value="danger-full-access">danger-full-access</option>
-                      </select>
-                    </label>
-                  </div>
-                  <label className="form-label">
-                    <span>{tr(locale, 'handoverRefs')}</span>
-                    <textarea
-                      className="textarea-field"
-                      rows={2}
-                      value={handoverRefsRaw}
-                      onChange={(e) => setHandoverRefsRaw(e.target.value)}
-                      placeholder="src/client/App.tsx&#10;README.md"
-                    />
-                  </label>
-                  <div className="row-wrap" style={{ justifyContent: 'flex-end' }}>
-                    {task.handover && (
-                      <button
-                        type="button"
-                        className="btn btn-xs btn-danger"
-                        disabled={busy}
-                        onClick={() =>
-                          void runAction(() => boardApi.updateTask(task.id, { handover: null }), 'Handover cleared')
-                        }
-                      >
-                        {tr(locale, 'clearHandover')}
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="btn btn-xs"
-                      disabled={busy}
-                      onClick={() => {
-                        const refs = handoverRefsRaw
-                          .split(/\r?\n/)
-                          .map((s) => s.trim())
-                          .filter(Boolean)
-                        void runAction(
-                          () =>
-                            boardApi.updateTask(task.id, {
-                              handover: {
-                                ...(handoverWsId.trim() ? { workspaceId: handoverWsId.trim() } : {}),
-                                ...(handoverMode.trim() ? { mode: handoverMode.trim() } : {}),
-                                ...(handoverPerm ? { permission: handoverPerm } : {}),
-                                references: refs,
-                              },
-                            }),
-                          'Handover saved',
-                        )
-                      }}
-                    >
-                      {tr(locale, 'saveHandover')}
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </details>
+                  </span>
+                  <ChevronRight size={13} />
+                </summary>
 
-            {/* Sub-fold 3: Context Freeze Snapshot */}
-            <details className="fold-subitem">
-              <summary className="fold-summary">
-                <span>{tr(locale, 'freezeSnapshot')}</span>
-                <ChevronRight size={12} />
-              </summary>
-              <div className="fold-body">
-                <div className="row-wrap" style={{ justifyContent: 'flex-end' }}>
-                  <button type="button" className="btn btn-xs" onClick={() => setShowPasteBox((v) => !v)}>
-                    {tr(locale, 'pasteFreeze')}
-                  </button>
-                </div>
-                {showPasteBox && (
-                  <div className="form-label">
-                    <textarea
-                      className="textarea-field"
-                      rows={4}
-                      value={freezePaste}
-                      onChange={(e) => setFreezePaste(e.target.value)}
-                      placeholder={'<<<FREEZE\nGoal:\n...\nProgress:\n...\nNext:\n...\n>>>FREEZE'}
-                    />
-                    <button
-                      type="button"
-                      className="btn btn-xs"
-                      onClick={() => {
-                        const parsed = parseFreezeRequest(freezePaste)
-                        if (!parsed.ok) {
-                          onToast(parsed.error.message)
-                          return
-                        }
-                        setFreezeGoal(parsed.snapshot.goal)
-                        setFreezeProgress(parsed.snapshot.progress)
-                        setFreezeNext(parsed.snapshot.next)
-                        setShowPasteBox(false)
-                        if (parsed.warnings.includes('redacted')) onToast('Sensitive credentials redacted!')
-                      }}
-                    >
-                      {tr(locale, 'applyParsedFreeze')}
-                    </button>
-                  </div>
-                )}
-                <input
-                  className="input-field"
-                  value={freezeGoal}
-                  onChange={(e) => setFreezeGoal(e.target.value)}
-                  placeholder={tr(locale, 'goal')}
-                />
-                <input
-                  className="input-field"
-                  value={freezeProgress}
-                  onChange={(e) => setFreezeProgress(e.target.value)}
-                  placeholder={tr(locale, 'progress')}
-                />
-                <input
-                  className="input-field"
-                  value={freezeNext}
-                  onChange={(e) => setFreezeNext(e.target.value)}
-                  placeholder={tr(locale, 'next')}
-                />
-                <div className="row-wrap" style={{ justifyContent: 'flex-end' }}>
-                  <button
-                    type="button"
-                    className="btn btn-xs"
-                    data-testid="save-freeze-btn"
-                    onClick={() => {
-                      const hasAny = Boolean(freezeGoal.trim() || freezeProgress.trim() || freezeNext.trim())
-                      void runAction(
-                        () =>
-                          boardApi.updateTask(task.id, {
-                            freeze: hasAny
-                              ? { goal: freezeGoal.trim(), progress: freezeProgress.trim(), next: freezeNext.trim() }
-                              : null,
-                          }),
-                        hasAny ? 'Freeze snapshot saved' : 'Freeze snapshot cleared',
-                      )
-                    }}
-                  >
-                    {tr(locale, 'save')}
-                  </button>
-                </div>
-              </div>
-            </details>
-
-            {/* Sub-fold 5: Comments, Execution History & Events */}
-            <details className="fold-subitem">
-              <summary className="fold-summary">
-                <span className="row-wrap">
-                  <MessageSquare size={12} />
-                  <span>{tr(locale, 'commentsAndHistory')}</span>
-                </span>
-                <ChevronRight size={12} />
-              </summary>
-              <div className="fold-body">
-                {comments.length > 0 && (
-                  <div className="comments-list">
-                    {comments.map((c) => (
-                      <div key={c.id} className="comment-card">
-                        <div className="comment-meta">
-                          <strong>{c.author || 'user'}</strong>
-                          <span>{new Date(c.createdAt).toLocaleString()}</span>
-                        </div>
-                        <MarkdownText content={c.bodyMd} />
+                <div className="fold-body">
+                  <details className="fold-subitem">
+                    <summary className="fold-summary">
+                      <span className="row-wrap">
+                        <GitBranch size={12} />
+                        <span>{tr(locale, 'execAndWorktree')}</span>
+                      </span>
+                      <ChevronRight size={12} />
+                    </summary>
+                    <div className="fold-body">
+                      <label className="form-label">
+                        <span>{tr(locale, 'nextAction')}</span>
+                        <input
+                          className="input-field"
+                          value={nextActionDraft}
+                          onChange={(e) => setNextActionDraft(e.target.value)}
+                          onKeyDown={handleExecMetaKeyDown}
+                        />
+                      </label>
+                      <div className="row-wrap">
+                        <input
+                          className="input-field"
+                          style={{ flex: 1, fontSize: 11.5 }}
+                          value={workspacePathDraft}
+                          onChange={(e) => setWorkspacePathDraft(e.target.value)}
+                          placeholder="Workspace subfolder path (optional)"
+                        />
+                        <button
+                          type="button"
+                          className="btn btn-xs"
+                          disabled={busy || workspacePathDraft.trim() === (task.workspacePath ?? '')}
+                          onClick={() =>
+                            void runAction(
+                              () => boardApi.updateTask(task.id, resolveWorkspacePatchForDraft(workspacePathDraft)),
+                              'Workspace path saved',
+                            )
+                          }
+                        >
+                          {tr(locale, 'applyPath')}
+                        </button>
                       </div>
-                    ))}
-                  </div>
-                )}
+                      <label className="form-label">
+                        <span>{tr(locale, 'tags')}</span>
+                        <input
+                          className="input-field"
+                          value={tagsDraft}
+                          onChange={(e) => setTagsDraft(e.target.value)}
+                          onKeyDown={handleExecMetaKeyDown}
+                        />
+                        <div className="row-wrap" style={{ marginTop: 4, gap: 4 }}>
+                          {CURATED_BOARD_TAGS.map((preset) => {
+                            const activeList = tagsDraft
+                              .split(',')
+                              .map((s) => s.trim())
+                              .filter(Boolean)
+                            const isSelected = activeList.some((s) => s.toLowerCase() === preset)
+                            return (
+                              <button
+                                key={preset}
+                                type="button"
+                                className={`btn btn-xs btn-pill${isSelected ? ' is-active' : ''}`}
+                                onClick={() => {
+                                  const next = isSelected
+                                    ? activeList.filter((s) => s.toLowerCase() !== preset)
+                                    : [...activeList, preset]
+                                  setTagsDraft(next.join(', '))
+                                }}
+                              >
+                                #{preset}
+                              </button>
+                            )
+                          })}
+                        </div>
+                      </label>
+                      <div className="row-wrap">
+                        <label className="form-label" style={{ flex: '1 1 95px' }}>
+                          <span>{tr(locale, 'modeLabel')}</span>
+                          <input
+                            className="input-field"
+                            value={modeDraft}
+                            onChange={(e) => setModeDraft(e.target.value)}
+                            onKeyDown={handleExecMetaKeyDown}
+                          />
+                        </label>
+                        <label className="form-label" style={{ flex: '1 1 110px' }}>
+                          <span>{tr(locale, 'modelLabel')}</span>
+                          <input
+                            className="input-field"
+                            value={modelDraft}
+                            onChange={(e) => setModelDraft(e.target.value)}
+                            onKeyDown={handleExecMetaKeyDown}
+                          />
+                        </label>
+                        <label className="form-label" style={{ flex: '1 1 105px' }}>
+                          <span>{tr(locale, 'reasoningEffortLabel')}</span>
+                          <input
+                            className="input-field"
+                            value={effortDraft}
+                            onChange={(e) => setEffortDraft(e.target.value)}
+                            onKeyDown={handleExecMetaKeyDown}
+                          />
+                        </label>
+                      </div>
+                      <div className="row-wrap" style={{ justifyContent: 'space-between' }}>
+                        <div className="row-wrap">
+                          <label className="row-wrap" style={{ fontSize: 11.5 }}>
+                            <input
+                              type="checkbox"
+                              checked={reuseDraft}
+                              disabled={busy}
+                              onChange={(e) => {
+                                const next = e.target.checked
+                                setReuseDraft(next)
+                                void runAction(() => boardApi.updateTask(task.id, { reuseSession: next }), tr(locale, 'saveSuccess'))
+                              }}
+                            />
+                            <span>{tr(locale, 'reuseSession')}</span>
+                          </label>
+                          <label className="row-wrap" style={{ fontSize: 11.5 }}>
+                            <input
+                              type="checkbox"
+                              checked={useWorktreeDraft}
+                              disabled={busy}
+                              onChange={(e) => {
+                                const next = e.target.checked
+                                setUseWorktreeDraft(next)
+                                void runAction(() => boardApi.updateTask(task.id, { useWorktree: next }), tr(locale, 'saveSuccess'))
+                              }}
+                            />
+                            <span>{tr(locale, 'useWorktree')}</span>
+                          </label>
+                        </div>
+                        {execMetaDirty && (
+                          <div className="detail-dirty-actions" style={{ marginTop: 0 }}>
+                            <button type="button" className="btn btn-xs btn-ghost" disabled={busy} onClick={handleCancelExecMeta}>
+                              {tr(locale, 'cancel')} Esc
+                            </button>
+                            <button type="button" className="btn btn-xs btn-primary" disabled={busy} onClick={handleSaveExecMeta}>
+                              {tr(locale, 'save')}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </details>
 
-                <div className="form-label">
-                  <textarea
-                    className="textarea-field"
-                    rows={2}
-                    value={commentBodyDraft}
-                    onChange={(e) => setCommentBodyDraft(e.target.value)}
-                    placeholder={tr(locale, 'commentPlaceholder')}
-                    onKeyDown={(e) => {
-                      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-                        e.preventDefault()
-                        handleAddComment()
-                      }
-                    }}
-                  />
-                  <div className="row-wrap" style={{ justifyContent: 'space-between' }}>
-                    <input
-                      className="input-field"
-                      style={{ width: 105, fontSize: 11.5 }}
-                      value={commentAuthorDraft}
-                      onChange={(e) => setCommentAuthorDraft(e.target.value)}
-                      placeholder="user"
-                    />
-                    <button
-                      type="button"
-                      className="btn btn-xs btn-primary"
-                      disabled={busy || !commentBodyDraft.trim()}
-                      onClick={handleAddComment}
-                    >
-                      <Send size={11} />
-                      <span>{tr(locale, 'addComment')}</span>
-                    </button>
-                  </div>
-                </div>
+                  <details className="fold-subitem">
+                    <summary className="fold-summary">
+                      <span className="row-wrap">
+                        <Lock size={12} />
+                        <span>{tr(locale, 'gateAndHandover')}</span>
+                      </span>
+                      <ChevronRight size={12} />
+                    </summary>
+                    <div className="fold-body">
+                      <div className="row-wrap" style={{ justifyContent: 'space-between' }}>
+                        <PopoverMenu
+                          compact
+                          ariaLabel={tr(locale, 'permission')}
+                          value={permissionDraft}
+                          options={[
+                            { value: '', label: 'inherit' },
+                            { value: 'read-only', label: 'read-only' },
+                            { value: 'workspace-write', label: 'workspace-write' },
+                            { value: 'danger-full-access', label: 'danger-full-access' },
+                          ]}
+                          onChange={(val) => {
+                            const nextPerm = val as TaskPermission | ''
+                            setPermissionDraft(nextPerm)
+                            void runAction(
+                              () => boardApi.updateTask(task.id, { permission: nextPerm || null }),
+                              tr(locale, 'saveSuccess'),
+                            )
+                          }}
+                        />
+                      </div>
 
-                {task.executions.length > 0 && (
-                  <div className="exec-list">
-                    <div className="sublane-label">{tr(locale, 'executions')}</div>
-                    {[...task.executions].reverse().slice(0, 8).map((ex) => (
-                      <div key={ex.id} className="exec-card">
-                        <div className="exec-header">
-                          <span className="row-wrap">
-                            <span
-                              className={`badge ${
-                                ex.result === 'succeeded'
-                                  ? 'badge-ok'
-                                  : ex.result === 'failed'
-                                    ? 'badge-danger'
-                                    : ex.result === 'cancelled'
-                                      ? 'badge-warn'
-                                      : 'badge-active'
-                              }`}
-                            >
-                              {ex.result ?? 'running'}
-                            </span>
-                            {ex.planRevision !== undefined && (
-                              <span className="badge tabular-nums">rev #{ex.planRevision}</span>
-                            )}
-                            <span>{new Date(ex.startedAt).toLocaleString()}</span>
-                          </span>
-                          {ex.conversationId && (
+                      <div className="fold-subpanel">
+                        <div className="section-title">
+                          <span>{tr(locale, 'handoverBundle')}</span>
+                        </div>
+                        <div className="row-wrap">
+                          <PopoverMenu
+                            compact
+                            ariaLabel={tr(locale, 'workspace')}
+                            value={handoverWsId}
+                            options={[
+                              { value: '', label: '-- Inherit task workspace --' },
+                              ...workspaces.map((ws) => ({ value: ws.id, label: `${ws.name} (${ws.id})` })),
+                            ]}
+                            onChange={(val) => setHandoverWsId(val)}
+                          />
+                          <input
+                            className="input-field"
+                            style={{ width: 95 }}
+                            value={handoverMode}
+                            onChange={(e) => setHandoverMode(e.target.value)}
+                            placeholder="code / plan"
+                          />
+                          <PopoverMenu
+                            compact
+                            ariaLabel={tr(locale, 'permission')}
+                            value={handoverPerm}
+                            options={[
+                              { value: '', label: 'inherit' },
+                              { value: 'read-only', label: 'read-only' },
+                              { value: 'workspace-write', label: 'workspace-write' },
+                              { value: 'danger-full-access', label: 'danger-full-access' },
+                            ]}
+                            onChange={(val) => setHandoverPerm(val as TaskPermission | '')}
+                          />
+                        </div>
+                        <textarea
+                          className="textarea-field"
+                          rows={2}
+                          value={handoverRefsRaw}
+                          onChange={(e) => setHandoverRefsRaw(e.target.value)}
+                          placeholder="src/client/App.tsx"
+                        />
+                        <div className="row-wrap" style={{ justifyContent: 'flex-end' }}>
+                          {task.handover && (
                             <button
                               type="button"
-                              className="btn btn-xs"
-                              onClick={() =>
-                                void boardApi.jumpToConversation(ex.conversationId!).then((r) => onToast(r.message))
-                              }
+                              className="btn btn-xs btn-danger"
+                              disabled={busy}
+                              onClick={() => void runAction(() => boardApi.updateTask(task.id, { handover: null }), 'Handover cleared')}
                             >
-                              <ExternalLink size={10} />
-                              <span>{ex.conversationId.slice(0, 8)}</span>
+                              {tr(locale, 'clearHandover')}
                             </button>
                           )}
+                          <button
+                            type="button"
+                            className="btn btn-xs"
+                            disabled={busy}
+                            onClick={() => {
+                              const refs = handoverRefsRaw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
+                              void runAction(
+                                () =>
+                                  boardApi.updateTask(task.id, {
+                                    handover: {
+                                      ...(handoverWsId.trim() ? { workspaceId: handoverWsId.trim() } : {}),
+                                      ...(handoverMode.trim() ? { mode: handoverMode.trim() } : {}),
+                                      ...(handoverPerm ? { permission: handoverPerm } : {}),
+                                      references: refs,
+                                    },
+                                  }),
+                                'Handover saved',
+                              )
+                            }}
+                          >
+                            {tr(locale, 'saveHandover')}
+                          </button>
                         </div>
-                        {ex.reworkInstructions && (
-                          <div className="exec-subblock">
-                            <strong>Rework:</strong> {ex.reworkInstructions}
+                      </div>
+                    </div>
+                  </details>
+
+                  <details className="fold-subitem">
+                    <summary className="fold-summary">
+                      <span>{tr(locale, 'freezeSnapshot')}</span>
+                      <ChevronRight size={12} />
+                    </summary>
+                    <div className="fold-body">
+                      <button type="button" className="btn btn-xs" onClick={() => setShowPasteBox((v) => !v)}>
+                        {tr(locale, 'pasteFreeze')}
+                      </button>
+                      {showPasteBox && (
+                        <div className="form-label">
+                          <textarea
+                            className="textarea-field"
+                            rows={3}
+                            value={freezePaste}
+                            onChange={(e) => setFreezePaste(e.target.value)}
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-xs"
+                            onClick={() => {
+                              const parsed = parseFreezeRequest(freezePaste)
+                              if (!parsed.ok) {
+                                onToast(parsed.error.message)
+                                return
+                              }
+                              setFreezeGoal(parsed.snapshot.goal)
+                              setFreezeProgress(parsed.snapshot.progress)
+                              setFreezeNext(parsed.snapshot.next)
+                              setShowPasteBox(false)
+                            }}
+                          >
+                            {tr(locale, 'applyParsedFreeze')}
+                          </button>
+                        </div>
+                      )}
+                      <input className="input-field" value={freezeGoal} onChange={(e) => setFreezeGoal(e.target.value)} placeholder={tr(locale, 'goal')} />
+                      <input className="input-field" value={freezeProgress} onChange={(e) => setFreezeProgress(e.target.value)} placeholder={tr(locale, 'progress')} />
+                      <input className="input-field" value={freezeNext} onChange={(e) => setFreezeNext(e.target.value)} placeholder={tr(locale, 'next')} />
+                      <button
+                        type="button"
+                        className="btn btn-xs"
+                        data-testid="save-freeze-btn"
+                        onClick={() => {
+                          const hasAny = Boolean(freezeGoal.trim() || freezeProgress.trim() || freezeNext.trim())
+                          void runAction(
+                            () =>
+                              boardApi.updateTask(task.id, {
+                                freeze: hasAny
+                                  ? { goal: freezeGoal.trim(), progress: freezeProgress.trim(), next: freezeNext.trim() }
+                                  : null,
+                              }),
+                            hasAny ? 'Freeze snapshot saved' : 'Freeze snapshot cleared',
+                          )
+                        }}
+                      >
+                        {tr(locale, 'save')}
+                      </button>
+                    </div>
+                  </details>
+
+                  <details className="fold-subitem">
+                    <summary className="fold-summary">
+                      <span className="row-wrap">
+                        <MessageSquare size={12} />
+                        <span>{tr(locale, 'commentsAndHistory')}</span>
+                      </span>
+                      <ChevronRight size={12} />
+                    </summary>
+                    <div className="fold-body">
+                      {comments.map((c) => (
+                        <div key={c.id} className="comment-card">
+                          <div className="comment-meta">
+                            <strong>{c.author || 'user'}</strong>
+                            <span>{new Date(c.createdAt).toLocaleString()}</span>
                           </div>
-                        )}
-                        {ex.error && <div className="exec-subblock text-danger">Error: {ex.error}</div>}
-                        {ex.summary && (
-                          <div className="exec-summary">
-                            <MarkdownText content={ex.summary} />
-                          </div>
-                        )}
-                        {ex.contractSnapshot && (
-                          <details className="exec-subblock" style={{ marginTop: 4 }}>
-                            <summary style={{ cursor: 'pointer', fontSize: 11, color: 'var(--agy-muted-fg)' }}>
-                              {tr(locale, 'contractSnapshot')} (rev #{ex.contractSnapshot.planRevision})
-                            </summary>
-                            <div style={{ marginTop: 4, display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5 }}>
-                              {ex.contractSnapshot.userNotes.trim() && (
-                                <div>
-                                  <strong>{tr(locale, 'humanNotesTitle')}:</strong> {ex.contractSnapshot.userNotes}
-                                </div>
-                              )}
-                              {ex.contractSnapshot.description.trim() && (
-                                <div>
-                                  <strong>{tr(locale, 'taskBrief')}:</strong> {ex.contractSnapshot.description}
-                                </div>
-                              )}
-                              {ex.contractSnapshot.prompt.trim() && (
-                                <pre className="code-preview" style={{ maxHeight: 120, margin: 0 }}>
-                                  {ex.contractSnapshot.prompt}
-                                </pre>
+                          <MarkdownText content={c.bodyMd} />
+                        </div>
+                      ))}
+                      <div className="form-label">
+                        <textarea
+                          className="textarea-field"
+                          rows={2}
+                          value={commentBodyDraft}
+                          onChange={(e) => setCommentBodyDraft(e.target.value)}
+                          placeholder={tr(locale, 'commentPlaceholder')}
+                        />
+                        <div className="row-wrap" style={{ justifyContent: 'space-between' }}>
+                          <input
+                            className="input-field"
+                            style={{ width: 95 }}
+                            value={commentAuthorDraft}
+                            onChange={(e) => setCommentAuthorDraft(e.target.value)}
+                          />
+                          <button type="button" className="btn btn-xs btn-primary" disabled={busy || !commentBodyDraft.trim()} onClick={handleAddComment}>
+                            <Send size={11} />
+                            <span>{tr(locale, 'addComment')}</span>
+                          </button>
+                        </div>
+                      </div>
+                      {task.executions.length > 0 && (
+                        <div className="exec-list">
+                          {[...task.executions].reverse().slice(0, 6).map((ex) => (
+                            <div key={ex.id} className="exec-card">
+                              <div className="exec-header">
+                                <span className="badge">{ex.result ?? 'running'} · rev #{ex.planRevision ?? 1}</span>
+                                <span>{new Date(ex.startedAt).toLocaleString()}</span>
+                              </div>
+                              {ex.contractSnapshot && (
+                                <details className="exec-subblock" style={{ marginTop: 4 }}>
+                                  <summary style={{ cursor: 'pointer', fontSize: 11, color: 'var(--agy-muted-fg)' }}>
+                                    {tr(locale, 'contractSnapshot')} (rev #{ex.contractSnapshot.planRevision})
+                                  </summary>
+                                  <div style={{ marginTop: 4, fontSize: 11.5 }}>
+                                    {ex.contractSnapshot.userNotes.trim() && (
+                                      <div>
+                                        <strong>{tr(locale, 'humanNotesTitle')}:</strong> {ex.contractSnapshot.userNotes}
+                                      </div>
+                                    )}
+                                    {ex.contractSnapshot.prompt.trim() && (
+                                      <pre className="code-preview" style={{ maxHeight: 110, margin: 0 }}>
+                                        {ex.contractSnapshot.prompt}
+                                      </pre>
+                                    )}
+                                  </div>
+                                </details>
                               )}
                             </div>
-                          </details>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                {events.length > 0 && (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-                    <div className="sublane-label">{tr(locale, 'timeline')}</div>
-                    {events.slice(0, 12).map((ev) => (
-                      <div key={ev.id} className="card-meta-line">
-                        [{new Date(ev.createdAt).toLocaleTimeString()}] <strong>{ev.kind}</strong> ({ev.source})
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </details>
-          </div>
-        </details>
-        </div>
+                          ))}
+                        </div>
+                      )}
+                      {events.length > 0 && (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                          {events.slice(0, 8).map((ev) => (
+                            <div key={ev.id} className="card-meta-line">
+                              [{new Date(ev.createdAt).toLocaleTimeString()}] <strong>{ev.kind}</strong> ({ev.source})
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </details>
+                </div>
+              </details>
+            </div>
           </>
         )}
       </div>
 
-      {/* Concise Review Shortcut Hints */}
-      <div className="shortcut-hint-bar detail-shortcut-bar" data-testid="detail-shortcut-hints">
-        {isDraft && (
-          <span className="shortcut-hint-item">
-            <kbd className="shortcut-kbd">A</kbd>
-            <span>{tr(locale, 'shortcutApproveReady')}</span>
-          </span>
-        )}
-        <span className="shortcut-hint-item">
-          <kbd className="shortcut-kbd">F</kbd>
-          <span>{tr(locale, 'shortcutToggleFocus')}</span>
-        </span>
-        {task.phase !== 'closed' && (
-          <span className="shortcut-hint-item">
-            <kbd className="shortcut-kbd">S</kbd>
-            <span>{tr(locale, 'shortcutSnooze')}</span>
-          </span>
-        )}
-        {task.phase !== 'closed' && !openExecution && (
-          <span className="shortcut-hint-item">
-            <kbd className="shortcut-kbd">D</kbd>
-            <span>{tr(locale, 'shortcutDispatch')}</span>
-          </span>
-        )}
-      </div>
+      {/* 3. FLOATING GLASS BOTTOM ACTION ISLAND (Unique Solid Primary CTA Guardrail) */}
+      <footer className="detail-bottom-dock" data-role="detail-bottom-dock" data-testid="detail-sticky-footer">
+        <div className="detail-dock-left">
+          <button
+            type="button"
+            className={`icon-btn icon-btn-sm focus-pin-btn${task.userMarks?.pinnedAt ? ' is-pinned' : ''}`}
+            title={`${task.userMarks?.pinnedAt ? tr(locale, 'unpinFromFocus') : tr(locale, 'pinToFocus')} (F)`}
+            aria-label={task.userMarks?.pinnedAt ? (locale === 'zh' ? '取消星标' : 'Unstar') : (locale === 'zh' ? '星标置顶' : 'Star')}
+            onClick={() => {
+              const wasPinned = Boolean(task.userMarks?.pinnedAt)
+              void runAction(
+                () => boardApi.setMarks(task.id, { pin: !wasPinned }),
+                wasPinned ? tr(locale, 'unpinFromFocus') : tr(locale, 'pinToFocus'),
+                {
+                  labelZh: wasPinned ? '取消星标' : '星标置顶',
+                  labelEn: wasPinned ? 'Unstar' : 'Star',
+                  undo: async () => {
+                    await boardApi.setMarks(task.id, { pin: wasPinned })
+                  },
+                },
+              )
+            }}
+          >
+            <Star size={13} fill={task.userMarks?.pinnedAt ? 'currentColor' : 'none'} />
+          </button>
 
-      {/* Consistent Sticky Footer: Quiet Left Context + Single Primary CTA */}
-      <div className="detail-sticky-footer" data-testid="detail-sticky-footer">
-        <div className="row-wrap" style={{ minWidth: 0 }}>
-          {task.phase === 'needs_you' && task.subPhase === 'review' && primaryConv && !openExecution ? (
+          {task.phase !== 'closed' && (
+            <button
+              type="button"
+              className={`icon-btn icon-btn-sm detail-snooze-btn${isSnoozed ? ' is-snoozed' : ''}`}
+              data-testid="detail-snooze-btn"
+              disabled={busy}
+              title={`${isSnoozed ? tr(locale, 'unsnooze') : `${tr(locale, 'snooze')} (+2h)`} (S)`}
+              aria-label={isSnoozed ? tr(locale, 'unsnooze') : tr(locale, 'snooze')}
+              onClick={() => {
+                const prevSnoozed = task.userMarks?.snoozedUntil ?? null
+                void runAction(
+                  () =>
+                    boardApi.setMarks(task.id, {
+                      snoozeUntil: isSnoozed ? null : computeSnoozeTarget('2h', Date.now()),
+                    }),
+                  isSnoozed ? tr(locale, 'unsnooze') : locale === 'zh' ? '已延后 2 小时' : 'Snoozed +2h',
+                  {
+                    labelZh: isSnoozed ? '解除延后' : '延后提醒',
+                    labelEn: isSnoozed ? 'Unsnooze' : 'Snooze',
+                    undo: async () => {
+                      await boardApi.setMarks(task.id, { snoozeUntil: prevSnoozed })
+                    },
+                  },
+                )
+              }}
+            >
+              <Clock size={13} />
+            </button>
+          )}
+
+          {task.phase === 'todo' && task.subPhase === 'ready' && task.createdBy === 'ai' && !openExecution && (
+            <button
+              type="button"
+              className="btn btn-xs btn-ghost"
+              data-testid="return-to-draft-btn"
+              disabled={busy}
+              onClick={() =>
+                void runAction(
+                  () => boardApi.transitionTask(task.id, 'todo', { subPhase: 'draft' }),
+                  tr(locale, 'returnToDraft'),
+                  makeTransitionUndo(task.phase, task.subPhase, task.blockedReason, '退回 AI 草稿', 'Return to draft'),
+                )
+              }
+            >
+              <RotateCcw size={11} />
+              <span>{tr(locale, 'returnToDraft')}</span>
+            </button>
+          )}
+
+          {onDeriveFollowUp && (
+            <button
+              type="button"
+              className="btn btn-xs btn-ghost"
+              data-testid="derive-next-step-btn"
+              disabled={busy}
+              onClick={() => onDeriveFollowUp(task)}
+            >
+              <CornerDownRight size={11} />
+              <span>{tr(locale, 'deriveNextStep')}</span>
+            </button>
+          )}
+
+          {task.phase === 'needs_you' && task.subPhase === 'review' && primaryConv && !openExecution && taskKind !== 'human' && (
             <button
               type="button"
               className="btn btn-xs"
@@ -3081,110 +3767,51 @@ export function TaskDetailView({
               <MessageSquareReply size={11} />
               <span>{tr(locale, 'rework')}</span>
             </button>
-          ) : (
-            <span className="card-meta-line">
-              {task.writeGate === 'locked'
-                ? tr(locale, 'writeGateLocked')
-                : wsShortName
-                  ? `${tr(locale, 'workspace')}: ${wsShortName}`
-                  : tr(locale, 'unboundBadge')}
-            </span>
           )}
         </div>
 
-        <div className="row-wrap" style={{ flexShrink: 0 }}>
-          {needsPerm ? (
+        <div className="detail-dock-right">
+          {/* Optional non-competing secondary action during Earned Primary verify */}
+          {primaryCta.earnedVerifyPending && canApproveReview && (
             <button
               type="button"
-              className="btn btn-primary"
+              className="btn btn-xs"
               disabled={busy}
-              onClick={() => void runAction(() => boardApi.confirmPermission(task.id), 'Permission confirmed')}
-            >
-              <Check size={12} />
-              <span>{tr(locale, 'confirmPermission')}</span>
-            </button>
-          ) : openExecution && primaryConv ? (
-            <button
-              type="button"
-              className="btn btn-primary"
               onClick={() =>
-                void boardApi.jumpToConversation(primaryConv.conversationId).then((r) => onToast(r.message))
+                isRecurringReview
+                  ? handleAcceptRecurringRound()
+                  : void runAction(
+                      () => boardApi.transitionTask(task.id, 'closed', { subPhase: 'done' }),
+                      tr(locale, 'approvePass'),
+                      makeTransitionUndo(task.phase, task.subPhase, task.blockedReason, '直接验收', 'Pass directly'),
+                    )
               }
             >
-              <ExternalLink size={12} />
-              <span>{tr(locale, 'openSession')}</span>
-            </button>
-          ) : canApproveReview ? (
-            isRecurringReview ? (
-              <button type="button" className="btn btn-primary" disabled={busy} onClick={handleAcceptRecurringRound}>
-                <CheckCircle2 size={12} />
-                <span>{tr(locale, 'acceptRound')}</span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={busy}
-                onClick={() =>
-                  void runAction(
-                    () => boardApi.transitionTask(task.id, 'closed', { subPhase: 'done' }),
-                    tr(locale, 'approvePass'),
-                  )
-                }
-              >
-                <CheckCircle2 size={12} />
-                <span>{tr(locale, 'approvePass')}</span>
-              </button>
-            )
-          ) : isDraft ? (
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={busy}
-              data-testid="footer-approve-draft-btn"
-              title={`${tr(locale, 'approveDraft')} (A)`}
-              onClick={() =>
-                void runAction(
-                  () => boardApi.transitionTask(task.id, 'todo', { subPhase: 'ready' }),
-                  locale === 'zh' ? '已审校，移入 Ready' : 'Approved to Ready',
-                )
-              }
-            >
-              <Check size={12} />
-              <span>{tr(locale, 'approveDraft')}</span>
-            </button>
-          ) : primaryConv && task.phase !== 'closed' ? (
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={() =>
-                void boardApi.jumpToConversation(primaryConv.conversationId).then((r) => onToast(r.message))
-              }
-            >
-              <ExternalLink size={12} />
-              <span>{tr(locale, 'openSession')}</span>
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={busy || needsPerm}
-              title={`${wsShortName ? `${tr(locale, 'startSessionIn')} ${wsShortName}` : tr(locale, 'startSession')} (D)`}
-              onClick={() =>
-                void runAction(async () => {
-                  const res = await handleDispatchFromDetail({ mode: 'new' })
-                  onToast(`Started conversation ${res.conversationId.slice(0, 8)}`)
-                })
-              }
-            >
-              <Play size={12} />
-              <span>
-                {wsShortName ? `${tr(locale, 'startSessionIn')} ${wsShortName}` : tr(locale, 'startSession')}
-              </span>
+              {locale === 'zh' ? '直接验收' : 'Pass directly'}
             </button>
           )}
+
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={busy || primaryCta.disabled}
+            data-testid={primaryCta.action === 'approve_draft' ? 'footer-approve-draft-btn' : 'detail-primary-cta'}
+            title={primaryCta.kbd ? `(${primaryCta.kbd})` : undefined}
+            onClick={handleTriggerPrimaryCta}
+          >
+            {primaryCta.icon === 'check' ? (
+              <Check size={12} />
+            ) : primaryCta.icon === 'shield' ? (
+              <ShieldAlert size={12} />
+            ) : primaryCta.icon === 'chat' ? (
+              <ExternalLink size={12} />
+            ) : (
+              <Play size={12} />
+            )}
+            <span>{locale === 'zh' ? primaryCta.labelZh : primaryCta.labelEn}</span>
+          </button>
         </div>
-      </div>
+      </footer>
 
       {preview && (
         <RefPreviewModal
@@ -3202,7 +3829,7 @@ export function TaskDetailDrawer(props: Omit<TaskDetailViewProps, 'variant' | 's
   return (
     <div className="drawer-backdrop" onClick={props.onClose}>
       <div className="drawer-panel" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
-        <TaskDetailView {...props} variant="drawer" showBackButton={false} />
+        <TaskDetailView {...props} variant="drawer" showBackButton={true} />
       </div>
     </div>
   )

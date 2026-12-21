@@ -126,7 +126,7 @@ function makeDomainTask(id: string, title: string): TaskRecord {
 }
 
 describe('MCP App interactive card UI (card-ui.ts)', () => {
-  it('renders 3-layer card, blocks draft dispatch, routes draft review to board focus (never board_transition), and supports inline edits & subgoals', async () => {
+  it('supports direct visibility:app draft approval/run, inline userNotes save, custom priority popover (no native select), and anti-misfire subgoal inspector', async () => {
     const root = document.createElement('div')
     document.body.appendChild(root)
 
@@ -144,6 +144,18 @@ describe('MCP App interactive card UI (card-ui.ts)', () => {
           priority: (args.priority as CardTask['priority']) ?? current.priority,
         }
         return { structuredContent: { ok: true, task: current } }
+      }
+      if (name === 'board_app_save_user_notes') {
+        current = { ...current, userNotes: String(args.userNotes ?? '') }
+        return { structuredContent: { ok: true, task: current } }
+      }
+      if (name === 'board_app_approve_draft') {
+        current = { ...current, phase: 'todo', subPhase: 'ready' }
+        return { structuredContent: { ok: true, task: current } }
+      }
+      if (name === 'board_app_approve_and_dispatch') {
+        current = { ...current, phase: 'active', subPhase: 'running' }
+        return { structuredContent: { ok: true, conversationId: 'conv-run-999', task: current } }
       }
       if (name === 'board_subgoal_update') {
         if (!args.subgoalId) {
@@ -190,7 +202,10 @@ describe('MCP App interactive card UI (card-ui.ts)', () => {
     const controller = createCardAppController({ root, callTool, locale: 'zh' })
     controller.handleToolResult({ structuredContent: { ok: true, task: current } })
 
-    // 3-layer separation visible: Brief + read-only Human Notes + expandable Contract
+    // Zero native <select> elements
+    expect(root.querySelectorAll('select')).toHaveLength(0)
+
+    // 3-layer separation visible: Brief + Human Notes + expandable Contract
     expect(root.textContent).toContain('Upgrade MCP App Card')
     expect(root.textContent).toContain('Concise brief for inline card.')
     expect(root.querySelector('[data-testid="human-notes-box"]')?.textContent).toContain(
@@ -203,22 +218,41 @@ describe('MCP App interactive card UI (card-ui.ts)', () => {
     expect(root.querySelector('[data-testid="details-panel"]')?.textContent).toContain('Register board_create UI')
     expect(root.querySelector('[data-testid="details-panel"]')?.textContent).toContain('src/entry/mcp.ts')
 
-    // Draft task: Dispatch button disabled; Review-in-Board triggers focus (NEVER board_transition)
-    const dispatchBtn = root.querySelector('[data-action="dispatch"]') as HTMLButtonElement
-    expect(dispatchBtn.disabled).toBe(true)
-
-    fireEvent.click(root.querySelector('[data-action="review-draft"]')!)
-    await waitFor(() => {
-      expect(calls.some((c) => c.name === 'board_card' && c.args.focusInBoard === true)).toBe(true)
+    // Inline userNotes edit calls board_app_save_user_notes (NEVER model-visible board_update)
+    fireEvent.click(root.querySelector('[data-action="edit-user-notes"]')!)
+    fireEvent.input(root.querySelector('textarea[name="userNotes"]')!, {
+      target: { value: 'Edited directly from card.' },
     })
-    expect(calls.some((c) => c.name === 'board_transition')).toBe(false)
-    expect(root.querySelector('[data-testid="card-feedback"]')?.textContent).toContain('审校通过 → Ready')
+    fireEvent.click(root.querySelector('[data-action="save-user-notes"]')!)
+    await waitFor(() => {
+      expect(
+        calls.some(
+          (c) => c.name === 'board_app_save_user_notes' && c.args.userNotes === 'Edited directly from card.',
+        ),
+      ).toBe(true)
+    })
 
-    // Inline priority selector saves via board_update
-    const prioSelect = root.querySelector('.prio-select') as HTMLSelectElement
-    fireEvent.change(prioSelect, { target: { value: 'urgent' } })
+    // Custom priority popover (replaces native select) saves via board_update
+    fireEvent.click(root.querySelector('[data-testid="card-prio-btn"]')!)
+    const menu = root.querySelector('[data-testid="card-prio-menu"]')!
+    fireEvent.click(menu.querySelector('[data-prio-value="urgent"]')!)
     await waitFor(() => {
       expect(calls.some((c) => c.name === 'board_update' && c.args.priority === 'urgent')).toBe(true)
+    })
+
+    // Direct draft approve & dispatch directly from inline card (NEVER model-visible board_transition)
+    fireEvent.click(root.querySelector('[data-action="approve-draft"]')!)
+    await waitFor(() => {
+      expect(calls.some((c) => c.name === 'board_app_approve_draft' && c.args.taskId === 'task-card-1')).toBe(true)
+    })
+    expect(calls.some((c) => c.name === 'board_transition')).toBe(false)
+
+    // Re-seed as draft to test approve-and-dispatch single click
+    current = makeCardTask()
+    controller.handleToolResult({ structuredContent: { ok: true, task: current } })
+    fireEvent.click(root.querySelector('[data-action="approve-and-dispatch"]')!)
+    await waitFor(() => {
+      expect(calls.some((c) => c.name === 'board_app_approve_and_dispatch' && c.args.taskId === 'task-card-1')).toBe(true)
     })
 
     // Inline edit form updates title/brief/prompt via board_update
@@ -241,7 +275,13 @@ describe('MCP App interactive card UI (card-ui.ts)', () => {
     })
     expect(root.textContent).toContain('Renamed Card Title')
 
-    // Subgoal checkbox toggles done via board_subgoal_update
+    // Anti-misfire: clicking row body opens card-step-inspector WITHOUT calling board_subgoal_update
+    const sgCallsBefore = calls.filter((c) => c.name === 'board_subgoal_update').length
+    fireEvent.click(root.querySelector('[data-role="subgoal-body"][data-sub-id="sg-1"]')!)
+    expect(root.querySelector('[data-role="card-step-inspector"]')).not.toBeNull()
+    expect(calls.filter((c) => c.name === 'board_subgoal_update').length).toBe(sgCallsBefore)
+
+    // Subgoal checkbox ONLY toggles done via board_subgoal_update
     const sgCheckbox = root.querySelector('input.sg-check[aria-label="Attach resourceUri"]') as HTMLInputElement
     fireEvent.click(sgCheckbox)
     await waitFor(() => {
@@ -260,6 +300,68 @@ describe('MCP App interactive card UI (card-ui.ts)', () => {
       ).toBe(true)
     })
 
+    root.remove()
+  })
+
+  it('hides Dispatch & Contract for taskKind=human and shows complete-human CTA', async () => {
+    const root = document.createElement('div')
+    document.body.appendChild(root)
+
+    const humanTask = makeCardTask({
+      id: 'task-human-1',
+      title: 'Book Beamtime Slot',
+      phase: 'todo',
+      subPhase: 'ready',
+      taskKind: 'human',
+      timeSlot: '15:30-17:00',
+      prompt: '',
+      refs: [],
+    })
+
+    const callTool = vi.fn(async (name: string): Promise<ToolResultLike> => {
+      if (name === 'board_transition') {
+        return { structuredContent: { ok: true, task: { ...humanTask, phase: 'closed', subPhase: 'done' } } }
+      }
+      return { structuredContent: { ok: true, task: humanTask } }
+    })
+
+    const controller = createCardAppController({ root, callTool, locale: 'zh' })
+    controller.handleToolResult({ structuredContent: { ok: true, task: humanTask } })
+
+    expect(root.querySelector('[data-action="dispatch"]')).toBeNull()
+    expect(root.querySelector('[data-action="complete-human"]')).not.toBeNull()
+    expect(root.querySelector('[data-action="toggle-details"]')).toBeNull()
+
+    // Human task with originSummary + non-empty prompt surfaces origin note & expandable details
+    controller.handleToolResult({
+      structuredContent: {
+        ok: true,
+        task: {
+          ...humanTask,
+          originSummary: 'Booked after thermal drift check.',
+          prompt: '1. Verify zero offset\n2. Record baseline',
+        },
+      },
+    })
+    expect(root.querySelector('[data-testid="card-origin-note"]')?.textContent).toContain(
+      'Booked after thermal drift check.',
+    )
+    const detailsToggle = root.querySelector('[data-action="toggle-details"]')!
+    expect(detailsToggle).not.toBeNull()
+    fireEvent.click(detailsToggle)
+    expect(root.querySelector('[data-testid="details-panel"]')?.textContent).toContain('Verify zero offset')
+    // originSummary must appear ONLY once on the whole card even when details-panel is expanded
+    expect(root.querySelectorAll('[data-testid="card-origin-note"]')).toHaveLength(1)
+    expect(root.textContent!.split('Booked after thermal drift check.').length - 1).toBe(1)
+
+    fireEvent.click(root.querySelector('[data-action="complete-human"]')!)
+    await waitFor(() => {
+      expect(callTool).toHaveBeenCalledWith('board_transition', {
+        taskId: 'task-human-1',
+        phase: 'closed',
+        subPhase: 'done',
+      })
+    })
     root.remove()
   })
 
@@ -312,6 +414,19 @@ describe('MCP App interactive card UI (card-ui.ts)', () => {
       expect(callTool).toHaveBeenCalledWith('board_dispatch', { taskId: 'task-ready-1', mode: 'auto' })
     })
     expect(root.querySelector('[data-testid="card-feedback"]')?.textContent).toContain('conv-abc')
+
+    // Compact empty-notes button + elevated permission pill verification
+    const permTask = makeCardTask({
+      id: 'task-perm-draft',
+      title: 'Elevated Full Access Draft',
+      userNotes: '',
+      permission: 'danger-full-access',
+    })
+    controller.handleToolResult({ structuredContent: { ok: true, task: permTask } })
+    expect(root.querySelector('[data-testid="human-notes-box"]')).toBeNull()
+    expect(root.querySelector('.human-notes-add-btn')).not.toBeNull()
+    expect(root.querySelector('[data-testid="card-perm-badge"]')).not.toBeNull()
+    expect(root.querySelector('[data-action="approve-and-dispatch"]')?.textContent).toContain('Confirm Full Access')
 
     root.remove()
   })

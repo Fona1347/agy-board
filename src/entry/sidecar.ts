@@ -16,10 +16,19 @@ import {
   installEpipeGuard,
   releasePluginCwdLock,
   resolvePublicDir,
+  startCompanionHttpServer,
   startStandaloneServer,
 } from './server-core.ts'
 
-export { installEpipeGuard, releasePluginCwdLock, resolvePublicDir, startStandaloneServer, type StandaloneServerHandle } from './server-core.ts'
+export {
+  installEpipeGuard,
+  releasePluginCwdLock,
+  resolvePublicDir,
+  startCompanionHttpServer,
+  startStandaloneServer,
+  type CompanionHttpHandle,
+  type StandaloneServerHandle,
+} from './server-core.ts'
 
 async function loadSidecarSdkModule(geminiConfigDir: string, antigravityDataDir: string): Promise<{
   SidecarApp: new () => {
@@ -73,6 +82,21 @@ export async function main(): Promise<void> {
 
     const publicDir = resolvePublicDir()
     releasePluginCwdLock(paths.dbPath)
+
+    let companionUrl: string | undefined
+    const companionPort = Number(process.env.AGY_BOARD_PORT ?? 17910)
+    let companion: Awaited<ReturnType<typeof startCompanionHttpServer>> | undefined
+    try {
+      companion = await startCompanionHttpServer({
+        service,
+        publicDir,
+        preferredPort: Number.isFinite(companionPort) ? companionPort : 17910,
+      })
+      companionUrl = companion.url
+    } catch {
+      companion = undefined
+    }
+
     const staticMap = collectStaticFiles(publicDir)
     for (const [urlPath, asset] of staticMap.entries()) {
       const serveAsset = () =>
@@ -87,7 +111,7 @@ export async function main(): Promise<void> {
       }
     }
 
-    for (const route of buildBoardApiRoutes(service)) {
+    for (const route of buildBoardApiRoutes(service, { getStandaloneUrl: () => companionUrl })) {
       app.api(
         route.path,
         async (data: Record<string, unknown>) => {
@@ -162,6 +186,7 @@ export async function main(): Promise<void> {
     const shutdown = async () => {
       scheduler.stop()
       service.admissionQueue.drain()
+      await companion?.close()
       await app.close()
       db.close()
       process.exit(0)

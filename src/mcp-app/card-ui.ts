@@ -5,6 +5,13 @@ export interface CardSubgoal {
   kind?: string
   required?: boolean
   status: 'open' | 'in_progress' | 'done' | 'skipped'
+  assignee?: 'agent' | 'human'
+  reminderTime?: string
+  remindCycle?: string
+  timeSlot?: string
+  stepNote?: string
+  sandboxDir?: string
+  handoffTrigger?: 'manual' | 'auto' | 'scheduled'
 }
 
 export interface CardSubgoalRollup {
@@ -44,6 +51,11 @@ export interface CardTask {
   phase: string
   subPhase?: string
   priority?: 'urgent' | 'high' | 'normal' | 'low'
+  taskKind?: 'agent' | 'human' | 'relay'
+  humanSubKind?: 'schedule' | 'reminder'
+  timeSlot?: string
+  trackName?: string
+  reminderAt?: number
   workspaceId?: string
   workspacePath?: string
   workspaceLabel?: string
@@ -99,23 +111,22 @@ export function resolveCardLocale(localeHint?: string): CardLocale {
   return raw.startsWith('zh') ? 'zh' : 'en'
 }
 
-export function extractPayloadFromToolResult(result: ToolResultLike | null | undefined): Record<string, unknown> | null {
-  if (!result || typeof result !== 'object') return null
+export function extractPayloadFromToolResult(
+  result: ToolResultLike | null | undefined,
+): Record<string, unknown> | null {
+  if (!result) return null
   if (result.structuredContent && typeof result.structuredContent === 'object') {
     return result.structuredContent
   }
-  if (Array.isArray(result.content)) {
-    const firstText = result.content.find((c) => c && c.type === 'text' && typeof c.text === 'string')
-    if (firstText?.text) {
-      try {
-        const parsed = JSON.parse(firstText.text)
-        if (parsed && typeof parsed === 'object') {
-          return parsed as Record<string, unknown>
-        }
-      } catch {
-        return null
-      }
+  const text = result.content?.find((c) => typeof c.text === 'string')?.text
+  if (!text) return null
+  try {
+    const parsed = JSON.parse(text)
+    if (parsed && typeof parsed === 'object') {
+      return parsed as Record<string, unknown>
     }
+  } catch {
+    // ignore non-JSON fallback
   }
   return null
 }
@@ -125,15 +136,13 @@ export function extractErrorMessage(result: ToolResultLike | null | undefined, f
   if (payload && typeof payload.error === 'string' && payload.error.trim()) {
     return payload.error.trim()
   }
-  if (Array.isArray(result?.content)) {
-    const firstText = result.content.find((c) => c && c.type === 'text' && typeof c.text === 'string')
-    if (firstText?.text?.trim()) return firstText.text.trim()
-  }
+  const text = result?.content?.find((c) => typeof c.text === 'string')?.text?.trim()
+  if (text) return text
   return fallback
 }
 
 export function extractTaskFromPayload(payload: Record<string, unknown> | null | undefined): CardTask | null {
-  if (!payload || typeof payload !== 'object') return null
+  if (!payload) return null
   const full = payload.fullTask
   if (full && typeof full === 'object' && typeof (full as CardTask).id === 'string') {
     return full as CardTask
@@ -153,7 +162,10 @@ export function isTaskPermissionPending(task: Pick<CardTask, 'subPhase'>): boole
   return task.subPhase === 'permission_pending'
 }
 
-export function isTaskDispatchable(task: Pick<CardTask, 'phase' | 'subPhase' | 'workspaceId' | 'workspacePath'>): boolean {
+export function isTaskDispatchable(
+  task: Pick<CardTask, 'phase' | 'subPhase' | 'workspaceId' | 'workspacePath' | 'taskKind'>,
+): boolean {
+  if (task.taskKind === 'human') return false
   if (isTaskDraft(task)) return false
   if (isTaskPermissionPending(task)) return false
   if (task.phase === 'closed') return false
@@ -176,8 +188,12 @@ interface CopyStrings {
   dispatch: string
   dispatching: string
   openInBoard: string
-  reviewDraftInBoard: string
-  confirmPermInBoard: string
+  approveDraftBtn: string
+  approveAndRunBtn: string
+  confirmPermBtn: string
+  completeHumanBtn: string
+  completeBatonBtn: string
+  approveCloseBtn: string
   refresh: string
   titleLabel: string
   briefLabel: string
@@ -186,7 +202,9 @@ interface CopyStrings {
   contractLabel: string
   statusNoteLabel: string
   humanNotesTitle: string
-  humanNotesReadOnly: string
+  humanNotesHint: string
+  editNotes: string
+  saveNotes: string
   freezeTitle: string
   refsTitle: string
   subgoalsTitle: string
@@ -200,8 +218,9 @@ interface CopyStrings {
   permBannerBody: string
   writeGateLocked: string
   focusSentToast: string
-  focusDraftToast: string
   savedToast: string
+  approvedDraftToast: string
+  confirmedPermToast: string
   dispatchedToast: string
   noWorkspaceDispatchTip: string
   draftDispatchTip: string
@@ -219,51 +238,58 @@ const COPY: Record<CardLocale, CopyStrings> = {
     cancelled: '工具调用已取消。',
     emptyList: '暂无匹配任务。',
     boardTitle: 'Agy Board 任务',
-    backToList: '← 返回列表',
+    backToList: '返回列表',
     edit: '编辑',
     closeEdit: '收起编辑',
     save: '保存更改',
     saving: '保存中...',
     cancel: '取消',
-    detailsExpand: '展开详情',
-    detailsCollapse: '收起详情',
-    dispatch: '一键派发',
-    dispatching: '派发中...',
-    openInBoard: '在右侧看板查看',
-    reviewDraftInBoard: '去看板审校 → Ready',
-    confirmPermInBoard: '去看板确认提权',
+    detailsExpand: '执行契约',
+    detailsCollapse: '收起契约',
+    dispatch: '立即开跑',
+    dispatching: '启动中...',
+    openInBoard: '看板详情',
+    approveDraftBtn: '审校通过',
+    approveAndRunBtn: '审校并开跑',
+    confirmPermBtn: '确认提权',
+    completeHumanBtn: '我已完成',
+    completeBatonBtn: '交下一棒 AI',
+    approveCloseBtn: '验收通过',
     refresh: '刷新',
     titleLabel: '任务标题',
-    briefLabel: '任务简述 (Brief · 1-3 句 ≤150 字)',
-    briefHint: '保持简短可读；详细执行计划请放在下方执行契约中。',
-    nextActionLabel: '下一步行动 (Next Action)',
-    contractLabel: '执行契约 / 详细计划 (Prompt)',
+    briefLabel: '任务简述 (1-3 句)',
+    briefHint: '保持简短可读；详细计划放在执行契约。',
+    nextActionLabel: '下一步',
+    contractLabel: '执行契约 (Prompt)',
     statusNoteLabel: '状态说明',
-    humanNotesTitle: '人类专属备注 · 最高优先级覆盖',
-    humanNotesReadOnly: '仅可在右侧看板中由人类编辑（MCP 只读保护）',
+    humanNotesTitle: '我的备注',
+    humanNotesHint: 'AI 只读最高优先级覆盖',
+    editNotes: '编辑备注',
+    saveNotes: '保存备注',
     freezeTitle: '上下文冻结快照',
-    refsTitle: '已登记引用 (TaskSpace Refs)',
-    subgoalsTitle: '子目标进度',
+    refsTitle: '已登记产出 (Refs)',
+    subgoalsTitle: '子目标步骤',
     requiredTag: '必达',
     optionalTag: '可选',
-    addSubgoalPlaceholder: '添加新子目标，回车确认...',
+    addSubgoalPlaceholder: '添加步骤，回车确认...',
     addSubgoalBtn: '添加',
-    draftBannerTitle: 'AI 草稿 · 待人工审校',
-    draftBannerBody: '草稿审批门禁受保护：请在右侧 Agy Board 看板中点击「审校通过 → Ready」确认后再派发执行。',
-    permBannerTitle: '等待提权确认',
-    permBannerBody: '此任务请求了高于默认会话级别的权限，请前往右侧看板确认提权。',
-    writeGateLocked: '写门禁已锁定',
-    focusSentToast: '已定位到右侧看板 · 若侧栏未展开，请点击回复末尾的 [Agy Board] 胶囊打开。',
-    focusDraftToast: '已在右侧看板定位该草稿 · 请在看板内点击「审校通过 → Ready」完成人工确认。',
-    savedToast: '已写回 Agy Board 数据库。',
-    dispatchedToast: '已派发会话：',
-    noWorkspaceDispatchTip: '需先绑定工作区后方可派发',
-    draftDispatchTip: 'AI 草稿需先在右侧看板审校通过为 Ready',
-    permDispatchTip: '需先在右侧看板确认提权',
-    closedDispatchTip: '已关闭任务不可直接派发',
+    draftBannerTitle: 'AI 草稿 · 待你审校',
+    draftBannerBody: '审校无误后可直接原地放行或立即开跑，无需跳转侧边栏。',
+    permBannerTitle: '请求提权确认',
+    permBannerBody: '此任务请求了高于默认会话级别的权限，确认后即可启动。',
+    writeGateLocked: '写门禁锁定',
+    focusSentToast: '已在右侧看板定位该任务。',
+    savedToast: '已保存到 Agy Board。',
+    approvedDraftToast: '已审校通过，转入 Ready。',
+    confirmedPermToast: '已确认提权。',
+    dispatchedToast: '已启动会话：',
+    noWorkspaceDispatchTip: '需先绑定工作区后方可启动',
+    draftDispatchTip: '点击「审校并开跑」直接放行启动',
+    permDispatchTip: '请先确认提权',
+    closedDispatchTip: '已完成任务不可启动',
     locateShort: '定位',
     priorityLabel: '优先级',
-    noContract: '暂未填写详细执行契约。',
+    noContract: '暂未填写执行契约。',
     originLabel: '来源线索',
   },
   en: {
@@ -271,48 +297,55 @@ const COPY: Record<CardLocale, CopyStrings> = {
     cancelled: 'Tool call cancelled.',
     emptyList: 'No matching tasks.',
     boardTitle: 'Agy Board',
-    backToList: '← Back to list',
+    backToList: 'Back to list',
     edit: 'Edit',
     closeEdit: 'Close Edit',
     save: 'Save',
     saving: 'Saving...',
     cancel: 'Cancel',
-    detailsExpand: 'Details',
-    detailsCollapse: 'Hide Details',
-    dispatch: 'Dispatch',
-    dispatching: 'Dispatching...',
+    detailsExpand: 'Contract',
+    detailsCollapse: 'Hide Contract',
+    dispatch: 'Start Session',
+    dispatching: 'Starting...',
     openInBoard: 'Open in Board',
-    reviewDraftInBoard: 'Review in Board → Ready',
-    confirmPermInBoard: 'Confirm Permission in Board',
+    approveDraftBtn: 'Approve',
+    approveAndRunBtn: 'Approve & Run',
+    confirmPermBtn: 'Confirm Permission',
+    completeHumanBtn: 'Mark Done',
+    completeBatonBtn: 'Pass to AI',
+    approveCloseBtn: 'Approve & Close',
     refresh: 'Refresh',
     titleLabel: 'Title',
-    briefLabel: 'Task Brief (1-3 sentences, <=150 chars)',
-    briefHint: 'Keep concise; put full execution plans in the Contract below.',
-    nextActionLabel: 'Next Action',
+    briefLabel: 'Task Brief (1-3 sentences)',
+    briefHint: 'Keep concise; detailed instructions belong in Contract.',
+    nextActionLabel: 'Next',
     contractLabel: 'Execution Contract (Prompt)',
     statusNoteLabel: 'Status Note',
-    humanNotesTitle: 'Human Notes · Highest Priority Override',
-    humanNotesReadOnly: 'Human-exclusive (edit inside Agy Board UI; read-only via MCP)',
+    humanNotesTitle: 'My Notes',
+    humanNotesHint: 'Human-exclusive highest override',
+    editNotes: 'Edit notes',
+    saveNotes: 'Save notes',
     freezeTitle: 'Freeze Snapshot',
-    refsTitle: 'TaskSpace References',
+    refsTitle: 'Deliverables (Refs)',
     subgoalsTitle: 'Subgoals',
     requiredTag: 'Required',
     optionalTag: 'Optional',
-    addSubgoalPlaceholder: 'Add a subgoal and press Enter...',
+    addSubgoalPlaceholder: 'Add step, press Enter...',
     addSubgoalBtn: 'Add',
-    draftBannerTitle: 'AI Draft · Pending Human Review',
-    draftBannerBody: 'Draft approval is a protected human gate. Open this card in the right-hand Agy Board to approve it to Ready before dispatching.',
-    permBannerTitle: 'Elevated Permission Required',
-    permBannerBody: 'Confirm elevated permission inside the Agy Board UI before dispatching.',
+    draftBannerTitle: 'AI Draft · Ready to Review',
+    draftBannerBody: 'Approve inline to mark Ready or Approve & Run immediately.',
+    permBannerTitle: 'Elevated Permission Requested',
+    permBannerBody: 'Confirm elevated permission inline before launching.',
     writeGateLocked: 'WRITE GATE LOCKED',
-    focusSentToast: 'Focus signal sent to Agy Board. If the side pane is closed, click the [Agy Board] pill below.',
-    focusDraftToast: 'Focused draft in Agy Board. Click "Approve → Ready" inside the board to confirm.',
+    focusSentToast: 'Focused task in Agy Board sidebar.',
     savedToast: 'Saved to Agy Board.',
-    dispatchedToast: 'Dispatched session: ',
-    noWorkspaceDispatchTip: 'Bind a workspace before dispatching',
-    draftDispatchTip: 'Approve AI draft to Ready in Agy Board first',
-    permDispatchTip: 'Confirm elevated permission in Agy Board first',
-    closedDispatchTip: 'Closed tasks cannot be dispatched directly',
+    approvedDraftToast: 'Draft approved to Ready.',
+    confirmedPermToast: 'Permission confirmed.',
+    dispatchedToast: 'Started session: ',
+    noWorkspaceDispatchTip: 'Bind a workspace before starting',
+    draftDispatchTip: 'Click Approve & Run to start immediately',
+    permDispatchTip: 'Confirm permission first',
+    closedDispatchTip: 'Closed tasks cannot be launched',
     locateShort: 'Locate',
     priorityLabel: 'Priority',
     noContract: 'No execution contract written yet.',
@@ -325,36 +358,103 @@ const PRIORITY_LABELS: Record<CardLocale, Record<'urgent' | 'high' | 'normal' | 
   en: { urgent: 'Urgent', high: 'High', normal: 'Normal', low: 'Low' },
 }
 
-export function formatPhaseBadge(phase: string, subPhase: string | undefined, locale: CardLocale): string {
-  const isZh = locale === 'zh'
-  if (phase === 'todo' && subPhase === 'draft') return isZh ? 'AI 草稿 · 待审' : 'AI Draft'
-  if (phase === 'todo' && subPhase === 'backlog') return isZh ? '待办 · 储备' : 'Todo · Backlog'
-  if (phase === 'todo') return isZh ? '待办 · 就绪' : 'Todo · Ready'
-  if (phase === 'active') return isZh ? '运行中' : 'Active'
-  if (phase === 'needs_you') {
-    if (subPhase === 'permission_pending') return isZh ? '待你处理 · 待提权' : 'Needs You · Permission'
-    if (subPhase === 'blocked') return isZh ? '待你处理 · 受阻' : 'Needs You · Blocked'
-    if (subPhase === 'needs_input') return isZh ? '待你处理 · 待回复' : 'Needs You · Input'
-    if (subPhase === 'reminder_due') return isZh ? '待你处理 · 到点提醒' : 'Needs You · Reminder'
-    return isZh ? '待你处理 · 待验收' : 'Needs You · Review'
+type IconKind = 'branch' | 'clock' | 'star' | 'check' | 'play' | 'shield' | 'user' | 'bot' | 'chevron' | 'arrowLeft'
+
+function svgIcon(kind: IconKind, size = 12): SVGSVGElement {
+  const ns = 'http://www.w3.org/2000/svg'
+  const svg = document.createElementNS(ns, 'svg')
+  svg.setAttribute('width', String(size))
+  svg.setAttribute('height', String(size))
+  svg.setAttribute('viewBox', '0 0 24 24')
+  svg.setAttribute('fill', 'none')
+  svg.setAttribute('stroke', 'currentColor')
+  svg.setAttribute('stroke-width', '2')
+  svg.setAttribute('stroke-linecap', 'round')
+  svg.setAttribute('stroke-linejoin', 'round')
+  svg.setAttribute('aria-hidden', 'true')
+  svg.style.flexShrink = '0'
+
+  const add = (tag: string, attrs: Record<string, string>) => {
+    const n = document.createElementNS(ns, tag)
+    for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v)
+    svg.appendChild(n)
   }
-  if (phase === 'on_hold') return isZh ? '已挂起' : 'On Hold'
-  if (phase === 'closed') return subPhase === 'cancelled' ? (isZh ? '已取消' : 'Cancelled') : (isZh ? '已完成' : 'Done')
-  return subPhase ? `${phase} / ${subPhase}` : phase
+
+  switch (kind) {
+    case 'branch':
+      add('line', { x1: '6', y1: '3', x2: '6', y2: '15' })
+      add('circle', { cx: '18', cy: '6', r: '3' })
+      add('circle', { cx: '6', cy: '18', r: '3' })
+      add('path', { d: 'M18 9a9 9 0 0 1-9 9' })
+      break
+    case 'clock':
+      add('circle', { cx: '12', cy: '12', r: '10' })
+      add('polyline', { points: '12 6 12 12 16 14' })
+      break
+    case 'star':
+      add('polygon', { points: '12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2' })
+      break
+    case 'check':
+      add('polyline', { points: '20 6 9 17 4 12' })
+      break
+    case 'play':
+      add('polygon', { points: '6 3 20 12 6 21 6 3' })
+      break
+    case 'shield':
+      add('path', { d: 'M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10' })
+      add('path', { d: 'M12 8v4' })
+      add('path', { d: 'M12 16h.01' })
+      break
+    case 'user':
+      add('path', { d: 'M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2' })
+      add('circle', { cx: '12', cy: '7', r: '4' })
+      break
+    case 'bot':
+      add('rect', { width: '18', height: '12', x: '3', y: '8', rx: '2' })
+      add('path', { d: 'M12 8V4H8' })
+      break
+    case 'arrowLeft':
+      add('path', { d: 'm12 19-7-7 7-7' })
+      add('path', { d: 'M19 12H5' })
+      break
+    case 'chevron':
+    default:
+      add('path', { d: 'm6 9 6 6 6-6' })
+      break
+  }
+  return svg
 }
 
-function resolveCardTint(task: CardTask): string {
-  if (task.phase === 'todo' && task.subPhase === 'draft') return 'tint-warn'
-  if (task.phase === 'needs_you') {
-    if (task.subPhase === 'blocked') return 'tint-danger'
-    if (task.subPhase === 'permission_pending' || task.subPhase === 'needs_input' || task.subPhase === 'reminder_due') {
-      return 'tint-warn'
-    }
-    return 'tint-ok'
+function btnWithIcon(
+  kind: IconKind,
+  label: string,
+  cls: string,
+): HTMLButtonElement {
+  const btn = document.createElement('button')
+  btn.type = 'button'
+  btn.className = cls
+  btn.appendChild(svgIcon(kind, 11))
+  btn.appendChild(document.createTextNode(label))
+  return btn
+}
+
+export function formatPhaseBadge(phase: string, subPhase: string | undefined, locale: CardLocale): string {
+  const isZh = locale === 'zh'
+  if (phase === 'todo' && subPhase === 'draft') return isZh ? 'AI 草稿' : 'AI Draft'
+  if (phase === 'todo' && subPhase === 'backlog') return isZh ? '储备池' : 'Backlog'
+  if (phase === 'todo') return isZh ? '待启动' : 'Ready'
+  if (phase === 'active') return isZh ? '执行中' : 'Active'
+  if (phase === 'needs_you') {
+    if (subPhase === 'permission_pending') return isZh ? '待提权' : 'Permission'
+    if (subPhase === 'blocked') return isZh ? '受阻' : 'Blocked'
+    if (subPhase === 'needs_input') return isZh ? '待回复' : 'Input'
+    if (subPhase === 'reminder_due') return isZh ? '到点提醒' : 'Reminder'
+    if (subPhase === 'human_turn') return isZh ? '待我接棒' : 'Your Baton'
+    return isZh ? '待验收' : 'Review'
   }
-  if (task.phase === 'active') return 'tint-active'
-  if (task.phase === 'on_hold') return 'tint-danger'
-  return ''
+  if (phase === 'on_hold') return isZh ? '停住了' : 'On Hold'
+  if (phase === 'closed') return subPhase === 'cancelled' ? (isZh ? '已取消' : 'Cancelled') : (isZh ? '已完成' : 'Done')
+  return subPhase ? `${phase} / ${subPhase}` : phase
 }
 
 function resolvePillClass(phase: string, subPhase?: string): string {
@@ -415,15 +515,18 @@ export function createCardAppController(options: CardControllerOptions): CardApp
   let currentTask: CardTask | null = null
   let currentList: CardListPayload | null = null
   let editing = false
+  let editingNotes = false
   let expanded = false
+  let prioMenuOpen = false
+  let expandedSubgoalId: string | null = null
   let busyAction: string | null = null
   let feedback: { kind: 'ok' | 'info' | 'error'; text: string } | null = null
 
-  // Draft values kept while inline edit form is open
   let draftTitle = ''
   let draftBrief = ''
   let draftNextAction = ''
   let draftPrompt = ''
+  let draftUserNotes = ''
   let newSubgoalDraft = ''
 
   const c = () => COPY[locale]
@@ -438,6 +541,7 @@ export function createCardAppController(options: CardControllerOptions): CardApp
     draftBrief = task.description ?? ''
     draftNextAction = task.nextAction ?? ''
     draftPrompt = task.prompt ?? ''
+    draftUserNotes = task.userNotes ?? ''
   }
 
   async function refreshTask(taskId: string): Promise<void> {
@@ -445,11 +549,10 @@ export function createCardAppController(options: CardControllerOptions): CardApp
     if (res.isError) {
       throw new Error(extractErrorMessage(res, 'Failed to refresh task'))
     }
-    const payload = extractPayloadFromToolResult(res)
-    const fresh = extractTaskFromPayload(payload)
+    const fresh = extractTaskFromPayload(extractPayloadFromToolResult(res))
     if (fresh) {
       currentTask = fresh
-      if (!editing) syncDraftsFromTask(fresh)
+      if (!editing && !editingNotes) syncDraftsFromTask(fresh)
     }
   }
 
@@ -466,6 +569,20 @@ export function createCardAppController(options: CardControllerOptions): CardApp
       busyAction = null
       render()
     }
+  }
+
+  function applyTaskResponse(res: ToolResultLike, taskId: string, fallbackErr: string): Promise<void> | void {
+    if (res.isError) {
+      throw new Error(extractErrorMessage(res, fallbackErr))
+    }
+    const payload = extractPayloadFromToolResult(res)
+    const updated = extractTaskFromPayload(payload)
+    if (updated && Array.isArray(updated.subgoals)) {
+      currentTask = updated
+      if (!editing && !editingNotes) syncDraftsFromTask(updated)
+      return
+    }
+    return refreshTask(taskId)
   }
 
   async function handleSaveEdits() {
@@ -485,36 +602,77 @@ export function createCardAppController(options: CardControllerOptions): CardApp
         prompt: draftPrompt,
       }
       const res = await callTool('board_update', patch)
-      if (res.isError) {
-        throw new Error(extractErrorMessage(res, 'Failed to update task'))
-      }
-      const updated = extractTaskFromPayload(extractPayloadFromToolResult(res))
-      if (updated && Array.isArray(updated.subgoals)) {
-        currentTask = updated
-      } else {
-        await refreshTask(taskId)
-      }
+      await applyTaskResponse(res, taskId, 'Failed to update task')
       editing = false
       if (currentTask) syncDraftsFromTask(currentTask)
       feedback = { kind: 'ok', text: c().savedToast }
     })
   }
 
+  async function handleSaveNotes() {
+    if (!currentTask) return
+    const taskId = currentTask.id
+    await runAction('save-notes', async () => {
+      const res = await callTool('board_app_save_user_notes', {
+        taskId,
+        userNotes: draftUserNotes,
+      })
+      await applyTaskResponse(res, taskId, 'Failed to save human notes')
+      editingNotes = false
+      if (currentTask) syncDraftsFromTask(currentTask)
+      feedback = { kind: 'ok', text: c().savedToast }
+    })
+  }
+
   async function handlePriorityChange(priority: 'urgent' | 'high' | 'normal' | 'low') {
-    if (!currentTask || currentTask.priority === priority) return
+    prioMenuOpen = false
+    if (!currentTask || currentTask.priority === priority) {
+      render()
+      return
+    }
     const taskId = currentTask.id
     await runAction('priority', async () => {
       const res = await callTool('board_update', { taskId, priority })
-      if (res.isError) {
-        throw new Error(extractErrorMessage(res, 'Failed to update priority'))
-      }
-      const updated = extractTaskFromPayload(extractPayloadFromToolResult(res))
-      if (updated && Array.isArray(updated.subgoals)) {
-        currentTask = updated
-      } else {
-        await refreshTask(taskId)
-      }
+      await applyTaskResponse(res, taskId, 'Failed to update priority')
       feedback = { kind: 'ok', text: c().savedToast }
+    })
+  }
+
+  async function handleApproveDraft() {
+    if (!currentTask) return
+    const taskId = currentTask.id
+    await runAction('approve-draft', async () => {
+      const res = await callTool('board_app_approve_draft', { taskId })
+      await applyTaskResponse(res, taskId, 'Failed to approve draft')
+      feedback = { kind: 'ok', text: c().approvedDraftToast }
+    })
+  }
+
+  async function handleApproveAndDispatch() {
+    if (!currentTask) return
+    const taskId = currentTask.id
+    await runAction('approve-dispatch', async () => {
+      const res = await callTool('board_app_approve_and_dispatch', { taskId, mode: 'auto' })
+      if (res.isError) throw new Error(extractErrorMessage(res, 'Failed to approve & dispatch'))
+      const payload = extractPayloadFromToolResult(res)
+      const convId = typeof payload?.conversationId === 'string' ? payload.conversationId : ''
+      const updated = extractTaskFromPayload(payload)
+      if (updated && Array.isArray(updated.subgoals)) currentTask = updated
+      else await refreshTask(taskId)
+      feedback = {
+        kind: 'ok',
+        text: convId ? `${c().dispatchedToast}${convId.slice(0, 8)}` : c().approvedDraftToast,
+      }
+    })
+  }
+
+  async function handleConfirmPermission() {
+    if (!currentTask) return
+    const taskId = currentTask.id
+    await runAction('confirm-perm', async () => {
+      const res = await callTool('board_app_confirm_permission', { taskId })
+      await applyTaskResponse(res, taskId, 'Failed to confirm permission')
+      feedback = { kind: 'ok', text: c().confirmedPermToast }
     })
   }
 
@@ -528,15 +686,7 @@ export function createCardAppController(options: CardControllerOptions): CardApp
         subgoalId: sg.id,
         status: nextStatus,
       })
-      if (res.isError) {
-        throw new Error(extractErrorMessage(res, 'Failed to update subgoal'))
-      }
-      const updated = extractTaskFromPayload(extractPayloadFromToolResult(res))
-      if (updated && Array.isArray(updated.subgoals)) {
-        currentTask = updated
-      } else {
-        await refreshTask(taskId)
-      }
+      await applyTaskResponse(res, taskId, 'Failed to update subgoal')
     })
   }
 
@@ -549,15 +699,7 @@ export function createCardAppController(options: CardControllerOptions): CardApp
         subgoalId: sg.id,
         required: !sg.required,
       })
-      if (res.isError) {
-        throw new Error(extractErrorMessage(res, 'Failed to update subgoal'))
-      }
-      const updated = extractTaskFromPayload(extractPayloadFromToolResult(res))
-      if (updated && Array.isArray(updated.subgoals)) {
-        currentTask = updated
-      } else {
-        await refreshTask(taskId)
-      }
+      await applyTaskResponse(res, taskId, 'Failed to update subgoal')
     })
   }
 
@@ -571,31 +713,20 @@ export function createCardAppController(options: CardControllerOptions): CardApp
         taskId,
         title,
         required: true,
+        assignee: currentTask?.taskKind === 'human' ? 'human' : 'agent',
       })
-      if (res.isError) {
-        throw new Error(extractErrorMessage(res, 'Failed to add subgoal'))
-      }
       newSubgoalDraft = ''
-      const updated = extractTaskFromPayload(extractPayloadFromToolResult(res))
-      if (updated && Array.isArray(updated.subgoals)) {
-        currentTask = updated
-      } else {
-        await refreshTask(taskId)
-      }
-      feedback = { kind: 'ok', text: c().savedToast }
+      await applyTaskResponse(res, taskId, 'Failed to add subgoal')
     })
   }
 
-  async function handleFocusInBoard(taskId: string, isDraftHint = false) {
+  async function handleFocusInBoard(taskId: string) {
     await runAction(`focus:${taskId}`, async () => {
       const res = await callTool('board_card', { taskId, focusInBoard: true })
       if (res.isError) {
         throw new Error(extractErrorMessage(res, 'Failed to focus task in board'))
       }
-      feedback = {
-        kind: 'info',
-        text: isDraftHint ? c().focusDraftToast : c().focusSentToast,
-      }
+      feedback = { kind: 'info', text: c().focusSentToast }
     })
   }
 
@@ -610,11 +741,8 @@ export function createCardAppController(options: CardControllerOptions): CardApp
       const payload = extractPayloadFromToolResult(res)
       const convId = typeof payload?.conversationId === 'string' ? payload.conversationId : ''
       const updated = extractTaskFromPayload(payload)
-      if (updated && Array.isArray(updated.subgoals)) {
-        currentTask = updated
-      } else {
-        await refreshTask(taskId)
-      }
+      if (updated && Array.isArray(updated.subgoals)) currentTask = updated
+      else await refreshTask(taskId)
       feedback = {
         kind: 'ok',
         text: convId ? `${c().dispatchedToast}${convId.slice(0, 8)}` : c().savedToast,
@@ -622,18 +750,43 @@ export function createCardAppController(options: CardControllerOptions): CardApp
     })
   }
 
+  async function handleTransitionDone() {
+    if (!currentTask) return
+    const taskId = currentTask.id
+    await runAction('complete', async () => {
+      const res = await callTool('board_transition', { taskId, phase: 'closed', subPhase: 'done' })
+      await applyTaskResponse(res, taskId, 'Failed to mark complete')
+      feedback = { kind: 'ok', text: c().savedToast }
+    })
+  }
+
+  async function handleCompleteHumanBaton(subgoalId: string) {
+    if (!currentTask) return
+    const taskId = currentTask.id
+    await runAction('complete-baton', async () => {
+      const res = await callTool('board_subgoal_update', {
+        taskId,
+        subgoalId,
+        status: 'done',
+      })
+      await applyTaskResponse(res, taskId, 'Failed to complete baton')
+      feedback = { kind: 'ok', text: c().savedToast }
+    })
+  }
+
   async function handleOpenFromList(taskId: string) {
     await runAction(`open:${taskId}`, async () => {
       const res = await callTool('board_get', { taskId })
-      if (res.isError) {
-        throw new Error(extractErrorMessage(res, 'Failed to load task'))
-      }
+      if (res.isError) throw new Error(extractErrorMessage(res, 'Failed to load task'))
       const task = extractTaskFromPayload(extractPayloadFromToolResult(res))
       if (task) {
         currentTask = task
         syncDraftsFromTask(task)
         mode = 'single'
         editing = false
+        editingNotes = false
+        prioMenuOpen = false
+        expandedSubgoalId = null
         expanded = false
         feedback = null
       }
@@ -643,22 +796,24 @@ export function createCardAppController(options: CardControllerOptions): CardApp
   function renderSingleTask(task: CardTask) {
     const strings = c()
     const interactive = canCallTools()
+    const taskKind = task.taskKind ?? 'agent'
     const draft = isTaskDraft(task)
     const permPending = isTaskPermissionPending(task)
     const dispatchable = isTaskDispatchable(task)
-    const tint = resolveCardTint(task)
+    const hasWorkspace = Boolean(task.workspaceId || task.workspacePath)
 
-    const card = el('div', `agy-card${tint ? ` ${tint}` : ''}`)
+    const card = el('div', 'agy-card')
     card.dataset.taskId = task.id
 
     // Optional back button if drilled down from list
     if (currentList) {
       const navRow = el('div', 'row between nav-strip')
-      const backBtn = el('button', 'btn btn-ghost btn-xs', strings.backToList)
-      backBtn.type = 'button'
+      const backBtn = btnWithIcon('arrowLeft', strings.backToList, 'btn btn-ghost btn-xs')
       backBtn.addEventListener('click', () => {
         mode = 'list'
         editing = false
+        editingNotes = false
+        prioMenuOpen = false
         feedback = null
         render()
       })
@@ -666,7 +821,7 @@ export function createCardAppController(options: CardControllerOptions): CardApp
       card.appendChild(navRow)
     }
 
-    // Top Header: Status dot + Title + Phase Pill + Priority Select
+    // Header: Status dot + Title + Phase Pill + Custom Priority Popover
     const header = el('div', 'row between header-row')
     const titleWrap = el('div', 'title-group')
     const dot = el('span', `status-dot status-${task.phase}${draft ? ' status-draft' : ''}`)
@@ -677,24 +832,59 @@ export function createCardAppController(options: CardControllerOptions): CardApp
     header.appendChild(titleWrap)
 
     const rightPills = el('div', 'row pills-group')
+    if (taskKind === 'human') {
+      const hp = el('span', 'pill')
+      hp.appendChild(svgIcon('user', 10))
+      hp.appendChild(document.createTextNode(locale === 'zh' ? '本人' : 'Personal'))
+      rightPills.appendChild(hp)
+    } else if (taskKind === 'relay') {
+      const rp = el('span', 'pill')
+      rp.appendChild(svgIcon('user', 10))
+      rp.appendChild(document.createTextNode(locale === 'zh' ? '接力' : 'Relay'))
+      rightPills.appendChild(rp)
+    }
     rightPills.appendChild(
       el('span', resolvePillClass(task.phase, task.subPhase), formatPhaseBadge(task.phase, task.subPhase, locale)),
     )
 
     if (interactive) {
-      const prioSelect = el('select', `prio-select prio-${task.priority || 'normal'}`)
-      prioSelect.setAttribute('aria-label', strings.priorityLabel)
-      prioSelect.disabled = Boolean(busyAction)
-      for (const p of ['urgent', 'high', 'normal', 'low'] as const) {
-        const opt = el('option', '', PRIORITY_LABELS[locale][p])
-        opt.value = p
-        if ((task.priority || 'normal') === p) opt.selected = true
-        prioSelect.appendChild(opt)
-      }
-      prioSelect.addEventListener('change', () => {
-        void handlePriorityChange(prioSelect.value as 'urgent' | 'high' | 'normal' | 'low')
+      const prioWrap = el('div', 'prio-menu-wrap')
+      const prioBtn = el('button', `prio-pill-btn prio-${task.priority || 'normal'}`)
+      prioBtn.type = 'button'
+      prioBtn.dataset.testid = 'card-prio-btn'
+      prioBtn.setAttribute('aria-label', strings.priorityLabel)
+      prioBtn.setAttribute('aria-haspopup', 'listbox')
+      prioBtn.setAttribute('aria-expanded', prioMenuOpen ? 'true' : 'false')
+      prioBtn.disabled = Boolean(busyAction)
+      prioBtn.appendChild(document.createTextNode(PRIORITY_LABELS[locale][task.priority || 'normal']))
+      prioBtn.appendChild(svgIcon('chevron', 11))
+      prioBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation()
+        prioMenuOpen = !prioMenuOpen
+        render()
       })
-      rightPills.appendChild(prioSelect)
+      prioWrap.appendChild(prioBtn)
+
+      if (prioMenuOpen) {
+        const menu = el('div', 'prio-menu-pop')
+        menu.setAttribute('role', 'listbox')
+        menu.dataset.testid = 'card-prio-menu'
+        for (const p of ['urgent', 'high', 'normal', 'low'] as const) {
+          const optBtn = el('button', `prio-menu-item${(task.priority || 'normal') === p ? ' is-selected' : ''}`)
+          optBtn.type = 'button'
+          optBtn.setAttribute('role', 'option')
+          optBtn.setAttribute('aria-selected', (task.priority || 'normal') === p ? 'true' : 'false')
+          optBtn.dataset.prioValue = p
+          optBtn.appendChild(document.createTextNode(PRIORITY_LABELS[locale][p]))
+          if ((task.priority || 'normal') === p) optBtn.appendChild(svgIcon('check', 11))
+          optBtn.addEventListener('click', () => {
+            void handlePriorityChange(p)
+          })
+          menu.appendChild(optBtn)
+        }
+        prioWrap.appendChild(menu)
+      }
+      rightPills.appendChild(prioWrap)
     } else {
       rightPills.appendChild(el('span', 'pill', PRIORITY_LABELS[locale][task.priority || 'normal']))
     }
@@ -705,24 +895,48 @@ export function createCardAppController(options: CardControllerOptions): CardApp
     header.appendChild(rightPills)
     card.appendChild(header)
 
-    // Meta row (workspace, worktree, due, planRevision, tags)
+    // Meta row (workspace, worktree, timeSlot/due, planRevision, tags — 0 emojis, monochrome SVG)
     const metaRow = el('div', 'row meta-row')
     if (task.workspaceLabel || task.workspacePath) {
       const wsChip = el('span', 'ws-chip', task.workspaceLabel || task.workspacePath)
       if (task.workspacePath) wsChip.title = task.workspacePath
       metaRow.appendChild(wsChip)
     }
-    if (task.worktreeBranch) {
-      metaRow.appendChild(el('span', 'meta-chip', `⎇ ${task.worktreeBranch}`))
+    if (task.trackName) {
+      metaRow.appendChild(el('span', 'tag-chip', task.trackName))
     }
-    if (task.dueAt) {
-      metaRow.appendChild(el('span', 'meta-chip', `⏰ ${new Date(task.dueAt).toLocaleString()}`))
+    if (task.permission === 'workspace-write' || task.permission === 'danger-full-access') {
+      const permLabel =
+        task.permission === 'danger-full-access'
+          ? (locale === 'zh' ? '完全权限' : 'Full Access')
+          : (locale === 'zh' ? '写工作区' : 'Workspace Write')
+      const pChip = el(
+        'span',
+        task.permission === 'danger-full-access' ? 'pill pill-danger' : 'pill pill-warn',
+      )
+      pChip.dataset.testid = 'card-perm-badge'
+      pChip.appendChild(svgIcon('shield', 10))
+      pChip.appendChild(document.createTextNode(permLabel))
+      metaRow.appendChild(pChip)
+    }
+    if (task.worktreeBranch) {
+      const brChip = el('span', 'meta-chip meta-mono')
+      brChip.appendChild(svgIcon('branch', 11))
+      brChip.appendChild(document.createTextNode(task.worktreeBranch))
+      metaRow.appendChild(brChip)
+    }
+    if (task.timeSlot || task.dueAt) {
+      const tmChip = el('span', 'meta-chip tabular-nums')
+      tmChip.appendChild(svgIcon('clock', 11))
+      const label = task.timeSlot || (task.dueAt ? new Date(task.dueAt).toLocaleString() : '')
+      tmChip.appendChild(document.createTextNode(label))
+      metaRow.appendChild(tmChip)
     }
     if (typeof task.planRevision === 'number' && task.planRevision > 0) {
-      metaRow.appendChild(el('span', 'meta-chip', `rev #${task.planRevision}`))
+      metaRow.appendChild(el('span', 'meta-chip tabular-nums', `rev #${task.planRevision}`))
     }
     if (Array.isArray(task.tags) && task.tags.length > 0) {
-      for (const t of task.tags.slice(0, 6)) {
+      for (const t of task.tags.slice(0, 5)) {
         metaRow.appendChild(el('span', 'tag-chip', `#${t.name}`))
       }
     }
@@ -730,71 +944,136 @@ export function createCardAppController(options: CardControllerOptions): CardApp
       card.appendChild(metaRow)
     }
 
-    // Draft Human Approval Gate Banner (NEVER bypasses MCP gate!)
+    // Direct Human-Gate Notice (Calm Quiet Workbench surface with IN-PLACE app action)
     if (draft) {
       const banner = el('div', 'gate-banner gate-warn')
       banner.dataset.testid = 'draft-gate-banner'
       const textCol = el('div', 'gate-text')
       textCol.appendChild(el('div', 'gate-title', strings.draftBannerTitle))
-      textCol.appendChild(el('div', 'gate-body', strings.draftBannerBody))
       banner.appendChild(textCol)
       if (interactive) {
-        const reviewBtn = el('button', 'btn btn-warn btn-sm', strings.reviewDraftInBoard)
-        reviewBtn.type = 'button'
-        reviewBtn.dataset.action = 'review-draft'
-        reviewBtn.disabled = Boolean(busyAction)
-        reviewBtn.addEventListener('click', () => {
-          void handleFocusInBoard(task.id, true)
+        const approveBtn = btnWithIcon('check', strings.approveDraftBtn, 'btn btn-accent-outline btn-sm')
+        approveBtn.dataset.action = 'approve-draft'
+        approveBtn.disabled = Boolean(busyAction)
+        approveBtn.addEventListener('click', () => {
+          void handleApproveDraft()
         })
-        banner.appendChild(reviewBtn)
+        banner.appendChild(approveBtn)
       }
       card.appendChild(banner)
     } else if (permPending) {
       const banner = el('div', 'gate-banner gate-danger')
+      banner.dataset.testid = 'perm-gate-banner'
       const textCol = el('div', 'gate-text')
       textCol.appendChild(el('div', 'gate-title', strings.permBannerTitle))
-      textCol.appendChild(el('div', 'gate-body', strings.permBannerBody))
       banner.appendChild(textCol)
       if (interactive) {
-        const permBtn = el('button', 'btn btn-warn btn-sm', strings.confirmPermInBoard)
-        permBtn.type = 'button'
+        const permBtn = btnWithIcon('shield', strings.confirmPermBtn, 'btn btn-primary btn-sm')
+        permBtn.dataset.action = 'confirm-permission'
         permBtn.disabled = Boolean(busyAction)
         permBtn.addEventListener('click', () => {
-          void handleFocusInBoard(task.id, false)
+          void handleConfirmPermission()
         })
         banner.appendChild(permBtn)
       }
       card.appendChild(banner)
     }
 
-    // Layer 2: Human-Exclusive Notes (Read-only callout, highest priority override)
-    if (task.userNotes && task.userNotes.trim()) {
+    // Layer 2: Human-Exclusive Notes (Quiet Workbench --s1 surface + IN-PLACE editing via board_app_save_user_notes)
+    const hasNotesText = Boolean(task.userNotes && task.userNotes.trim())
+    if (hasNotesText || editingNotes) {
       const notesBox = el('div', 'human-notes-box')
       notesBox.dataset.testid = 'human-notes-box'
       const notesHdr = el('div', 'row between')
-      notesHdr.appendChild(el('span', 'human-notes-title', `★ ${strings.humanNotesTitle}`))
-      notesHdr.appendChild(el('span', 'muted-xs', strings.humanNotesReadOnly))
+      const notesTitle = el('span', 'human-notes-title')
+      notesTitle.appendChild(svgIcon('star', 11))
+      notesTitle.appendChild(document.createTextNode(strings.humanNotesTitle))
+      notesHdr.appendChild(notesTitle)
+
+      const notesRight = el('div', 'row')
+      notesRight.appendChild(el('span', 'muted-xs', strings.humanNotesHint))
+      if (interactive && !editingNotes) {
+        const editNoteBtn = el('button', 'btn btn-ghost btn-xs', strings.editNotes)
+        editNoteBtn.type = 'button'
+        editNoteBtn.dataset.action = 'edit-user-notes'
+        editNoteBtn.disabled = Boolean(busyAction)
+        editNoteBtn.addEventListener('click', () => {
+          draftUserNotes = task.userNotes ?? ''
+          editingNotes = true
+          render()
+        })
+        notesRight.appendChild(editNoteBtn)
+      }
+      notesHdr.appendChild(notesRight)
       notesBox.appendChild(notesHdr)
-      notesBox.appendChild(el('div', 'pre-wrap notes-body', task.userNotes.trim()))
+
+      if (editingNotes && interactive) {
+        const ta = el('textarea', 'field-textarea')
+        ta.name = 'userNotes'
+        ta.rows = 2
+        ta.value = draftUserNotes
+        ta.addEventListener('input', () => {
+          draftUserNotes = ta.value
+        })
+        notesBox.appendChild(ta)
+        const nActions = el('div', 'row edit-actions')
+        const saveNoteBtn = el('button', 'btn btn-primary btn-xs', strings.saveNotes)
+        saveNoteBtn.type = 'button'
+        saveNoteBtn.dataset.action = 'save-user-notes'
+        saveNoteBtn.disabled = Boolean(busyAction)
+        saveNoteBtn.addEventListener('click', () => {
+          void handleSaveNotes()
+        })
+        const cancelNoteBtn = el('button', 'btn btn-ghost btn-xs', strings.cancel)
+        cancelNoteBtn.type = 'button'
+        cancelNoteBtn.addEventListener('click', () => {
+          editingNotes = false
+          draftUserNotes = task.userNotes ?? ''
+          render()
+        })
+        nActions.appendChild(cancelNoteBtn)
+        nActions.appendChild(saveNoteBtn)
+        notesBox.appendChild(nActions)
+      } else {
+        notesBox.appendChild(el('div', 'pre-wrap notes-body', task.userNotes!.trim()))
+      }
       card.appendChild(notesBox)
+    } else if (interactive) {
+      const addNoteBtn = el('button', 'human-notes-add-btn')
+      addNoteBtn.type = 'button'
+      addNoteBtn.dataset.action = 'edit-user-notes'
+      addNoteBtn.disabled = Boolean(busyAction)
+      addNoteBtn.appendChild(svgIcon('star', 11))
+      addNoteBtn.appendChild(
+        document.createTextNode(
+          locale === 'zh' ? '添加我的备注（AI 只读最高优先级）' : 'Add my notes (AI read-only override)',
+        ),
+      )
+      addNoteBtn.addEventListener('click', () => {
+        draftUserNotes = ''
+        editingNotes = true
+        render()
+      })
+      card.appendChild(addNoteBtn)
     }
 
-    // Layer 1: Brief summary (when not editing)
+    // Layer 1: Brief summary + origin context (when not editing)
     if (!editing) {
       if (task.description && task.description.trim()) {
         card.appendChild(el('div', 'brief-text pre-wrap', task.description.trim()))
       }
+      if (task.originSummary && task.originSummary.trim()) {
+        const origNote = el('div', 'origin-note')
+        origNote.dataset.testid = 'card-origin-note'
+        origNote.appendChild(el('span', 'callout-label', `${strings.originLabel}: `))
+        origNote.appendChild(el('span', '', task.originSummary.trim()))
+        card.appendChild(origNote)
+      }
       if (task.blockedReason) {
-        const noteSec = el('div', 'inline-callout callout-warn')
+        const noteSec = el('div', 'inline-callout')
         noteSec.appendChild(el('span', 'callout-label', `${strings.statusNoteLabel}: `))
         noteSec.appendChild(el('span', '', task.blockedReason))
         card.appendChild(noteSec)
-      }
-      if (task.nextAction) {
-        const nextSec = el('div', 'inline-callout')
-        nextSec.appendChild(el('span', 'callout-label', `${strings.nextActionLabel}: `))
-        nextSec.appendChild(el('span', '', task.nextAction))
-        card.appendChild(nextSec)
       }
     }
 
@@ -840,26 +1119,29 @@ export function createCardAppController(options: CardControllerOptions): CardApp
       nextField.appendChild(nextInput)
       form.appendChild(nextField)
 
-      const promptField = el('label', 'field-label')
-      promptField.appendChild(el('span', 'field-caption', strings.contractLabel))
-      const promptInput = el('textarea', 'field-textarea field-mono')
-      promptInput.name = 'prompt'
-      promptInput.rows = 4
-      promptInput.value = draftPrompt
-      promptInput.addEventListener('input', () => {
-        draftPrompt = promptInput.value
-      })
-      promptField.appendChild(promptInput)
-      form.appendChild(promptField)
+      if (taskKind !== 'human' || Boolean(task.prompt?.trim()) || Boolean(draftPrompt.trim())) {
+        const promptField = el('label', 'field-label')
+        promptField.appendChild(
+          el(
+            'span',
+            'field-caption',
+            taskKind === 'human'
+              ? (locale === 'zh' ? '补充细则 / 后续步骤' : 'Supplementary Details / Steps')
+              : strings.contractLabel,
+          ),
+        )
+        const promptInput = el('textarea', 'field-textarea field-mono')
+        promptInput.name = 'prompt'
+        promptInput.rows = 3
+        promptInput.value = draftPrompt
+        promptInput.addEventListener('input', () => {
+          draftPrompt = promptInput.value
+        })
+        promptField.appendChild(promptInput)
+        form.appendChild(promptField)
+      }
 
       const formActions = el('div', 'row edit-actions')
-      const saveBtn = el('button', 'btn btn-primary btn-sm', busyAction === 'save' ? strings.saving : strings.save)
-      saveBtn.type = 'button'
-      saveBtn.dataset.action = 'save-edit'
-      saveBtn.disabled = Boolean(busyAction)
-      saveBtn.addEventListener('click', () => {
-        void handleSaveEdits()
-      })
       const cancelBtn = el('button', 'btn btn-ghost btn-sm', strings.cancel)
       cancelBtn.type = 'button'
       cancelBtn.disabled = Boolean(busyAction)
@@ -868,13 +1150,20 @@ export function createCardAppController(options: CardControllerOptions): CardApp
         syncDraftsFromTask(task)
         render()
       })
-      formActions.appendChild(saveBtn)
+      const saveBtn = el('button', 'btn btn-primary btn-sm', busyAction === 'save' ? strings.saving : strings.save)
+      saveBtn.type = 'button'
+      saveBtn.dataset.action = 'save-edit'
+      saveBtn.disabled = Boolean(busyAction)
+      saveBtn.addEventListener('click', () => {
+        void handleSaveEdits()
+      })
       formActions.appendChild(cancelBtn)
+      formActions.appendChild(saveBtn)
       form.appendChild(formActions)
       card.appendChild(form)
     }
 
-    // Subgoals Section (Interactive checkboxes + required toggle + quick add)
+    // Subgoals Section (Strict Left Checkbox vs Row-Body Step Inspector anti-misfire split)
     const subgoals = Array.isArray(task.subgoals) ? task.subgoals : []
     const rollup = task.subgoalRollup ?? {
       total: subgoals.length,
@@ -904,7 +1193,10 @@ export function createCardAppController(options: CardControllerOptions): CardApp
       if (subgoals.length > 0) {
         const list = el('div', 'sg-list')
         for (const sg of subgoals) {
+          const sgItem = el('div', 'sg-item')
           const row = el('div', `sg-row${sg.status === 'done' ? ' is-done' : ''}`)
+
+          // TARGET 1: Checkbox ONLY toggles done status
           const check = el('input', 'sg-check')
           check.type = 'checkbox'
           check.checked = sg.status === 'done'
@@ -915,11 +1207,29 @@ export function createCardAppController(options: CardControllerOptions): CardApp
           })
           row.appendChild(check)
 
-          const titleSpan = el('span', 'sg-title', sg.title)
-          row.appendChild(titleSpan)
+          // TARGET 2: Row body ONLY toggles inline detail view (NEVER toggles done)
+          const titleBtn = el('button', 'sg-title-btn', sg.title)
+          titleBtn.type = 'button'
+          titleBtn.dataset.role = 'subgoal-body'
+          titleBtn.dataset.subId = sg.id
+          titleBtn.setAttribute('aria-expanded', expandedSubgoalId === sg.id ? 'true' : 'false')
+          titleBtn.addEventListener('click', () => {
+            expandedSubgoalId = expandedSubgoalId === sg.id ? null : sg.id
+            render()
+          })
+          row.appendChild(titleBtn)
 
-          if (sg.status === 'in_progress' || sg.status === 'skipped') {
-            row.appendChild(el('span', 'pill pill-xs', sg.status))
+          if (sg.assignee === 'human' || taskKind === 'relay') {
+            const rolePill = el('span', 'pill pill-xs')
+            rolePill.appendChild(svgIcon(sg.assignee === 'human' ? 'user' : 'bot', 9))
+            rolePill.appendChild(
+              document.createTextNode(
+                sg.assignee === 'human'
+                  ? (sg.reminderTime ? `${locale === 'zh' ? '我' : 'Me'} · ${sg.reminderTime}` : locale === 'zh' ? '我执行' : 'Human')
+                  : (locale === 'zh' ? 'AI 棒' : 'Agent'),
+              ),
+            )
+            row.appendChild(rolePill)
           }
 
           const reqBtn = el(
@@ -933,7 +1243,26 @@ export function createCardAppController(options: CardControllerOptions): CardApp
             void handleToggleSubgoalRequired(sg)
           })
           row.appendChild(reqBtn)
-          list.appendChild(row)
+          sgItem.appendChild(row)
+
+          if (expandedSubgoalId === sg.id) {
+            const insp = el('div', 'sg-inspector')
+            insp.dataset.role = 'card-step-inspector'
+            const infoParts: string[] = []
+            if (sg.assignee) infoParts.push(sg.assignee === 'human' ? (locale === 'zh' ? '执行人：本人' : 'Owner: Human') : (locale === 'zh' ? '执行人：AI' : 'Owner: AI'))
+            if (sg.reminderTime) infoParts.push(`${locale === 'zh' ? '提醒：' : 'Remind: '}${sg.reminderTime}`)
+            if (sg.timeSlot) infoParts.push(`${locale === 'zh' ? '时段：' : 'Slot: '}${sg.timeSlot}`)
+            if (sg.sandboxDir) infoParts.push(`${locale === 'zh' ? '目录：' : 'Dir: '}${sg.sandboxDir}`)
+            if (infoParts.length > 0) insp.appendChild(el('div', '', infoParts.join(' · ')))
+            if (sg.stepNote) insp.appendChild(el('div', 'pre-wrap', sg.stepNote))
+            if (sg.detail) insp.appendChild(el('div', 'pre-wrap', sg.detail))
+            if (insp.childNodes.length === 0) {
+              insp.appendChild(el('div', '', locale === 'zh' ? '点击左侧复选框完成此步骤。' : 'Use the left checkbox to mark this step complete.'))
+            }
+            sgItem.appendChild(insp)
+          }
+
+          list.appendChild(sgItem)
         }
         sgSec.appendChild(list)
       }
@@ -954,7 +1283,7 @@ export function createCardAppController(options: CardControllerOptions): CardApp
             void handleAddSubgoal()
           }
         })
-        const addBtn = el('button', 'btn btn-ghost btn-xs', strings.addSubgoalBtn)
+        const addBtn = el('button', 'btn btn-ghost btn-xs sg-add-btn', strings.addSubgoalBtn)
         addBtn.type = 'button'
         addBtn.dataset.action = 'add-subgoal'
         addBtn.disabled = Boolean(busyAction)
@@ -968,27 +1297,30 @@ export function createCardAppController(options: CardControllerOptions): CardApp
       card.appendChild(sgSec)
     }
 
-    // Expandable Layer 3 Details (Contract Prompt, Freeze, Refs, Origin)
+    // Expandable Layer 3 Details (for Human tasks, still expose non-empty prompt as Supplementary Details)
     if (expanded) {
       const details = el('div', 'section details-panel')
       details.dataset.testid = 'details-panel'
 
-      const contractBlock = el('div', 'detail-block')
-      contractBlock.appendChild(el('div', 'sec-title', strings.contractLabel))
-      contractBlock.appendChild(
-        el(
-          'div',
-          task.prompt?.trim() ? 'contract-pre pre-wrap' : 'muted-xs',
-          task.prompt?.trim() || strings.noContract,
-        ),
-      )
-      details.appendChild(contractBlock)
-
-      if (task.originSummary) {
-        const origBlock = el('div', 'detail-block')
-        origBlock.appendChild(el('div', 'sec-title', strings.originLabel))
-        origBlock.appendChild(el('div', 'muted-xs', task.originSummary))
-        details.appendChild(origBlock)
+      if (taskKind !== 'human' || Boolean(task.prompt?.trim())) {
+        const contractBlock = el('div', 'detail-block')
+        contractBlock.appendChild(
+          el(
+            'div',
+            'sec-title',
+            taskKind === 'human'
+              ? (locale === 'zh' ? '补充细则 / 后续步骤' : 'Supplementary Details / Steps')
+              : strings.contractLabel,
+          ),
+        )
+        contractBlock.appendChild(
+          el(
+            'div',
+            task.prompt?.trim() ? 'contract-pre pre-wrap' : 'muted-xs',
+            task.prompt?.trim() || strings.noContract,
+          ),
+        )
+        details.appendChild(contractBlock)
       }
 
       if (task.freeze) {
@@ -1014,12 +1346,12 @@ export function createCardAppController(options: CardControllerOptions): CardApp
       card.appendChild(details)
     }
 
-    // Action Footer Bar
-    const footer = el('div', 'section row between action-footer')
+    // Action Footer Bar: compact helpers on left, taskKind-aware SINGLE Primary CTA on right
+    const footer = el('div', 'row between action-footer')
     const leftBtns = el('div', 'row action-btns')
 
     if (interactive) {
-      const editBtn = el('button', 'btn btn-sm', editing ? strings.closeEdit : strings.edit)
+      const editBtn = el('button', 'btn btn-ghost btn-sm', editing ? strings.closeEdit : strings.edit)
       editBtn.type = 'button'
       editBtn.dataset.action = 'toggle-edit'
       editBtn.disabled = Boolean(busyAction)
@@ -1031,67 +1363,120 @@ export function createCardAppController(options: CardControllerOptions): CardApp
       leftBtns.appendChild(editBtn)
     }
 
-    const detailsBtn = el('button', 'btn btn-ghost btn-sm', expanded ? strings.detailsCollapse : strings.detailsExpand)
-    detailsBtn.type = 'button'
-    detailsBtn.dataset.action = 'toggle-details'
-    detailsBtn.addEventListener('click', () => {
-      expanded = !expanded
-      render()
-    })
-    leftBtns.appendChild(detailsBtn)
-
-    if (interactive) {
-      const dispatchBtn = el(
-        'button',
-        `btn btn-sm${dispatchable ? ' btn-primary' : ''}`,
-        busyAction === 'dispatch' ? strings.dispatching : strings.dispatch,
-      )
-      dispatchBtn.type = 'button'
-      dispatchBtn.dataset.action = 'dispatch'
-      dispatchBtn.disabled = !dispatchable || Boolean(busyAction)
-      if (!dispatchable) {
-        dispatchBtn.title = draft
-          ? strings.draftDispatchTip
-          : permPending
-            ? strings.permDispatchTip
-            : task.phase === 'closed'
-              ? strings.closedDispatchTip
-              : strings.noWorkspaceDispatchTip
-      }
-      dispatchBtn.addEventListener('click', () => {
-        void handleDispatch()
+    if (taskKind !== 'human' || Boolean(task.prompt?.trim()) || (task.refs?.length ?? 0) > 0 || task.freeze) {
+      const expandLabel =
+        taskKind === 'human'
+          ? (expanded ? (locale === 'zh' ? '收起细则' : 'Hide Details') : (locale === 'zh' ? '补充细则' : 'Details'))
+          : (expanded ? strings.detailsCollapse : strings.detailsExpand)
+      const detailsBtn = el('button', 'btn btn-ghost btn-sm', expandLabel)
+      detailsBtn.type = 'button'
+      detailsBtn.dataset.action = 'toggle-details'
+      detailsBtn.addEventListener('click', () => {
+        expanded = !expanded
+        render()
       })
-      leftBtns.appendChild(dispatchBtn)
+      leftBtns.appendChild(detailsBtn)
     }
 
-    footer.appendChild(leftBtns)
-
-    const rightBtns = el('div', 'row action-btns')
     if (interactive) {
-      const focusBtn = el('button', 'btn btn-accent-outline btn-sm', strings.openInBoard)
+      const focusBtn = el('button', 'btn btn-ghost btn-sm', strings.openInBoard)
       focusBtn.type = 'button'
       focusBtn.dataset.action = 'focus-in-board'
       focusBtn.disabled = Boolean(busyAction)
       focusBtn.addEventListener('click', () => {
-        void handleFocusInBoard(task.id, draft)
+        void handleFocusInBoard(task.id)
       })
-      rightBtns.appendChild(focusBtn)
+      leftBtns.appendChild(focusBtn)
+    }
+    footer.appendChild(leftBtns)
 
-      const refreshBtn = el('button', 'btn btn-ghost btn-sm', strings.refresh)
-      refreshBtn.type = 'button'
-      refreshBtn.dataset.action = 'refresh'
-      refreshBtn.disabled = Boolean(busyAction)
-      refreshBtn.addEventListener('click', () => {
-        void runAction('refresh', async () => {
-          await refreshTask(task.id)
+    const rightBtns = el('div', 'row action-btns')
+    if (interactive) {
+      const openHumanBaton =
+        taskKind === 'relay'
+          ? subgoals.find((sg) => sg.assignee === 'human' && sg.status !== 'done' && sg.status !== 'skipped')
+          : undefined
+
+      if (taskKind === 'human' && task.phase !== 'closed') {
+        const doneBtn = btnWithIcon('check', strings.completeHumanBtn, 'btn btn-primary btn-sm')
+        doneBtn.dataset.action = 'complete-human'
+        doneBtn.disabled = Boolean(busyAction)
+        doneBtn.addEventListener('click', () => {
+          void handleTransitionDone()
         })
-      })
-      rightBtns.appendChild(refreshBtn)
+        rightBtns.appendChild(doneBtn)
+      } else if (taskKind === 'relay' && task.phase === 'needs_you' && task.subPhase === 'human_turn' && openHumanBaton) {
+        const batonBtn = btnWithIcon('check', strings.completeBatonBtn, 'btn btn-primary btn-sm')
+        batonBtn.dataset.action = 'complete-human-baton'
+        batonBtn.disabled = Boolean(busyAction)
+        batonBtn.addEventListener('click', () => {
+          void handleCompleteHumanBaton(openHumanBaton.id)
+        })
+        rightBtns.appendChild(batonBtn)
+      } else if (draft) {
+        const approveLabel =
+          busyAction === 'approve-dispatch'
+            ? strings.dispatching
+            : task.permission === 'danger-full-access' && !task.permissionConfirmedAt
+              ? (locale === 'zh' ? '确认完全权限并开跑' : 'Confirm Full Access & Run')
+              : strings.approveAndRunBtn
+        const approveRunBtn = btnWithIcon(
+          'play',
+          approveLabel,
+          'btn btn-primary btn-sm',
+        )
+        approveRunBtn.dataset.action = 'approve-and-dispatch'
+        approveRunBtn.disabled = !hasWorkspace || Boolean(busyAction)
+        if (!hasWorkspace) approveRunBtn.title = strings.noWorkspaceDispatchTip
+        approveRunBtn.addEventListener('click', () => {
+          void handleApproveAndDispatch()
+        })
+        rightBtns.appendChild(approveRunBtn)
+      } else if (permPending) {
+        const permBtn = btnWithIcon('shield', strings.confirmPermBtn, 'btn btn-primary btn-sm')
+        permBtn.dataset.action = 'confirm-permission'
+        permBtn.disabled = Boolean(busyAction)
+        permBtn.addEventListener('click', () => {
+          void handleConfirmPermission()
+        })
+        rightBtns.appendChild(permBtn)
+      } else if (task.phase === 'needs_you' && task.subPhase === 'review' && rollup.requiredDone >= rollup.requiredTotal) {
+        const approveCloseBtn = btnWithIcon('check', strings.approveCloseBtn, 'btn btn-primary btn-sm')
+        approveCloseBtn.dataset.action = 'approve-close'
+        approveCloseBtn.disabled = Boolean(busyAction)
+        approveCloseBtn.addEventListener('click', () => {
+          void handleTransitionDone()
+        })
+        rightBtns.appendChild(approveCloseBtn)
+      } else if (task.phase !== 'closed' && task.phase !== 'active') {
+        const dispatchBtn = btnWithIcon(
+          'play',
+          busyAction === 'dispatch' ? strings.dispatching : strings.dispatch,
+          `btn btn-sm${dispatchable ? ' btn-primary' : ''}`,
+        )
+        dispatchBtn.dataset.action = 'dispatch'
+        dispatchBtn.disabled = !dispatchable || Boolean(busyAction)
+        if (!dispatchable) dispatchBtn.title = strings.noWorkspaceDispatchTip
+        dispatchBtn.addEventListener('click', () => {
+          void handleDispatch()
+        })
+        rightBtns.appendChild(dispatchBtn)
+      } else {
+        const refreshBtn = el('button', 'btn btn-ghost btn-sm', strings.refresh)
+        refreshBtn.type = 'button'
+        refreshBtn.dataset.action = 'refresh'
+        refreshBtn.disabled = Boolean(busyAction)
+        refreshBtn.addEventListener('click', () => {
+          void runAction('refresh', async () => {
+            await refreshTask(task.id)
+          })
+        })
+        rightBtns.appendChild(refreshBtn)
+      }
     }
     footer.appendChild(rightBtns)
     card.appendChild(footer)
 
-    // Feedback Toast Banner
     if (feedback) {
       const fb = el('div', `feedback-bar feedback-${feedback.kind}`, feedback.text)
       fb.dataset.testid = 'card-feedback'
@@ -1110,13 +1495,11 @@ export function createCardAppController(options: CardControllerOptions): CardApp
     const hdr = el('div', 'row between header-row')
     hdr.appendChild(el('h2', 'card-title', `${strings.boardTitle} (${data.total ?? data.tasks.length})`))
     if (data.counts) {
-      hdr.appendChild(
-        el(
-          'span',
-          'muted-xs tabular-nums',
-          `needs_you: ${data.counts.needs_you ?? 0} · active: ${data.counts.active ?? 0} · todo: ${data.counts.todo ?? 0} · closed: ${data.counts.closed ?? 0}`,
-        ),
-      )
+      const parts: string[] = []
+      if ((data.counts.needs_you ?? 0) > 0) parts.push(`${locale === 'zh' ? '待处理' : 'Attn'} ${data.counts.needs_you}`)
+      if ((data.counts.active ?? 0) > 0) parts.push(`${locale === 'zh' ? '执行' : 'Run'} ${data.counts.active}`)
+      if ((data.counts.todo ?? 0) > 0) parts.push(`${locale === 'zh' ? '待办' : 'Todo'} ${data.counts.todo}`)
+      if (parts.length > 0) hdr.appendChild(el('span', 'muted-xs tabular-nums', parts.join(' · ')))
     }
     card.appendChild(hdr)
 
@@ -1150,7 +1533,7 @@ export function createCardAppController(options: CardControllerOptions): CardApp
           locBtn.disabled = Boolean(busyAction)
           locBtn.addEventListener('click', (ev) => {
             ev.stopPropagation()
-            void handleFocusInBoard(t.id, isTaskDraft(t))
+            void handleFocusInBoard(t.id)
           })
           right.appendChild(locBtn)
         }
@@ -1162,7 +1545,7 @@ export function createCardAppController(options: CardControllerOptions): CardApp
         if (t.subgoalRollup && t.subgoalRollup.total > 0) {
           sub.push(`${strings.subgoalsTitle} ${t.subgoalRollup.done}/${t.subgoalRollup.total}`)
         }
-        if (t.hasUserNotes) sub.push(locale === 'zh' ? '含人类备注' : 'Has human notes')
+        if (t.hasUserNotes) sub.push(locale === 'zh' ? '含我的备注' : 'Has notes')
         if (sub.length > 0) {
           item.appendChild(el('div', 'muted-xs list-sub', sub.join(' · ')))
         }
@@ -1236,6 +1619,8 @@ export function createCardAppController(options: CardControllerOptions): CardApp
         syncDraftsFromTask(single)
         mode = 'single'
         editing = false
+        editingNotes = false
+        prioMenuOpen = false
         feedback = null
         render()
         return
@@ -1249,6 +1634,8 @@ export function createCardAppController(options: CardControllerOptions): CardApp
         currentTask = null
         mode = 'list'
         editing = false
+        editingNotes = false
+        prioMenuOpen = false
         feedback = null
         render()
       }

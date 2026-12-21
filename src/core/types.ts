@@ -11,6 +11,7 @@ export type TaskSubPhase =
   | 'needs_input'
   | 'permission_pending'
   | 'reminder_due'
+  | 'human_turn'
   | 'running'
   | 'working'
   | 'paused'
@@ -20,6 +21,52 @@ export type TaskSubPhase =
   | 'backlog'
   | 'done'
   | 'cancelled'
+
+export type TaskKind = 'agent' | 'human' | 'relay'
+export const TASK_KINDS = ['agent', 'human', 'relay'] as const
+export type HumanSubKind = 'schedule' | 'reminder'
+export const HUMAN_SUB_KINDS = ['schedule', 'reminder'] as const
+export type StepAssignee = 'agent' | 'human'
+export const STEP_ASSIGNEES = ['agent', 'human'] as const
+export type HandoffTrigger = 'manual' | 'auto' | 'scheduled'
+export const HANDOFF_TRIGGERS = ['manual', 'auto', 'scheduled'] as const
+export type RemindCycle = 'once' | 'daily' | 'weekdays' | 'weekly'
+export const REMIND_CYCLES = ['once', 'daily', 'weekdays', 'weekly'] as const
+
+export function isTaskKind(value: unknown): value is TaskKind {
+  return typeof value === 'string' && (TASK_KINDS as readonly string[]).includes(value)
+}
+
+export function isHumanSubKind(value: unknown): value is HumanSubKind {
+  return typeof value === 'string' && (HUMAN_SUB_KINDS as readonly string[]).includes(value)
+}
+
+export function isStepAssignee(value: unknown): value is StepAssignee {
+  return typeof value === 'string' && (STEP_ASSIGNEES as readonly string[]).includes(value)
+}
+
+export function isHandoffTrigger(value: unknown): value is HandoffTrigger {
+  return typeof value === 'string' && (HANDOFF_TRIGGERS as readonly string[]).includes(value)
+}
+
+export function isRemindCycle(value: unknown): value is RemindCycle {
+  return typeof value === 'string' && (REMIND_CYCLES as readonly string[]).includes(value)
+}
+
+export interface HostCustomColors {
+  bg?: string
+  card?: string
+  fg?: string
+  accent?: string
+}
+
+export interface HostThemeSnapshot {
+  mode: 'dark' | 'light' | 'system'
+  lightPreset?: string
+  darkPreset?: string
+  lightCustom?: HostCustomColors
+  darkCustom?: HostCustomColors
+}
 
 export type CanonicalStatus = 'pending' | 'in_progress' | 'done' | 'cancelled'
 
@@ -81,8 +128,17 @@ export interface TaskTag {
 }
 
 export const TASK_TAG_LIMIT = 8
+export const AGENT_TAG_LIMIT = 2
 export const TAG_NAME_MAX_LENGTH = 32
 export const TAG_PROMPT_MAX_LENGTH = 200
+
+/**
+ * Small, human-memorable default tag vocabulary.
+ * AI/MCP calls may only apply tags from this curated set or tags already
+ * present on active board tasks; inventing brand-new tags requires human UI/CLI.
+ */
+export const CURATED_BOARD_TAGS = ['idea', 'research', 'dev', 'reminder', 'ops', 'docs'] as const
+export type CuratedBoardTag = (typeof CURATED_BOARD_TAGS)[number]
 
 export function normalizeTags(value: unknown): TaskTag[] {
   if (!Array.isArray(value)) return []
@@ -173,6 +229,14 @@ export interface SubgoalRecord {
   addedBy: string
   createdAt: number
   closedAt?: number
+  assignee?: StepAssignee
+  reminderTime?: string
+  remindCycle?: RemindCycle
+  timeSlot?: string
+  stepNote?: string
+  stepPrompt?: string
+  handoffTrigger?: HandoffTrigger
+  sandboxDir?: string
   conversations?: ConversationLink[]
 }
 
@@ -190,7 +254,7 @@ export interface TaskRefRecord {
   createdAt: number
 }
 
-export type ConversationRole = 'origin' | 'primary' | 'worker' | 'reviewer' | 'reference'
+export type ConversationRole = 'origin' | 'primary' | 'worker' | 'reviewer' | 'reference' | 'prep'
 
 export interface ConversationLink {
   taskId: string
@@ -336,7 +400,7 @@ export interface SubgoalRollup {
 export interface TaskRecord {
   id: string
   title: string
-  /** Concise 1-3 sentence brief summary (<=150 chars recommended). */
+  /** Concise 1-3 sentence brief summary (<=200 chars recommended) covering Why -> What -> Done. */
   description: string
   /** Human-exclusive alignment notes & overrides. Never locked; AI/MCP forbidden from overwriting. */
   userNotes?: string
@@ -389,6 +453,24 @@ export interface TaskRecord {
   useWorktree?: boolean
   worktreePath?: string
   worktreeBranch?: string
+  taskKind?: TaskKind
+  humanSubKind?: HumanSubKind
+  timeSlot?: string
+  trackName?: string
+}
+
+export type ConversationTaskMatchKind = 'working' | 'lineage' | 'origin'
+
+export interface ConversationTaskMatch {
+  taskId: string
+  kind: ConversationTaskMatchKind
+  matchedConversationId: string
+}
+
+export interface ConversationTaskContext {
+  conversationId: string
+  lineageIds: string[]
+  matches: ConversationTaskMatch[]
 }
 
 export interface BoardSnapshot {
@@ -396,11 +478,14 @@ export interface BoardSnapshot {
   serverTime: number
   timeZone: string
   hostTheme?: 'dark' | 'light' | 'system'
+  hostThemeSnapshot?: HostThemeSnapshot
+  standaloneUrl?: string
   sessionDefaultPermission: TaskPermission
   maxConcurrentLaunches: number
   workspaces: WorkspaceRecord[]
   activeWorkspacePaths: string[]
   activeProjectId?: string
+  conversationContext?: ConversationTaskContext
   tasks: TaskRecord[]
   recentConversations: DiscoveredConversation[]
   counts: {
@@ -427,7 +512,7 @@ export function reconcilePhaseStatus(
   subPhase?: TaskSubPhase,
 ): { phase: TaskPhase; subPhase: TaskSubPhase; status: CanonicalStatus } {
   const validSubPhases: Record<TaskPhase, readonly TaskSubPhase[]> = {
-    needs_you: ['review', 'blocked', 'needs_input', 'permission_pending', 'reminder_due'],
+    needs_you: ['review', 'blocked', 'needs_input', 'permission_pending', 'reminder_due', 'human_turn'],
     active: ['running', 'working'],
     on_hold: ['paused', 'waiting'],
     todo: ['draft', 'ready', 'backlog'],
@@ -460,6 +545,8 @@ export function isRecurringSchedule(schedule?: Pick<ScheduleRule, 'mode'>): bool
  */
 export interface BoardFocusRequest {
   taskId: string
+  /** Optional target conversationId; when set, only the matching conversation's Aux Pane applies this focus. */
+  conversationId?: string
   nonce: string
   ts: number
 }

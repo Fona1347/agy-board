@@ -24,7 +24,8 @@
     "build": "npm run typecheck && npm run build:client && npm run build:server",
     "test": "vitest run",
     "test:watch": "vitest",
-    "check": "npm run build && npm test"
+    "check": "npm run build && npm test",
+    "sync:local": "npm run build && node scripts/sync-local-plugin.mjs"
   },
   "dependencies": {
     "@dnd-kit/core": "^6.3.1",

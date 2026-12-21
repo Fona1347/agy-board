@@ -4,15 +4,21 @@ import type {
   BoardSnapshot,
   ConversationRole,
   DiscoveredConversation,
+  HandoffTrigger,
+  HostThemeSnapshot,
+  HumanSubKind,
+  RemindCycle,
   ScheduleAction,
   ScheduleMisfirePolicy,
   ScheduleMode,
   ScheduleOverlapPolicy,
   ScheduleSessionMode,
+  StepAssignee,
   SubgoalKind,
   SubgoalStatus,
   TaskEventRecord,
   TaskHandoverInput,
+  TaskKind,
   TaskPermission,
   TaskPhase,
   TaskPriority,
@@ -176,9 +182,10 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 const realBoardApi = {
-  getSnapshot(activeWorkspaces: string[] = []): Promise<BoardSnapshot> {
+  getSnapshot(activeWorkspaces: string[] = [], conversationId?: string): Promise<BoardSnapshot> {
     const params = new URLSearchParams()
     if (activeWorkspaces.length > 0) params.set('activeWorkspaces', activeWorkspaces.join('|'))
+    if (conversationId?.trim()) params.set('conversationId', conversationId.trim())
     const qs = params.toString()
     return requestJson<BoardSnapshot>(`/api/snapshot${qs ? `?${qs}` : ''}`)
   },
@@ -186,9 +193,24 @@ const realBoardApi = {
     revision: number
     serverTime: number
     hostTheme?: 'dark' | 'light' | 'system'
+    hostThemeSnapshot?: HostThemeSnapshot
+    standaloneUrl?: string
     focus?: BoardFocusRequest | null
   }> {
     return requestJson('/api/revision')
+  },
+  focusTask(
+    taskId: string,
+    options?: { conversationId?: string },
+  ): Promise<{ ok: true; focus: BoardFocusRequest; revision: number }> {
+    return requestJson('/api/tasks/focus', {
+      method: 'POST',
+      keepalive: true,
+      body: JSON.stringify({
+        taskId,
+        ...(options?.conversationId?.trim() ? { conversationId: options.conversationId.trim() } : {}),
+      }),
+    })
   },
   getTaskDetail(taskId: string): Promise<TaskDetailResponse> {
     return requestJson(`/api/tasks/get?taskId=${encodeURIComponent(taskId)}`)
@@ -251,12 +273,33 @@ const realBoardApi = {
     reasoningEffort?: string
     useWorktree?: boolean
     reuseSession?: boolean
+    taskKind?: TaskKind
+    humanSubKind?: HumanSubKind
+    timeSlot?: string
+    trackName?: string
+    linesText?: string
+    originSummary?: string
+    discoveredFromTaskId?: string
+    refs?: Array<{ kind: TaskRefKind; target: string; label?: string }>
     reminderAt?: number
     schedule?: ScheduleMutationPatch & { enabled: boolean }
     handover?: TaskHandoverInput
     tags?: Array<{ name: string; promptPrefix?: string }>
     freeze?: { goal: string; progress: string; next: string } | string
-    subgoals?: Array<{ title: string; detail?: string; kind?: SubgoalKind; required?: boolean }>
+    subgoals?: Array<{
+      title: string
+      detail?: string
+      kind?: SubgoalKind
+      required?: boolean
+      assignee?: StepAssignee
+      reminderTime?: string
+      remindCycle?: RemindCycle
+      timeSlot?: string
+      stepNote?: string
+      stepPrompt?: string
+      handoffTrigger?: HandoffTrigger
+      sandboxDir?: string
+    }>
   }): Promise<{ task: TaskRecord }> {
     return requestJson('/api/tasks/create', {
       method: 'POST',
@@ -328,7 +371,20 @@ const realBoardApi = {
   },
   addSubgoal(
     taskId: string,
-    input: { title: string; detail?: string; kind?: SubgoalKind; required?: boolean },
+    input: {
+      title: string
+      detail?: string
+      kind?: SubgoalKind
+      required?: boolean
+      assignee?: StepAssignee
+      reminderTime?: string
+      remindCycle?: RemindCycle
+      timeSlot?: string
+      stepNote?: string
+      stepPrompt?: string
+      handoffTrigger?: HandoffTrigger
+      sandboxDir?: string
+    },
   ): Promise<{ task: TaskRecord }> {
     return requestJson('/api/tasks/subgoal/add', {
       method: 'POST',
@@ -338,7 +394,21 @@ const realBoardApi = {
   planBreakdown(input: {
     taskId: string
     replace?: boolean
-    subgoals: Array<{ title: string; detail?: string; kind?: SubgoalKind; required?: boolean }>
+    linesText?: string
+    subgoals?: Array<{
+      title: string
+      detail?: string
+      kind?: SubgoalKind
+      required?: boolean
+      assignee?: StepAssignee
+      reminderTime?: string
+      remindCycle?: RemindCycle
+      timeSlot?: string
+      stepNote?: string
+      stepPrompt?: string
+      handoffTrigger?: HandoffTrigger
+      sandboxDir?: string
+    }>
   }): Promise<{ task: TaskRecord }> {
     return requestJson('/api/tasks/plan-breakdown', {
       method: 'POST',
@@ -348,11 +418,34 @@ const realBoardApi = {
   updateSubgoal(
     taskId: string,
     subgoalId: string,
-    patch: { title?: string; detail?: string; required?: boolean; status?: SubgoalStatus; sortOrder?: number },
-  ): Promise<{ task: TaskRecord }> {
+    patch: {
+      title?: string
+      detail?: string
+      required?: boolean
+      status?: SubgoalStatus
+      sortOrder?: number
+      assignee?: StepAssignee
+      reminderTime?: string | null
+      remindCycle?: RemindCycle | null
+      timeSlot?: string | null
+      stepNote?: string | null
+      stepPrompt?: string | null
+      handoffTrigger?: HandoffTrigger | null
+      sandboxDir?: string | null
+    },
+  ): Promise<{ task: TaskRecord; dispatchedConversationId?: string }> {
     return requestJson('/api/tasks/subgoal/update', {
       method: 'POST',
       body: JSON.stringify({ taskId, subgoalId, patch }),
+    })
+  },
+  dispatchPrepConversation(
+    taskId: string,
+    input: { prompt: string; subgoalId?: string },
+  ): Promise<{ ok: true; task: TaskRecord; conversationId: string }> {
+    return requestJson('/api/tasks/prep-dispatch', {
+      method: 'POST',
+      body: JSON.stringify({ taskId, ...input }),
     })
   },
   reorderSubgoals(taskId: string, orderedIds: string[]): Promise<{ ok?: boolean; task?: TaskRecord }> {
@@ -466,6 +559,19 @@ const realBoardApi = {
       body: JSON.stringify({ taskId, ...options }),
     })
   },
+  dispatchAdversarialReview(
+    taskId: string,
+    options: {
+      model?: string
+      reasoningEffort?: string
+      extraInstruction?: string
+    } = {},
+  ): Promise<{ ok: true; task: TaskRecord; conversationId: string }> {
+    return requestJson('/api/tasks/review/dispatch', {
+      method: 'POST',
+      body: JSON.stringify({ taskId, ...options }),
+    })
+  },
   settle(
     taskId: string,
     outcome: 'succeeded' | 'failed' | 'cancelled',
@@ -540,12 +646,16 @@ const realBoardApi = {
   },
   async jumpToConversation(
     conversationId: string,
-    options?: { split?: 'right' },
+    options?: { split?: 'right'; taskId?: string },
   ): Promise<{ ok: boolean; message: string }> {
+    const targetTaskId = options?.taskId?.trim()
+    if (targetTaskId) {
+      void realBoardApi.focusTask(targetTaskId, { conversationId }).catch(() => {})
+    }
     const sidecar = getSidecar()
     if (typeof window !== 'undefined' && window.parent !== window && sidecar?.ui?.toggleConversation) {
-      if (options) {
-        sidecar.ui.toggleConversation(conversationId, options)
+      if (options?.split) {
+        sidecar.ui.toggleConversation(conversationId, { split: options.split })
       } else {
         sidecar.ui.toggleConversation(conversationId)
       }
@@ -562,7 +672,7 @@ const realBoardApi = {
       body: JSON.stringify({
         conversationId,
         ...(callerOrigin ? { callerOrigin } : {}),
-        ...(options ? { options, split: options.split } : {}),
+        ...(options?.split ? { options: { split: options.split }, split: options.split } : {}),
       }),
     })
     return {

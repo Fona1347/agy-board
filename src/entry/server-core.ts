@@ -6,7 +6,7 @@ import { createServer, type Server, type ServerResponse } from 'node:http'
 import { dirname, extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { BoardDatabase, BoardScheduler, BoardService, resolveHostPaths, type HostPathOverrides } from '../host/index.ts'
-import { buildBoardApiRoutes, formatApiError } from './router.ts'
+import { buildBoardApiRoutes, formatApiError, type RouteDef } from './router.ts'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 
@@ -91,6 +91,204 @@ export function collectStaticFiles(rootDir: string, prefix = ''): Map<string, { 
     }
   }
   return map
+}
+
+export interface CompanionHttpHandle {
+  server: Server
+  port: number
+  url: string
+  broadcastRevision: (rev: number) => void
+  broadcastFocus: (focus: { taskId: string; nonce: string; ts: number } | null) => void
+  close(): Promise<void>
+}
+
+async function listenLoopbackWithFallback(server: Server, preferredPort: number): Promise<number> {
+  const portsToTry =
+    preferredPort === 0 ? [0] : [preferredPort, preferredPort + 1, preferredPort + 2, preferredPort + 3, 0]
+  let lastErr: unknown
+  for (const port of portsToTry) {
+    try {
+      await new Promise<void>((resolveListen, rejectListen) => {
+        const onErr = (err: Error) => {
+          server.removeListener('listening', onListening)
+          rejectListen(err)
+        }
+        const onListening = () => {
+          server.removeListener('error', onErr)
+          resolveListen()
+        }
+        server.once('error', onErr)
+        server.once('listening', onListening)
+        server.listen(port, '127.0.0.1')
+      })
+      const addr = server.address()
+      return typeof addr === 'object' && addr ? addr.port : port
+    } catch (err) {
+      lastErr = err
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr))
+}
+
+export async function startCompanionHttpServer(options: {
+  service: BoardService
+  publicDir: string
+  preferredPort: number
+  routes?: RouteDef[]
+}): Promise<CompanionHttpHandle> {
+  const sseClients = new Set<ServerResponse>()
+  const db = options.service.db
+  let lastBroadcastRevision = db.getRevision()
+  let lastBroadcastFocusNonce: string | null = options.service.getFocusRequest()?.nonce ?? null
+
+  const broadcastRevision = (rev: number) => {
+    if (rev === lastBroadcastRevision) return
+    lastBroadcastRevision = rev
+    const payload = `event: revision\ndata: ${JSON.stringify({ revision: rev })}\n\n`
+    for (const res of sseClients) {
+      try {
+        res.write(payload)
+      } catch {
+        sseClients.delete(res)
+      }
+    }
+  }
+
+  const broadcastFocus = (focus: { taskId: string; nonce: string; ts: number } | null) => {
+    if (!focus || focus.nonce === lastBroadcastFocusNonce) return
+    lastBroadcastFocusNonce = focus.nonce
+    const payload = `event: focus\ndata: ${JSON.stringify(focus)}\n\n`
+    for (const res of sseClients) {
+      try {
+        res.write(payload)
+      } catch {
+        sseClients.delete(res)
+      }
+    }
+  }
+
+  const revPollTimer = setInterval(() => {
+    try {
+      const current = db.getRevision()
+      if (current !== lastBroadcastRevision) broadcastRevision(current)
+      const currentFocus = options.service.getFocusRequest()
+      if (currentFocus && currentFocus.nonce !== lastBroadcastFocusNonce) {
+        broadcastFocus(currentFocus)
+      }
+    } catch {
+      // ignore transient poll error
+    }
+  }, 900)
+  revPollTimer.unref?.()
+
+  let actualPort = options.preferredPort
+  const routes = options.routes ?? buildBoardApiRoutes(options.service, { getStandaloneUrl: () => `http://127.0.0.1:${actualPort}` })
+  const routeMap = new Map<string, RouteDef['handler']>()
+  for (const r of routes) {
+    routeMap.set(`${r.method} ${r.path}`, r.handler)
+  }
+
+  const server = createServer(async (req, res) => {
+    const hostHeader = req.headers.host || '127.0.0.1'
+    if (!/^(127\.0\.0\.1|localhost)(:\d+)?$/i.test(hostHeader)) {
+      res.writeHead(403)
+      res.end('Forbidden')
+      return
+    }
+    const url = new URL(req.url ?? '/', `http://${hostHeader}`)
+    const method = (req.method ?? 'GET').toUpperCase()
+
+    if (method === 'GET' && url.pathname === '/preload.js') {
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-store' })
+      res.end('// Standalone preview: no Antigravity host iframe bridge.\n')
+      return
+    }
+
+    if (method === 'GET' && url.pathname === '/api/events') {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache',
+        Connection: 'keep-alive',
+      })
+      res.write(`event: revision\ndata: ${JSON.stringify({ revision: db.getRevision() })}\n\n`)
+      sseClients.add(res)
+      req.on('close', () => sseClients.delete(res))
+      return
+    }
+
+    const apiHandler = routeMap.get(`${method} ${url.pathname}`)
+    if (apiHandler) {
+      let bodyText = ''
+      for await (const chunk of req) {
+        bodyText += chunk
+        if (bodyText.length > 2 * 1024 * 1024) {
+          res.writeHead(413, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ ok: false, error: 'Payload too large' }))
+          return
+        }
+      }
+      const data: Record<string, unknown> = {}
+      for (const [k, v] of url.searchParams.entries()) {
+        if (k.toLowerCase() !== 'token') data[k] = v
+      }
+      if (bodyText.trim()) {
+        try {
+          Object.assign(data, JSON.parse(bodyText))
+        } catch {
+          res.writeHead(400, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ ok: false, error: 'Invalid JSON request body' }))
+          return
+        }
+      }
+      try {
+        const result = await apiHandler(data)
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
+        res.end(JSON.stringify(result))
+      } catch (err) {
+        const formatted = formatApiError(err)
+        res.writeHead(formatted.status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
+        res.end(JSON.stringify(formatted.body))
+      }
+      return
+    }
+
+    if (method === 'GET') {
+      const staticMap = collectStaticFiles(options.publicDir)
+      const asset = staticMap.get(url.pathname) ?? (url.pathname.startsWith('/api/') ? undefined : staticMap.get('/'))
+      if (asset && existsSync(asset.filePath)) {
+        res.writeHead(200, {
+          'Content-Type': asset.contentType,
+          'Cache-Control': url.pathname === '/' ? 'no-store' : 'public, max-age=3600',
+        })
+        res.end(readFileSync(asset.filePath))
+        return
+      }
+    }
+
+    res.writeHead(404, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({ ok: false, error: 'Not found' }))
+  })
+
+  actualPort = await listenLoopbackWithFallback(server, options.preferredPort)
+  return {
+    server,
+    port: actualPort,
+    url: `http://127.0.0.1:${actualPort}`,
+    broadcastRevision,
+    broadcastFocus,
+    close: async () => {
+      clearInterval(revPollTimer)
+      for (const client of sseClients) {
+        try {
+          client.end()
+        } catch {
+          // ignore
+        }
+      }
+      sseClients.clear()
+      await new Promise<void>((r) => server.close(() => r()))
+    },
+  }
 }
 
 export interface StandaloneServerHandle {

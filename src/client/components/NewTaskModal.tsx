@@ -1,13 +1,18 @@
 import { useMemo, useState } from 'react'
-import { CalendarClock, ChevronRight, Clock, Repeat, X } from 'lucide-react'
+import { CalendarClock, ChevronRight, Clock, GitCommitHorizontal, Repeat, X } from 'lucide-react'
 import { parseFreezeRequest } from '../../core/freeze.ts'
+import { parseSubgoalLines } from '../../core/subgoals.ts'
 import type { SchedulePatch } from '../../core/schedule.ts'
-import type {
-  DiscoveredConversation,
-  TaskPermission,
-  TaskPriority,
-  WorkspaceRecord,
-  WriteGateMode,
+import {
+  CURATED_BOARD_TAGS,
+  type DiscoveredConversation,
+  type HumanSubKind,
+  type TaskKind,
+  type TaskPermission,
+  type TaskPriority,
+  type TaskRefKind,
+  type WorkspaceRecord,
+  type WriteGateMode,
 } from '../../core/types.ts'
 import { isPathEqualOrInside, matchWorkspaceForPath, pathComparisonKey } from '../../core/workspace.ts'
 import type { ScheduleMutationPatch } from '../api.ts'
@@ -17,6 +22,7 @@ import {
   dateTimeLocalToEpoch,
   decodeWorkspaceFolderValue,
 } from '../utils.ts'
+import { DateTimePopover, PopoverMenu } from './PopoverMenu.tsx'
 import { computeQuickOnceTimestamp, ScheduleComposer } from './ScheduleComposer.tsx'
 
 export interface NewTaskPayload {
@@ -24,6 +30,11 @@ export interface NewTaskPayload {
   description?: string
   prompt?: string
   priority: TaskPriority
+  taskKind?: TaskKind
+  humanSubKind?: HumanSubKind
+  timeSlot?: string
+  trackName?: string
+  linesText?: string
   workspaceId?: string
   workspacePath?: string
   nextAction?: string
@@ -36,7 +47,10 @@ export interface NewTaskPayload {
   useWorktree?: boolean
   tags?: Array<{ name: string }>
   freeze?: { goal: string; progress: string; next: string }
-  subgoals?: Array<{ title: string; required: boolean }>
+  subgoals?: Array<{ title: string; required: boolean; assignee?: 'agent' | 'human' }>
+  refs?: Array<{ kind: TaskRefKind; target: string; label?: string }>
+  discoveredFromTaskId?: string
+  originSummary?: string
   reminderAt?: number
   schedule?: ScheduleMutationPatch & { enabled: boolean }
 }
@@ -48,6 +62,12 @@ interface NewTaskModalProps {
   defaultWorkspaceId?: string
   defaultWorkspacePath?: string
   defaultTitle?: string
+  defaultDescription?: string
+  defaultTrackName?: string
+  defaultDiscoveredFromTaskId?: string
+  defaultDiscoveredFromTitle?: string
+  defaultOriginSummary?: string
+  defaultRefs?: Array<{ kind: TaskRefKind; target: string; label?: string }>
   defaultConversationId?: string
   defaultPinToFocus?: boolean
   onClose: () => void
@@ -61,6 +81,12 @@ export function NewTaskModal({
   defaultWorkspaceId,
   defaultWorkspacePath,
   defaultTitle,
+  defaultDescription,
+  defaultTrackName,
+  defaultDiscoveredFromTaskId,
+  defaultDiscoveredFromTitle,
+  defaultOriginSummary,
+  defaultRefs,
   defaultConversationId,
   defaultPinToFocus = false,
   onClose,
@@ -110,13 +136,16 @@ export function NewTaskModal({
   }, [defaultWorkspaceId, defaultWorkspacePath, folderChoices])
 
   const [title, setTitle] = useState(defaultTitle ?? '')
+  const [taskKind, setTaskKind] = useState<TaskKind>('agent')
+  const [timeSlot, setTimeSlot] = useState('')
+  const [trackName, setTrackName] = useState(defaultTrackName ?? '')
   const [dueAtRaw, setDueAtRaw] = useState('')
   const [selectedChoiceKey, setSelectedChoiceKey] = useState(initialSelection.choiceKey)
   const [workspaceId, setWorkspaceId] = useState(initialSelection.workspaceId)
   const [customPath, setCustomPath] = useState(initialSelection.workspacePath)
   const [priority, setPriority] = useState<TaskPriority>('normal')
   const [pinToFocus, setPinToFocus] = useState(Boolean(defaultPinToFocus))
-  const [description, setDescription] = useState('')
+  const [description, setDescription] = useState(defaultDescription ?? '')
   const [subgoalsRaw, setSubgoalsRaw] = useState('')
 
   // Advanced / More options (kept mounted even while collapsed so defaults submit cleanly)
@@ -155,11 +184,6 @@ export function NewTaskModal({
         .map((s) => s.trim())
         .filter(Boolean)
         .map((name) => ({ name }))
-      const subgoals = subgoalsRaw
-        .split(/\r?\n/)
-        .map((s) => s.trim())
-        .filter(Boolean)
-        .map((sgTitle) => ({ title: sgTitle, required: true }))
       const freeze =
         freezeGoal.trim() || freezeProgress.trim() || freezeNext.trim()
           ? { goal: freezeGoal.trim(), progress: freezeProgress.trim(), next: freezeNext.trim() }
@@ -172,7 +196,7 @@ export function NewTaskModal({
           enabled: true,
           mode: 'once',
           at: computeQuickOnceTimestamp('tonight'),
-          action: hasBoundWorkspace ? 'dispatch' : 'remind',
+          action: taskKind === 'human' || !hasBoundWorkspace ? 'remind' : 'dispatch',
           sessionMode: 'auto',
         }
       } else if (scheduleModeChoice === 'tomorrow9') {
@@ -180,7 +204,7 @@ export function NewTaskModal({
           enabled: true,
           mode: 'once',
           at: computeQuickOnceTimestamp('tomorrow9'),
-          action: hasBoundWorkspace ? 'dispatch' : 'remind',
+          action: taskKind === 'human' || !hasBoundWorkspace ? 'remind' : 'dispatch',
           sessionMode: 'auto',
         }
       } else if (scheduleModeChoice === 'custom' && customSchedulePatch) {
@@ -192,10 +216,20 @@ export function NewTaskModal({
         schedule = customSchedulePatch
       }
 
+      const parsedSubgoals = subgoalsRaw.trim()
+        ? parseSubgoalLines(subgoalsRaw, taskKind === 'human' ? 'human' : 'agent').map((s) => ({
+            title: s.title,
+            required: s.required,
+            ...(s.assignee !== 'agent' ? { assignee: s.assignee } : {}),
+          }))
+        : []
       const payload: NewTaskPayload = {
         title: title.trim(),
+        taskKind,
+        ...(timeSlot.trim() ? { timeSlot: timeSlot.trim() } : {}),
+        ...(trackName.trim() ? { trackName: trackName.trim() } : {}),
         description: description.trim() || undefined,
-        prompt: prompt.trim() || undefined,
+        prompt: taskKind === 'human' ? undefined : prompt.trim() || undefined,
         priority,
         workspaceId: workspaceId || undefined,
         workspacePath: customPath.trim() || undefined,
@@ -208,7 +242,10 @@ export function NewTaskModal({
         ...(model.trim() ? { model: model.trim() } : {}),
         ...(useWorktree ? { useWorktree: true } : {}),
         tags: tags.length > 0 ? tags : undefined,
-        subgoals: subgoals.length > 0 ? subgoals : undefined,
+        ...(parsedSubgoals.length > 0 ? { subgoals: parsedSubgoals } : {}),
+        ...(defaultRefs && defaultRefs.length > 0 ? { refs: defaultRefs } : {}),
+        ...(defaultDiscoveredFromTaskId ? { discoveredFromTaskId: defaultDiscoveredFromTaskId } : {}),
+        ...(defaultOriginSummary?.trim() ? { originSummary: defaultOriginSummary.trim() } : {}),
         freeze,
         ...(schedule ? { schedule } : {}),
       }
@@ -242,12 +279,63 @@ export function NewTaskModal({
 
         <form className="modal-body" onSubmit={handleSubmit}>
           {error && <div className="badge badge-danger">{error}</div>}
+          {defaultDiscoveredFromTaskId && (
+            <div className="detail-lineage-strip" data-testid="new-task-lineage-banner">
+              <span className="badge">
+                <GitCommitHorizontal size={11} />
+                <span>
+                  {tr(locale, 'predecessorTask')}: {defaultDiscoveredFromTitle ?? defaultDiscoveredFromTaskId.slice(0, 8)}
+                </span>
+              </span>
+              {defaultRefs && defaultRefs.length > 0 && (
+                <span className="badge">
+                  {locale === 'zh' ? `已带入 ${defaultRefs.length} 个产出引用` : `${defaultRefs.length} ref(s) carried`}
+                </span>
+              )}
+            </div>
+          )}
+
+          <div className="form-label">
+            <span>{locale === 'zh' ? '执行模式' : 'Task Mode'}</span>
+            <div className="seg-track" role="group" aria-label={locale === 'zh' ? '执行模式' : 'Task Mode'}>
+              {(
+                [
+                  { id: 'agent', zh: 'AI 任务 (Agent)', en: 'AI Task' },
+                  { id: 'human', zh: '本人事项 (Human)', en: 'Human Reminder' },
+                  { id: 'relay', zh: '人机接力 (Relay)', en: 'Human-AI Relay' },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  className={`seg-btn seg-btn-compact${taskKind === opt.id ? ' active' : ''}`}
+                  onClick={() => setTaskKind(opt.id)}
+                >
+                  {locale === 'zh' ? opt.zh : opt.en}
+                </button>
+              ))}
+            </div>
+          </div>
 
           <label className="form-label">
-            <span>{tr(locale, 'title')} *</span>
+            <span className="row-wrap" style={{ justifyContent: 'space-between', width: '100%' }}>
+              <span>{tr(locale, 'title')} *</span>
+              <span
+                className="mono tabular-nums"
+                data-testid="new-task-title-counter"
+                style={{
+                  fontSize: 'var(--t-micro)',
+                  color: title.length > 25 ? 'var(--warn-ink, var(--agy-warn-fg))' : 'var(--fg-subtle)',
+                }}
+              >
+                {locale === 'zh' ? '建议 ~15 字 · ' : 'Target ~15 · '}
+                {title.length}/25
+              </span>
+            </span>
             <input
               className="input-field"
               value={title}
+              maxLength={30}
               onChange={(e) => setTitle(e.target.value)}
               placeholder={tr(locale, 'titlePlaceholder')}
               autoFocus
@@ -261,23 +349,29 @@ export function NewTaskModal({
                 <CalendarClock size={11} />
                 <span>{tr(locale, 'dueAt')}</span>
               </span>
-              <input
-                className="input-field"
-                type="datetime-local"
-                aria-label={tr(locale, 'dueAt')}
+              <DateTimePopover
+                locale={locale}
+                ariaLabel={tr(locale, 'dueAt')}
                 value={dueAtRaw}
-                onChange={(e) => setDueAtRaw(e.target.value)}
+                onChange={(val) => setDueAtRaw(val)}
               />
             </label>
 
             <label className="form-label">
               <span>{tr(locale, 'workspaceFolder')}</span>
-              <select
-                className="select-field"
-                aria-label={tr(locale, 'workspaceFolder')}
+              <PopoverMenu
+                compact
+                ariaLabel={tr(locale, 'workspaceFolder')}
                 value={selectedChoiceKey}
-                onChange={(e) => {
-                  const val = e.target.value
+                options={[
+                  { value: '', label: `-- ${tr(locale, 'unboundBadge')} --` },
+                  ...folderChoices.map((c) => ({
+                    value: c.key,
+                    label: `${c.pinned ? '★ ' : ''}${c.label}`,
+                    hint: c.folderPath,
+                  })),
+                ]}
+                onChange={(val) => {
                   setSelectedChoiceKey(val)
                   if (!val) {
                     setWorkspaceId('')
@@ -290,17 +384,32 @@ export function NewTaskModal({
                     setCustomPath(decoded.folderPath)
                   }
                 }}
-              >
-                <option value="">-- {tr(locale, 'unboundBadge')} --</option>
-                {folderChoices.map((c) => (
-                  <option key={c.key} value={c.key}>
-                    {c.pinned ? '★ ' : ''}
-                    {c.label} ({c.folderPath})
-                  </option>
-                ))}
-              </select>
+              />
             </label>
           </div>
+
+          {(taskKind === 'human' || taskKind === 'relay') && (
+            <div className="detail-prop-grid">
+              <label className="form-label">
+                <span>{locale === 'zh' ? '预约时段' : 'Time slot'}</span>
+                <input
+                  className="input-field mono"
+                  value={timeSlot}
+                  onChange={(e) => setTimeSlot(e.target.value)}
+                  placeholder="14:30 - 16:30"
+                />
+              </label>
+              <label className="form-label">
+                <span>{locale === 'zh' ? '所属主线' : 'Mainline Track'}</span>
+                <input
+                  className="input-field"
+                  value={trackName}
+                  onChange={(e) => setTrackName(e.target.value)}
+                  placeholder={locale === 'zh' ? '如：BTO 单晶制备与测试' : 'Track name'}
+                />
+              </label>
+            </div>
+          )}
 
           <div className="form-label">
             <span>{tr(locale, 'priority')}</span>
@@ -421,11 +530,21 @@ export function NewTaskModal({
                 recentConversations.length > 0 && (
                   <label className="form-label">
                     <span>{tr(locale, 'linkExistingSessionOptional')}</span>
-                    <select
-                      className="select-field"
+                    <PopoverMenu
+                      compact
+                      ariaLabel={tr(locale, 'linkExistingSessionOptional')}
                       value={selectedConvId}
-                      onChange={(e) => {
-                        const convId = e.target.value
+                      options={[
+                        { value: '', label: tr(locale, 'noneStartFresh') },
+                        ...recentConversations.map((c) => ({
+                          value: c.conversationId,
+                          label: `[${c.isIdle ? 'idle' : 'running'}] ${c.title || c.conversationId.slice(0, 8)}`,
+                          hint: c.workspacePaths[0]
+                            ? c.workspacePaths[0].split(/[\\/]/).filter(Boolean).pop()
+                            : undefined,
+                        })),
+                      ]}
+                      onChange={(convId) => {
                         setSelectedConvId(convId)
                         setLinkConv(Boolean(convId))
                         const conv = recentConversations.find((c) => c.conversationId === convId)
@@ -447,15 +566,7 @@ export function NewTaskModal({
                           }
                         }
                       }}
-                    >
-                      <option value="">{tr(locale, 'noneStartFresh')}</option>
-                      {recentConversations.map((c) => (
-                        <option key={c.conversationId} value={c.conversationId}>
-                          [{c.isIdle ? 'idle' : 'running'}] {c.title || c.conversationId.slice(0, 8)}
-                          {c.workspacePaths[0] ? ` (${c.workspacePaths[0].split(/[\\/]/).filter(Boolean).pop()})` : ''}
-                        </option>
-                      ))}
-                    </select>
+                    />
                   </label>
                 )
               )}
@@ -512,38 +623,66 @@ export function NewTaskModal({
               </label>
 
               <div className="row-wrap">
-                <label className="form-label" style={{ flex: '1 1 130px' }}>
+                <label className="form-label" style={{ flex: '1 1 180px' }}>
                   <span>{tr(locale, 'tags')}</span>
                   <input
                     className="input-field"
                     value={tagsRaw}
                     onChange={(e) => setTagsRaw(e.target.value)}
-                    placeholder="backend, bugfix"
+                    placeholder="research, dev, idea"
+                  />
+                  <div className="row-wrap" style={{ marginTop: 4, gap: 4 }}>
+                    {CURATED_BOARD_TAGS.map((preset) => {
+                      const activeList = tagsRaw
+                        .split(',')
+                        .map((s) => s.trim())
+                        .filter(Boolean)
+                      const isSelected = activeList.some((s) => s.toLowerCase() === preset)
+                      return (
+                        <button
+                          key={preset}
+                          type="button"
+                          className={`btn btn-xs btn-pill${isSelected ? ' is-active' : ''}`}
+                          onClick={() => {
+                            const next = isSelected
+                              ? activeList.filter((s) => s.toLowerCase() !== preset)
+                              : [...activeList, preset]
+                            setTagsRaw(next.join(', '))
+                          }}
+                        >
+                          #{preset}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </label>
+                <label className="form-label" style={{ width: 150 }}>
+                  <span>{tr(locale, 'permission')}</span>
+                  <PopoverMenu
+                    compact
+                    ariaLabel={tr(locale, 'permission')}
+                    value={permission}
+                    options={[
+                      { value: '', label: 'Default (inherit)' },
+                      { value: 'read-only', label: 'read-only' },
+                      { value: 'workspace-write', label: 'workspace-write' },
+                      { value: 'danger-full-access', label: 'danger-full-access' },
+                    ]}
+                    onChange={(val) => setPermission(val as TaskPermission | '')}
                   />
                 </label>
-                <label className="form-label" style={{ width: 140 }}>
-                  <span>{tr(locale, 'permission')}</span>
-                  <select
-                    className="select-field"
-                    value={permission}
-                    onChange={(e) => setPermission(e.target.value as TaskPermission | '')}
-                  >
-                    <option value="">Default (inherit)</option>
-                    <option value="read-only">read-only</option>
-                    <option value="workspace-write">workspace-write</option>
-                    <option value="danger-full-access">danger-full-access</option>
-                  </select>
-                </label>
-                <label className="form-label" style={{ width: 120 }}>
+                <label className="form-label" style={{ width: 130 }}>
                   <span>Write Gate</span>
-                  <select
-                    className="select-field"
+                  <PopoverMenu
+                    compact
+                    ariaLabel="Write Gate"
                     value={writeGate}
-                    onChange={(e) => setWriteGate(e.target.value as WriteGateMode)}
-                  >
-                    <option value="unlocked">{tr(locale, 'writeGateUnlocked')}</option>
-                    <option value="locked">{tr(locale, 'writeGateLocked')}</option>
-                  </select>
+                    options={[
+                      { value: 'unlocked', label: tr(locale, 'writeGateUnlocked') },
+                      { value: 'locked', label: tr(locale, 'writeGateLocked') },
+                    ]}
+                    onChange={(val) => setWriteGate(val as WriteGateMode)}
+                  />
                 </label>
               </div>
 

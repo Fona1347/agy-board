@@ -2,7 +2,14 @@
  * Keyboard shortcut helpers and input-focus guards for Agy Board review flows.
  */
 
-export type ReviewShortcutAction = 'approve_draft' | 'toggle_focus' | 'snooze' | 'dispatch'
+export type ReviewShortcutAction = 'approve_draft' | 'toggle_focus' | 'snooze' | 'dispatch' | 'undo'
+
+export interface UndoActionEntry {
+  id: string
+  labelZh: string
+  labelEn: string
+  undo: () => Promise<void>
+}
 
 /**
  * Returns true when an event target or active element is an editable control
@@ -18,6 +25,9 @@ export function isEditableElement(node: EventTarget | null | undefined): boolean
   if (typeof el.getAttribute === 'function') {
     const attr = el.getAttribute('contenteditable')
     if (attr !== null && attr.toLowerCase() !== 'false') return true
+    if (el.getAttribute('aria-haspopup') === 'listbox' || el.getAttribute('role') === 'listbox') {
+      return true
+    }
   }
   if (typeof el.closest === 'function') {
     if (el.closest('[contenteditable="true"], [contenteditable=""]')) return true
@@ -31,6 +41,7 @@ export interface ShortcutKeyEventLike {
   ctrlKey?: boolean
   metaKey?: boolean
   altKey?: boolean
+  shiftKey?: boolean
   isComposing?: boolean
   keyCode?: number
 }
@@ -48,7 +59,19 @@ export function shouldIgnoreBoardShortcut(e: ShortcutKeyEventLike, doc?: Documen
 }
 
 /**
- * Maps a single-letter review key (`A` / `F` / `S` / `D`) to its semantic action.
+ * Returns true for `Cmd+Z` / `Ctrl+Z` (without Alt/Shift) when focus is not in an editable field.
+ */
+export function isUndoChord(e: ShortcutKeyEventLike, doc?: Document | null): boolean {
+  if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return false
+  if (e.isComposing || e.keyCode === 229) return false
+  if (e.key.toLowerCase() !== 'z') return false
+  if (isEditableElement(e.target)) return false
+  if (doc && isEditableElement(doc.activeElement)) return false
+  return true
+}
+
+/**
+ * Maps a single-letter review key (`A` / `F` / `S` / `D` / `Z`) to its semantic action.
  */
 export function resolveReviewShortcut(key: string): ReviewShortcutAction | null {
   switch (key.toLowerCase()) {
@@ -60,6 +83,8 @@ export function resolveReviewShortcut(key: string): ReviewShortcutAction | null 
       return 'snooze'
     case 'd':
       return 'dispatch'
+    case 'z':
+      return 'undo'
     default:
       return null
   }

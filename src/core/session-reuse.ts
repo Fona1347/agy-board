@@ -1,6 +1,7 @@
 /**
  * Session reuse resolution and sanitized dispatch/rework prompt assembly.
  */
+import { isSystemReviewBoilerplate, sanitizeExecutionSummary } from './review-receipt.ts'
 import type { ExecutionRecord, SubgoalRecord, TaskRecord } from './types.ts'
 
 /**
@@ -44,8 +45,11 @@ export function reusableSessionId(
     return lastSettled.conversationId
   }
 
-  // 3. Check primary bound conversation if force rework or reuseSession
-  const primary = task.conversations.find((c) => c.role === 'primary') ?? task.conversations[0]
+  // 3. Check primary bound conversation if force rework or reuseSession (never reuse prep/reviewer sessions)
+  const primary =
+    task.conversations.find((c) => c.role === 'primary') ??
+    task.conversations.find((c) => c.role !== 'prep' && c.role !== 'reviewer' && c.role !== 'origin' && c.role !== 'reference') ??
+    task.conversations.find((c) => c.role !== 'prep' && c.role !== 'reviewer')
   if (primary && idleSessionIds.has(primary.conversationId)) {
     return primary.conversationId
   }
@@ -70,6 +74,9 @@ export function buildDispatchPrompt(
   if (task.workspacePath) headerParts.push(`Workspace: ${task.workspacePath}`)
   if (options.subgoal) {
     headerParts.push(`Scoped Subgoal (${options.subgoal.id}): ${options.subgoal.title}`)
+    if (options.subgoal.sandboxDir?.trim()) {
+      headerParts.push(`Step Sandbox Dir: ${options.subgoal.sandboxDir.trim()}`)
+    }
   }
   sections.push(headerParts.join('\n'))
 
@@ -93,7 +100,7 @@ export function buildDispatchPrompt(
 
   // 3. Execution Contract / Prompt
   const bodyPrompt = options.subgoal
-    ? options.subgoal.detail.trim() || options.subgoal.title
+    ? options.subgoal.stepPrompt?.trim() || options.subgoal.detail.trim() || options.subgoal.title
     : task.prompt.trim() || task.title
   sections.push(`## Execution Instruction\n${bodyPrompt}`)
 
@@ -101,7 +108,7 @@ export function buildDispatchPrompt(
     sections.push(`## Next Action\n${task.nextAction.trim()}`)
   }
 
-  if (task.blockedReason?.trim()) {
+  if (task.blockedReason?.trim() && !isSystemReviewBoilerplate(task.blockedReason)) {
     sections.push(`## Blocked / Status Note\n${task.blockedReason.trim()}`)
   }
 
@@ -150,14 +157,20 @@ export function buildDispatchPrompt(
   }
 
   const settledHistory = task.executions
-    .filter((e) => e.endedAt !== undefined && (e.summary?.trim() || e.error?.trim() || e.reworkInstructions?.trim()))
+    .filter((e) => {
+      if (e.endedAt === undefined) return false
+      const cleanSummary = sanitizeExecutionSummary(e.summary, 240)
+      const hasUsefulSummary = Boolean(cleanSummary && !isSystemReviewBoilerplate(cleanSummary))
+      return Boolean(hasUsefulSummary || e.error?.trim() || e.reworkInstructions?.trim())
+    })
     .slice(-5)
   if (settledHistory.length > 0) {
     const histLines = settledHistory.map((e, index) => {
       const parts = [`#${index + 1} (${e.result ?? 'settled'})`]
       if (e.reworkInstructions?.trim()) parts.push(`Rework: ${e.reworkInstructions.trim()}`)
-      if (e.summary?.trim()) parts.push(`Summary: ${e.summary.trim()}`)
-      if (e.error?.trim()) parts.push(`Error: ${e.error.trim()}`)
+      const cleanSummary = sanitizeExecutionSummary(e.summary, 240)
+      if (cleanSummary && !isSystemReviewBoilerplate(cleanSummary)) parts.push(`Summary: ${cleanSummary}`)
+      if (e.error?.trim()) parts.push(`Error: ${sanitizeExecutionSummary(e.error, 240) || e.error.trim().slice(0, 240)}`)
       return `- ${parts.join(' | ')}`
     })
     sections.push(`## Prior Executions\n${histLines.join('\n')}`)
@@ -181,6 +194,13 @@ export function buildDispatchPrompt(
   if (refLines.length > 0) {
     sections.push(`## Registered TaskSpace References\n${refLines.join('\n')}`)
   }
+
+  sections.push(
+    [
+      '## Completion Receipt Guideline',
+      'When completing the final required subgoal via `board_subgoal_update` (or moving a no-subgoal task to `needs_you/review` via `board_transition`), pass a concise 1-sentence factual `summary` (target <=40 Chinese chars, max 240 chars): state what was done + verification status + any unverified risks (no code blocks, tables, or filler).',
+    ].join('\n'),
+  )
 
   if (options.extraInstruction?.trim()) {
     sections.push(`## Additional Instructions\n${options.extraInstruction.trim()}`)

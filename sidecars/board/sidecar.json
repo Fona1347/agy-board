@@ -11,13 +11,13 @@
     "display_name": "Agy Board",
     "views": [
       {
-        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
-        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_SIDEBAR",
+        "path": "/?surface=sidebar",
         "title": "Agy Board"
       },
       {
-        "entrypoint": "SIDECAR_UI_ENTRYPOINT_SIDEBAR",
-        "path": "/?view=board",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "path": "/?surface=aux",
         "title": "Agy Board"
       }
     ]

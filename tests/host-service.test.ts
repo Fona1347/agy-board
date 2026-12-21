@@ -1604,4 +1604,99 @@ describe('host/BoardService integration', () => {
       migratedDb.close()
     }
   })
+
+  it('skipping a missed one-shot schedule disables it permanently and ignored tasks do not re-trigger in scheduler ticks', async () => {
+    let fakeNow = Date.UTC(2026, 4, 10, 8, 0, 0)
+    const service = new BoardService(db, paths, {
+      now: () => fakeNow,
+      agentBridge: makeMockBridge(),
+    })
+
+    const missedOnce = service.createTask({
+      title: 'Missed One-Shot Remind',
+      workspaceId: 'proj-alpha',
+      schedule: {
+        enabled: true,
+        mode: 'once',
+        action: 'remind',
+        at: Date.UTC(2026, 4, 10, 9, 0, 0),
+        timeZone: 'UTC',
+        misfirePolicy: 'prompt',
+      },
+    })
+
+    const ignoredReminder = service.createTask({
+      title: 'Ignored Due Reminder',
+      workspaceId: 'proj-alpha',
+      reminderAt: Date.UTC(2026, 4, 10, 9, 0, 0),
+    })
+    service.setUserMarks(ignoredReminder.id, { ignore: true })
+
+    // Move 2 hours past the scheduled slot -> surfaces missed once, skips ignored task
+    fakeNow = Date.UTC(2026, 4, 10, 11, 0, 0)
+    const tick1 = await service.runSchedulerTick(fakeNow)
+    expect(tick1.firedReminders).not.toContain(ignoredReminder.id)
+    expect(service.getTask(ignoredReminder.id)?.phase).toBe('todo')
+
+    const surfaced = service.getTask(missedOnce.id)!
+    expect(surfaced.schedule?.skippedReason).toBe('missed')
+    expect(surfaced.schedule?.missedSlotAt).toBe(Date.UTC(2026, 4, 10, 9, 0, 0))
+
+    // User clicks Skip on the missed one-shot schedule
+    const skipped = await service.handleMissedSchedule(missedOnce.id, 'skip')
+    expect(skipped.schedule?.enabled).toBe(false)
+    expect(skipped.schedule?.nextRunAt).toBeUndefined()
+    expect(skipped.schedule?.missedSlotAt).toBeUndefined()
+    expect(skipped.schedule?.skippedReason).toBeUndefined()
+    expect(skipped.schedule?.endedReason).toBe('skipped')
+
+    // Subsequent scheduler ticks MUST NOT re-surface it as missed
+    fakeNow += 60_000
+    await service.runSchedulerTick(fakeNow)
+    const afterNextTick = service.getTask(missedOnce.id)!
+    expect(afterNextTick.schedule?.enabled).toBe(false)
+    expect(afterNextTick.schedule?.missedSlotAt).toBeUndefined()
+    expect(afterNextTick.schedule?.skippedReason).toBeUndefined()
+  })
+
+  it('enforces curated + reuse-only tag gate for MCP/AI while allowing human UI custom tags', () => {
+    const service = new BoardService(db, paths)
+
+    // 1. AI/MCP call can apply curated tags, but brand-new invented tags are omitted & returned as recommendations
+    const policy1 = service.resolveAgentTagPolicy([{ name: 'Research' }, { name: 'random-ai-keyword' }])
+    expect(policy1.applied.map((t) => t.name)).toEqual(['research'])
+    expect(policy1.recommended).toEqual(['random-ai-keyword'])
+
+    const mcpTask = service.createTask(
+      {
+        title: 'AI Created Task',
+        workspaceId: 'proj-alpha',
+        tags: [{ name: 'Research' }, { name: 'random-ai-keyword' }],
+      },
+      'mcp',
+    )
+    expect(mcpTask.tags.map((t) => t.name)).toEqual(['research'])
+
+    // 2. Human UI call can freely create a custom tag
+    const uiTask = service.createTask(
+      {
+        title: 'Human Custom Tag Task',
+        workspaceId: 'proj-alpha',
+        tags: [{ name: 'PhD-Milestone' }],
+      },
+      'ui',
+    )
+    expect(uiTask.tags.map((t) => t.name)).toEqual(['PhD-Milestone'])
+
+    // 3. Subsequent AI/MCP call CAN reuse that human-created active tag (case-insensitively canonicalized)
+    const reusedTask = service.createTask(
+      {
+        title: 'AI Reusing Human Tag',
+        workspaceId: 'proj-alpha',
+        tags: [{ name: 'phd-milestone' }, { name: 'another-invented-tag' }],
+      },
+      'mcp',
+    )
+    expect(reusedTask.tags.map((t) => t.name)).toEqual(['PhD-Milestone'])
+  })
 })

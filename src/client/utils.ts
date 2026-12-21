@@ -6,7 +6,16 @@ export function latestPrimaryConversation(
   task: Pick<TaskRecord, 'conversations'>,
 ): ConversationLink | undefined {
   const primaries = task.conversations.filter((c) => c.role === 'primary')
-  return primaries.at(-1) ?? task.conversations.at(-1)
+  if (primaries.length > 0) return primaries.at(-1)
+  return task.conversations
+    .filter((c) => c.role !== 'origin' && c.role !== 'reference' && c.role !== 'reviewer')
+    .at(-1)
+}
+
+export function latestReviewerConversation(
+  task: Pick<TaskRecord, 'conversations'>,
+): ConversationLink | undefined {
+  return task.conversations.filter((c) => c.role === 'reviewer').at(-1)
 }
 
 export function latestSubgoalConversation(
@@ -477,7 +486,7 @@ export function formatTimelineTick(
     }
   }
   const isSoon = sameDay(d, today) || (effectiveTs >= now && effectiveTs - now <= 24 * 60 * 60 * 1000)
-  const prefix = isFallback ? (scheduleFallback?.isRecurring ? '↻ ' : '⏰ ') : ''
+  const prefix = isFallback && scheduleFallback?.isRecurring ? '↻ ' : ''
   return {
     primary: dayLabel,
     secondary: `${prefix}${timeStr}`,
@@ -542,11 +551,23 @@ export function sortTasksByDeadline(tasks: readonly TaskRecord[]): TaskRecord[] 
     if (aHas && !bHas) return -1
     if (!aHas && bHas) return 1
     if (aHas && bHas && aDue !== bDue) return (aDue as number) - (bDue as number)
-    if (!aHas && !bHas && a.createdAt !== b.createdAt) return b.createdAt - a.createdAt
+    const aTouch = Math.max(a.updatedAt ?? 0, a.createdAt)
+    const bTouch = Math.max(b.updatedAt ?? 0, b.createdAt)
+    if (!aHas && !bHas && aTouch !== bTouch) return bTouch - aTouch
     const pa = PRIO_WEIGHT[a.priority] ?? 2
     const pb = PRIO_WEIGHT[b.priority] ?? 2
     if (pa !== pb) return pa - pb
     if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder
-    return b.createdAt - a.createdAt
+    return bTouch - aTouch
   })
+}
+
+/** Extract a clean single-line text preview from a Markdown string for card subtitles. */
+export function firstLinePreview(raw?: string): string {
+  if (!raw) return ''
+  const line = raw
+    .split(/\r?\n/)
+    .map((l) => l.trim().replace(/^#+\s*/, '').replace(/^[-*]\s*/, ''))
+    .find(Boolean)
+  return line ?? ''
 }

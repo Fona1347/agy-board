@@ -16,7 +16,11 @@ import {
   type ExecutionContractSnapshot,
   type ExecutionOutcome,
   type ExecutionRecord,
+  type HandoffTrigger,
+  type HumanSubKind,
+  type RemindCycle,
   type ScheduleRule,
+  type StepAssignee,
   type SubgoalKind,
   type SubgoalRecord,
   type SubgoalStatus,
@@ -24,6 +28,7 @@ import {
   type TaskEventRecord,
   type TaskFreeze,
   type TaskHandover,
+  type TaskKind,
   type TaskPermission,
   type TaskPhase,
   type TaskPriority,
@@ -263,6 +268,25 @@ const MIGRATIONS: readonly Migration[] = [
       ALTER TABLE task_executions ADD COLUMN contract_snapshot_json TEXT;
     `,
   },
+  {
+    // v0.1.1 three-kind tasks (agent/human/relay) + Step Inspector metadata.
+    version: 6,
+    name: '0006_task_kind_and_step_inspector',
+    sql: `
+      ALTER TABLE tasks ADD COLUMN task_kind TEXT NOT NULL DEFAULT 'agent';
+      ALTER TABLE tasks ADD COLUMN human_sub_kind TEXT;
+      ALTER TABLE tasks ADD COLUMN time_slot TEXT;
+      ALTER TABLE tasks ADD COLUMN track_name TEXT;
+      ALTER TABLE task_subgoals ADD COLUMN assignee TEXT NOT NULL DEFAULT 'agent';
+      ALTER TABLE task_subgoals ADD COLUMN reminder_time TEXT;
+      ALTER TABLE task_subgoals ADD COLUMN remind_cycle TEXT;
+      ALTER TABLE task_subgoals ADD COLUMN time_slot TEXT;
+      ALTER TABLE task_subgoals ADD COLUMN step_note TEXT;
+      ALTER TABLE task_subgoals ADD COLUMN step_prompt TEXT;
+      ALTER TABLE task_subgoals ADD COLUMN handoff_trigger TEXT;
+      ALTER TABLE task_subgoals ADD COLUMN sandbox_dir TEXT;
+    `,
+  },
 ]
 
 function parseJsonSafe<T>(raw: string | null | undefined, fallback: T): T {
@@ -344,6 +368,48 @@ export class BoardDatabase {
     }
     if (!cols.has('user_notes')) {
       this.db.exec("ALTER TABLE tasks ADD COLUMN user_notes TEXT NOT NULL DEFAULT '';")
+    }
+    if (!cols.has('task_kind')) {
+      this.db.exec("ALTER TABLE tasks ADD COLUMN task_kind TEXT NOT NULL DEFAULT 'agent';")
+    }
+    if (!cols.has('human_sub_kind')) {
+      this.db.exec('ALTER TABLE tasks ADD COLUMN human_sub_kind TEXT;')
+    }
+    if (!cols.has('time_slot')) {
+      this.db.exec('ALTER TABLE tasks ADD COLUMN time_slot TEXT;')
+    }
+    if (!cols.has('track_name')) {
+      this.db.exec('ALTER TABLE tasks ADD COLUMN track_name TEXT;')
+    }
+  }
+
+  private ensureSubgoalColumns(): void {
+    const cols = new Set(
+      (this.db.prepare('PRAGMA table_info(task_subgoals)').all() as Array<{ name: string }>).map((c) => c.name),
+    )
+    if (!cols.has('assignee')) {
+      this.db.exec("ALTER TABLE task_subgoals ADD COLUMN assignee TEXT NOT NULL DEFAULT 'agent';")
+    }
+    if (!cols.has('reminder_time')) {
+      this.db.exec('ALTER TABLE task_subgoals ADD COLUMN reminder_time TEXT;')
+    }
+    if (!cols.has('remind_cycle')) {
+      this.db.exec('ALTER TABLE task_subgoals ADD COLUMN remind_cycle TEXT;')
+    }
+    if (!cols.has('time_slot')) {
+      this.db.exec('ALTER TABLE task_subgoals ADD COLUMN time_slot TEXT;')
+    }
+    if (!cols.has('step_note')) {
+      this.db.exec('ALTER TABLE task_subgoals ADD COLUMN step_note TEXT;')
+    }
+    if (!cols.has('step_prompt')) {
+      this.db.exec('ALTER TABLE task_subgoals ADD COLUMN step_prompt TEXT;')
+    }
+    if (!cols.has('handoff_trigger')) {
+      this.db.exec('ALTER TABLE task_subgoals ADD COLUMN handoff_trigger TEXT;')
+    }
+    if (!cols.has('sandbox_dir')) {
+      this.db.exec('ALTER TABLE task_subgoals ADD COLUMN sandbox_dir TEXT;')
     }
   }
 
@@ -450,6 +516,9 @@ export class BoardDatabase {
         } else if (m.version === 5) {
           this.ensureTaskColumns()
           this.ensureExecutionColumns()
+        } else if (m.version === 6) {
+          this.ensureTaskColumns()
+          this.ensureSubgoalColumns()
         } else {
           this.db.exec(m.sql)
         }
@@ -461,6 +530,7 @@ export class BoardDatabase {
       })
     }
     this.ensureTaskColumns()
+    this.ensureSubgoalColumns()
     this.ensureUserMarksColumns()
     this.ensureConversationColumns()
     this.ensureExecutionColumns()
@@ -702,6 +772,14 @@ export class BoardDatabase {
         addedBy: String(r.added_by ?? 'user'),
         createdAt: Number(r.created_at),
         closedAt: typeof r.closed_at === 'number' ? r.closed_at : undefined,
+        assignee: (r.assignee === 'human' ? 'human' : 'agent') as StepAssignee,
+        ...(r.reminder_time ? { reminderTime: String(r.reminder_time) } : {}),
+        ...(r.remind_cycle ? { remindCycle: String(r.remind_cycle) as RemindCycle } : {}),
+        ...(r.time_slot ? { timeSlot: String(r.time_slot) } : {}),
+        ...(r.step_note ? { stepNote: String(r.step_note) } : {}),
+        ...(r.step_prompt ? { stepPrompt: String(r.step_prompt) } : {}),
+        ...(r.handoff_trigger ? { handoffTrigger: String(r.handoff_trigger) as HandoffTrigger } : {}),
+        ...(r.sandbox_dir ? { sandboxDir: String(r.sandbox_dir) } : {}),
         conversations: convsBySubgoal.get(`${taskId}\0${id}`) ?? [],
       }
       const list = subgoalsByTask.get(taskId) ?? []
@@ -840,6 +918,12 @@ export class BoardDatabase {
         useWorktree: Boolean(row.use_worktree),
         worktreePath: row.worktree_path ? String(row.worktree_path) : undefined,
         worktreeBranch: row.worktree_branch ? String(row.worktree_branch) : undefined,
+        taskKind: (row.task_kind === 'human' || row.task_kind === 'relay' ? row.task_kind : 'agent') as TaskKind,
+        ...(row.human_sub_kind === 'schedule' || row.human_sub_kind === 'reminder'
+          ? { humanSubKind: row.human_sub_kind as HumanSubKind }
+          : {}),
+        ...(row.time_slot ? { timeSlot: String(row.time_slot) } : {}),
+        ...(row.track_name ? { trackName: String(row.track_name) } : {}),
       }
     })
   }

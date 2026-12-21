@@ -1,5 +1,16 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import {
+  DndContext,
+  PointerSensor,
+  closestCenter,
+  useSensor,
+  useSensors,
+  type DragEndEvent,
+} from '@dnd-kit/core'
+import { SortableContext, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable'
+import { CSS } from '@dnd-kit/utilities'
+import {
+  Bot,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -9,13 +20,20 @@ import {
   Clock,
   Columns2,
   ExternalLink,
+  GripVertical,
   ShieldAlert,
   Star,
 } from 'lucide-react'
 import { requiresPermissionConfirmation } from '../../core/handover.ts'
+import {
+  formatObjectiveReceipt,
+  isSystemReviewBoilerplate,
+  resolveReviewReceipt,
+} from '../../core/review-receipt.ts'
 import { hasOpenExecution, isRecurringSchedule, type TaskPermission, type TaskRecord } from '../../core/types.ts'
 import { formatPhaseSubPhaseLabel, tr, type Locale } from '../i18n.ts'
 import {
+  firstLinePreview,
   formatCreatedStamp,
   formatRelativeAge,
   formatTimelineTick,
@@ -39,6 +57,7 @@ interface FocusViewProps {
   sessionDefaultPermission: TaskPermission
   now: number
   showWorkspaceTag: boolean
+  currentConversationTaskIds?: ReadonlySet<string>
   onOpenTask: (taskId: string) => void
   onFilterWorkspace: (wsKey: string) => void
   onToggleManualComplete: (task: TaskRecord) => void
@@ -46,19 +65,65 @@ interface FocusViewProps {
   onTogglePin: (taskId: string, pin: boolean) => void
   onSnoozeTask: (taskId: string, snoozeUntil: number | null) => void
   onJump: (conversationId: string, options?: { split?: 'right' }) => void
+  onJumpTask?: (taskId: string, conversationId: string, options?: { split?: 'right' }) => void
   onConfirmPermission: (taskId: string) => void
   onApproveAndClose: (taskId: string) => void
   onApproveDraft?: (task: TaskRecord) => void
   onAcceptScheduleCycle?: (taskId: string) => void
+  onReorderTodo?: (orderedIds: string[]) => void
 }
 
-function firstLinePreview(raw?: string): string {
-  if (!raw) return ''
-  const line = raw
-    .split(/\r?\n/)
-    .map((l) => l.trim().replace(/^#+\s*/, '').replace(/^[-*]\s*/, ''))
-    .find(Boolean)
-  return line ?? ''
+function resolveTimelineNodeTone(
+  task: TaskRecord,
+  tickTone: 'overdue' | 'soon' | 'upcoming' | 'none',
+): string {
+  if (tickTone === 'overdue') return 'is-danger'
+  if (tickTone === 'soon') return 'is-warn'
+  if (task.phase === 'active') return 'is-active'
+  if (task.phase === 'needs_you') {
+    if (task.subPhase === 'review') return 'is-ok'
+    if (task.subPhase === 'human_turn') return 'is-human'
+    if (task.subPhase === 'blocked') return 'is-danger'
+    return 'is-warn'
+  }
+  if (task.phase === 'on_hold') return 'is-danger'
+  if (task.taskKind === 'human') return 'is-human'
+  if (task.dueAt !== undefined || tickTone !== 'none') return 'is-dated'
+  return 'is-undated'
+}
+
+function SortableFocusTodoRow({
+  id,
+  disabled,
+  children,
+}: {
+  id: string
+  disabled: boolean
+  children: (dragHandle: ReactNode) => ReactNode
+}) {
+  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id, disabled })
+  const style: CSSProperties = {
+    transform: CSS.Transform.toString(transform),
+    transition,
+    opacity: isDragging ? 0.65 : undefined,
+  }
+  const handle = !disabled ? (
+    <span
+      className="focus-drag-handle"
+      title="Drag to reorder"
+      onClick={(e) => e.stopPropagation()}
+      {...attributes}
+      {...listeners}
+    >
+      <GripVertical size={12} aria-hidden="true" />
+    </span>
+  ) : null
+
+  return (
+    <div ref={setNodeRef} style={style}>
+      {children(handle)}
+    </div>
+  )
 }
 
 export function FocusView({
@@ -67,6 +132,7 @@ export function FocusView({
   sessionDefaultPermission,
   now,
   showWorkspaceTag,
+  currentConversationTaskIds,
   onOpenTask,
   onFilterWorkspace,
   onToggleManualComplete,
@@ -74,11 +140,15 @@ export function FocusView({
   onTogglePin,
   onSnoozeTask,
   onJump,
+  onJumpTask,
   onConfirmPermission,
   onApproveAndClose,
   onApproveDraft,
   onAcceptScheduleCycle,
+  onReorderTodo,
 }: FocusViewProps) {
+  const containerRef = useRef<HTMLDivElement>(null)
+  const [focusWidth, setFocusWidth] = useState(0)
   const [openNeedsYou, setOpenNeedsYou] = useState(true)
   const [openActive, setOpenActive] = useState(true)
   const [openTodo, setOpenTodo] = useState(true)
@@ -86,6 +156,23 @@ export function FocusView({
   const [openQuietPool, setOpenQuietPool] = useState(false)
   const [openIgnored, setOpenIgnored] = useState(false)
   const [snoozeMenuTaskId, setSnoozeMenuTaskId] = useState<string | null>(null)
+
+  useEffect(() => {
+    const el = containerRef.current
+    if (!el) return
+    const measure = () => {
+      const w = el.getBoundingClientRect().width || el.clientWidth
+      if (w > 0) setFocusWidth(Math.round(w))
+    }
+    measure()
+    if (typeof ResizeObserver === 'undefined') return
+    const obs = new ResizeObserver(measure)
+    obs.observe(el)
+    return () => obs.disconnect()
+  }, [])
+
+  const showTimeline = focusWidth === 0 || focusWidth >= 580
+  const todoSensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 6 } }))
 
   useEffect(() => {
     if (!snoozeMenuTaskId) return
@@ -110,7 +197,17 @@ export function FocusView({
     onSnoozeTask(taskId, computeSnoozeTarget(preset, now))
   }
 
-  const renderTimelineRow = (task: TaskRecord, isElevatedCard: boolean) => {
+  const jumpForTask = (taskId: string, conversationId: string, opts?: { split?: 'right' }) => {
+    if (onJumpTask) {
+      onJumpTask(taskId, conversationId, opts)
+    } else if (opts) {
+      onJump(conversationId, opts)
+    } else {
+      onJump(conversationId)
+    }
+  }
+
+  const renderTimelineRow = (task: TaskRecord, isElevatedCard: boolean, dragHandle?: ReactNode) => {
     const tick = formatTimelineTick(
       task.dueAt,
       now,
@@ -124,14 +221,34 @@ export function FocusView({
         : undefined,
     )
     const wsBadge = formatWorkspaceBadge(task, tr(locale, 'unboundBadge'))
+    const receipt = resolveReviewReceipt(task)
+    const safeBlocked =
+      task.blockedReason && !isSystemReviewBoilerplate(task.blockedReason) ? task.blockedReason : ''
+    const safeNext =
+      task.nextAction && !isSystemReviewBoilerplate(task.nextAction) ? task.nextAction : ''
     const subtitle =
-      task.blockedReason ||
-      task.nextAction ||
+      safeBlocked ||
+      safeNext ||
       firstLinePreview(task.description) ||
       (task.subgoalRollup.total > 0 ? `${task.subgoalRollup.done}/${task.subgoalRollup.total}` : '')
+    const telemetryParts: string[] = []
+    if (receipt) {
+      if (receipt.subgoalTotal > 0) telemetryParts.push(`${receipt.subgoalDone}/${receipt.subgoalTotal}`)
+      if (receipt.fileRefCount > 0) {
+        telemetryParts.push(`${receipt.fileRefCount} ${tr(locale, 'fileChangesCount')}`)
+      }
+      if (receipt.hasWorktree) telemetryParts.push('WT')
+    }
+    const telemetryText = telemetryParts.join(' · ')
+    const receiptFallbackText = receipt
+      ? (receipt.source === 'objective'
+          ? (safeBlocked || safeNext || formatObjectiveReceipt(receipt, locale))
+          : receipt.summary)
+      : ''
     const needsPerm = requiresPermissionConfirmation(task, sessionDefaultPermission)
     const openExecution = hasOpenExecution(task)
     const primaryConv = latestPrimaryConversation(task)
+    const preferOpenSession = Boolean(receipt?.hasCodeChanges && primaryConv)
     const canToggle = !needsPerm && !openExecution && task.phase !== 'active' && task.phase !== 'needs_you'
     const statusLabel = formatPhaseSubPhaseLabel(task.phase, task.subPhase, locale)
     const tintClass = isElevatedCard ? resolveTaskTintClass(task, needsPerm) : ''
@@ -142,28 +259,43 @@ export function FocusView({
     const snoozeOpen = snoozeMenuTaskId === task.id
     const ageText = formatRelativeAge(task.updatedAt || task.createdAt, now, locale)
     const createdStamp = task.dueAt === undefined ? formatCreatedStamp(task.createdAt, now, locale) : null
+    const isCurrentChat = Boolean(currentConversationTaskIds?.has(task.id))
+    const nodeToneClass = resolveTimelineNodeTone(task, tick.tone)
+    const isHumanTick = task.taskKind === 'human' || task.subPhase === 'human_turn'
+    const inlineTickText = !showTimeline ? (task.timeSlot || (tick.tone !== 'none' ? tick.primary : '')) : ''
+    const hasInboxActions = Boolean(
+      needsPerm ||
+        primaryConv ||
+        (!needsPerm && !openExecution && task.subgoalRollup.requiredRemaining === 0),
+    )
+    const showReceiptTelemetry = Boolean(
+      telemetryText && (receipt?.source !== 'objective' || Boolean(safeBlocked || safeNext)),
+    )
 
     return (
       <div key={task.id} className="focus-timeline-row" data-testid={`focus-row-${task.id}`}>
-        <div
-          className="ddl-rail"
-          data-testid={`ddl-tick-${task.id}`}
-          title={createdStamp ? `${locale === 'zh' ? '加入于' : 'Added'} ${createdStamp.full}` : undefined}
-        >
-          <div className={`ddl-tick-text tone-${tick.tone}`}>
-            <div className="ddl-tick-primary tabular-nums">{tick.primary}</div>
-            {tick.secondary && <div className="ddl-tick-secondary tabular-nums">{tick.secondary}</div>}
+        {showTimeline && (
+          <div
+            className="ddl-rail"
+            data-testid={`ddl-tick-${task.id}`}
+            title={createdStamp ? `${locale === 'zh' ? '加入于' : 'Added'} ${createdStamp.full}` : undefined}
+          >
+            <div className={`ddl-tick-text tone-${tick.tone}${isHumanTick ? ' is-human-tick' : ''}`}>
+              <div className="ddl-tick-primary tabular-nums">{tick.primary}</div>
+              {tick.secondary && <div className="ddl-tick-secondary tabular-nums">{tick.secondary}</div>}
+            </div>
+            <span className={`ddl-node ${nodeToneClass}`} />
           </div>
-          <span className={`ddl-node tone-${tick.tone}`} />
-        </div>
+        )}
 
         <div
-          className={isElevatedCard ? `focus-row-card${tintClass ? ` ${tintClass}` : ''}` : 'focus-row-plain is-scheduled'}
+          className={`${isElevatedCard ? `focus-row-card${tintClass ? ` ${tintClass}` : ''}` : 'focus-row-plain is-scheduled'}${isCurrentChat ? ' is-current-session' : ''}`}
           onClick={() => onOpenTask(task.id)}
           data-testid={`task-card-${task.id}`}
         >
           <div className="focus-row-main">
             <div className="focus-row-content">
+              {dragHandle}
               {isInbox ? (
                 <span style={{ marginTop: 2, flexShrink: 0 }}>
                   <StatusGlyph phase={task.phase} subPhase={task.subPhase} size={15} />
@@ -186,6 +318,11 @@ export function FocusView({
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div className="focus-row-title-line">
                   <span className="focus-row-title">{task.title}</span>
+                  {isCurrentChat && (
+                    <span className="current-session-pill" data-testid={`current-session-pill-${task.id}`}>
+                      {tr(locale, 'currentSessionBadge')}
+                    </span>
+                  )}
                   {isInbox && (
                     <span className={`badge ${resolveNeedsYouBadgeClass(task, needsPerm)}`}>
                       {statusLabel}
@@ -194,31 +331,87 @@ export function FocusView({
                   {task.phase === 'on_hold' && (
                     <span className="badge badge-danger">{tr(locale, 'blockedPill')}</span>
                   )}
-                  <ScheduleMicroBadge task={task} locale={locale} now={now} />
-                  {showWorkspaceTag && !wsBadge.isUnbound && (
-                    <button
-                      type="button"
-                      className="ws-micro-tag"
-                      title={task.workspacePath || wsBadge.label}
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        onFilterWorkspace(wsBadge.filterKey)
-                      }}
-                    >
-                      {wsBadge.label}
-                    </button>
-                  )}
-                  {createdStamp && (
-                    <span
-                      className={`badge tabular-nums${createdStamp.isStale ? ' badge-warn' : ''}`}
-                      title={createdStamp.full}
-                      data-testid={`created-stamp-${task.id}`}
-                    >
-                      {createdStamp.label}
-                    </span>
-                  )}
                 </div>
-                {subtitle && <div className="focus-row-subtitle">{subtitle}</div>}
+                {receipt ? (
+                  <div data-testid={`focus-receipt-${task.id}`}>
+                    <div
+                      className="focus-row-subtitle is-receipt"
+                      title={receiptFallbackText || telemetryText}
+                    >
+                      {receipt.source === 'ai' && (
+                        <>
+                          <Bot size={11} className="receipt-bot-icon" aria-hidden="true" />
+                          <span className="receipt-tag">{tr(locale, 'aiReceiptTag')}</span>
+                        </>
+                      )}
+                      <span className={`receipt-line-text${receipt.source === 'error' ? ' receipt-err-text' : ''}`}>
+                        {receiptFallbackText}
+                      </span>
+                    </div>
+                    {(inlineTickText ||
+                      task.schedule ||
+                      task.reminderAt !== undefined ||
+                      (showWorkspaceTag && !wsBadge.isUnbound) ||
+                      showReceiptTelemetry) && (
+                      <div className="focus-row-subtitle">
+                        {inlineTickText && (
+                          <span className="tabular-nums focus-inline-tick" style={{ color: 'var(--fg-muted)' }}>
+                            {inlineTickText}
+                          </span>
+                        )}
+                        <ScheduleMicroBadge task={task} locale={locale} now={now} />
+                        {showWorkspaceTag && !wsBadge.isUnbound && (
+                          <button
+                            type="button"
+                            className="ws-micro-tag"
+                            title={task.workspacePath || wsBadge.label}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              onFilterWorkspace(wsBadge.filterKey)
+                            }}
+                          >
+                            {wsBadge.label}
+                          </button>
+                        )}
+                        {showReceiptTelemetry && (
+                          <span className="receipt-telemetry tabular-nums">{telemetryText}</span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  (subtitle ||
+                    inlineTickText ||
+                    (showWorkspaceTag && !wsBadge.isUnbound) ||
+                    task.schedule) && (
+                    <div className="focus-row-subtitle">
+                      {inlineTickText && (
+                        <span className="tabular-nums focus-inline-tick" style={{ color: 'var(--fg-muted)' }}>
+                          {inlineTickText}
+                        </span>
+                      )}
+                      <ScheduleMicroBadge task={task} locale={locale} now={now} />
+                      {showWorkspaceTag && !wsBadge.isUnbound && (
+                        <button
+                          type="button"
+                          className="ws-micro-tag"
+                          title={task.workspacePath || wsBadge.label}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            onFilterWorkspace(wsBadge.filterKey)
+                          }}
+                        >
+                          {wsBadge.label}
+                        </button>
+                      )}
+                      {subtitle && (
+                        <span className="subtitle-ellipsis" title={subtitle}>
+                          {subtitle}
+                        </span>
+                      )}
+                    </div>
+                  )
+                )}
               </div>
             </div>
 
@@ -276,6 +469,8 @@ export function FocusView({
                 </button>
               )}
 
+              {isInbox && !hasInboxActions && <span className="card-age">{ageText}</span>}
+
               {task.priority === 'urgent' && (
                 <span className="prio-chip is-urgent" title={locale === 'zh' ? '紧急' : 'Urgent'}>
                   <ChevronsUp size={13} aria-hidden="true" />
@@ -298,7 +493,7 @@ export function FocusView({
             </div>
           </div>
 
-          {isInbox && (
+          {isInbox && hasInboxActions && (
             <div className="inbox-actions-row" onClick={(e) => e.stopPropagation()}>
               <div className="inbox-actions-btns">
                 {needsPerm && (
@@ -315,8 +510,8 @@ export function FocusView({
                   <>
                     <button
                       type="button"
-                      className="btn btn-xs"
-                      onClick={() => onJump(primaryConv.conversationId)}
+                      className={`btn btn-xs${preferOpenSession ? ' btn-primary' : ''}`}
+                      onClick={() => jumpForTask(task.id, primaryConv.conversationId)}
                       title={primaryConv.title || primaryConv.conversationId}
                     >
                       <ExternalLink size={11} />
@@ -325,9 +520,9 @@ export function FocusView({
                     <button
                       type="button"
                       className="btn btn-xs btn-ghost"
-                      onClick={() => onJump(primaryConv.conversationId, { split: 'right' })}
+                      onClick={() => jumpForTask(task.id, primaryConv.conversationId, { split: 'right' })}
                       aria-label={tr(locale, 'splitRight')}
-                      title={tr(locale, 'splitRight')}
+                      title={`${tr(locale, 'splitRight')} · ${locale === 'zh' ? '右侧分屏对照查看此对话' : 'Compare conversation side-by-side'}`}
                     >
                       <Columns2 size={11} />
                     </button>
@@ -337,7 +532,7 @@ export function FocusView({
                   isRecurringActiveSchedule(task) ? (
                     <button
                       type="button"
-                      className="btn btn-xs btn-primary"
+                      className="btn btn-xs btn-ok"
                       onClick={() => (onAcceptScheduleCycle ?? onApproveAndClose)(task.id)}
                     >
                       <CheckCircle2 size={11} />
@@ -346,7 +541,7 @@ export function FocusView({
                   ) : (
                     <button
                       type="button"
-                      className="btn btn-xs btn-primary"
+                      className="btn btn-xs btn-ok"
                       onClick={() => onApproveAndClose(task.id)}
                     >
                       <CheckCircle2 size={11} />
@@ -365,7 +560,7 @@ export function FocusView({
                 <button
                   type="button"
                   className="btn btn-xs"
-                  onClick={() => onJump(primaryConv.conversationId)}
+                  onClick={() => jumpForTask(task.id, primaryConv.conversationId)}
                   title={primaryConv.title || primaryConv.conversationId}
                 >
                   <ExternalLink size={11} />
@@ -374,9 +569,9 @@ export function FocusView({
                 <button
                   type="button"
                   className="btn btn-xs btn-ghost"
-                  onClick={() => onJump(primaryConv.conversationId, { split: 'right' })}
+                  onClick={() => jumpForTask(task.id, primaryConv.conversationId, { split: 'right' })}
                   aria-label={tr(locale, 'splitRight')}
-                  title={tr(locale, 'splitRight')}
+                  title={`${tr(locale, 'splitRight')} · ${locale === 'zh' ? '右侧分屏对照查看此对话' : 'Compare conversation side-by-side'}`}
                 >
                   <Columns2 size={11} />
                   <span>{tr(locale, 'splitRight')}</span>
@@ -390,8 +585,26 @@ export function FocusView({
     )
   }
 
+  const handleTodoDragEnd = (event: DragEndEvent) => {
+    if (!onReorderTodo) return
+    const { active, over } = event
+    if (!over || active.id === over.id) return
+    const oldIdx = todayTodos.findIndex((t) => t.id === String(active.id))
+    const newIdx = todayTodos.findIndex((t) => t.id === String(over.id))
+    if (oldIdx < 0 || newIdx < 0) return
+    const next = [...todayTodos]
+    const [moved] = next.splice(oldIdx, 1)
+    next.splice(newIdx, 0, moved)
+    onReorderTodo(next.map((t) => t.id))
+  }
+
   return (
-    <div className="focus-container" data-testid="focus-view">
+    <div
+      ref={containerRef}
+      className="focus-container"
+      data-focus-timeline={showTimeline ? 'visible' : 'hidden'}
+      data-testid="focus-view"
+    >
       {/* Zone 1: Needs Attention Spotlight */}
       {needsYou.length > 0 && (
         <section className="focus-group focus-zone is-spotlight">
@@ -447,9 +660,37 @@ export function FocusView({
           todayTodos.length === 0 ? (
             <div className="empty-hint">{tr(locale, 'emptyNone')}</div>
           ) : (
-            <div className="focus-timeline-list">
-              {todayTodos.map((t) => renderTimelineRow(t, false))}
-            </div>
+            <DndContext sensors={todoSensors} collisionDetection={closestCenter} onDragEnd={handleTodoDragEnd}>
+              <SortableContext items={todayTodos.map((t) => t.id)} strategy={verticalListSortingStrategy}>
+                {showTimeline ? (
+                  <div className="focus-timeline-list is-today-paper" data-testid="focus-today-list">
+                    {todayTodos.map((t) => (
+                      <SortableFocusTodoRow
+                        key={t.id}
+                        id={t.id}
+                        disabled={!onReorderTodo || todayTodos.length < 2}
+                      >
+                        {(dragHandle) => renderTimelineRow(t, false, dragHandle)}
+                      </SortableFocusTodoRow>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="focus-recessed-bay" data-testid="focus-today-bay">
+                    <div className="focus-timeline-list">
+                      {todayTodos.map((t) => (
+                        <SortableFocusTodoRow
+                          key={t.id}
+                          id={t.id}
+                          disabled={!onReorderTodo || todayTodos.length < 2}
+                        >
+                          {(dragHandle) => renderTimelineRow(t, false, dragHandle)}
+                        </SortableFocusTodoRow>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </SortableContext>
+            </DndContext>
           )
         )}
       </section>
@@ -562,48 +803,57 @@ export function FocusView({
                   >
                     <div className="quiet-pool-row-main">
                       <StatusGlyph phase={task.phase} subPhase={task.subPhase} size={13} />
-                      <span className="quiet-pool-row-title">{task.title}</span>
+                      <span className="quiet-pool-row-title" title={task.title}>
+                        {task.title}
+                      </span>
                       {task.phase === 'todo' && task.subPhase === 'draft' && (
-                        <span className="badge badge-warn">{tr(locale, 'draftBadge')}</span>
+                        <span className="badge badge-warn quiet-pool-draft-pill">{tr(locale, 'draftBadge')}</span>
                       )}
-                      {wsBadge.label && <span className="ws-micro-tag">{wsBadge.label}</span>}
-                      {tick ? (
-                        <span className="badge tabular-nums">
+                    </div>
+                    <div className="quiet-pool-meta">
+                      {wsBadge.label && (
+                        <span className="quiet-pool-ws" title={task.workspacePath || wsBadge.label}>
+                          {wsBadge.label}
+                        </span>
+                      )}
+                      {snoozed && task.userMarks?.snoozedUntil ? (
+                        <span className="quiet-pool-time is-snoozed tabular-nums">
+                          {formatSnoozeUntilTag(task.userMarks.snoozedUntil, locale)}
+                        </span>
+                      ) : tick ? (
+                        <span
+                          className={`quiet-pool-time tabular-nums${tick.tone === 'overdue' ? ' is-overdue' : ''}`}
+                        >
                           {tick.primary}
                           {tick.secondary ? ` ${tick.secondary}` : ''}
                         </span>
                       ) : (
                         <span
-                          className={`badge tabular-nums${createdStamp.isStale ? ' badge-warn' : ''}`}
+                          className="quiet-pool-time tabular-nums"
                           title={createdStamp.full}
                           data-testid={`created-stamp-${task.id}`}
                         >
                           {createdStamp.label}
                         </span>
                       )}
-                      {snoozed && task.userMarks?.snoozedUntil && (
-                        <span className="badge badge-warn tabular-nums">
-                          {formatSnoozeUntilTag(task.userMarks.snoozedUntil, locale)}
-                        </span>
-                      )}
                     </div>
-                    <div className="row-wrap" onClick={(e) => e.stopPropagation()}>
+                    <div className="quiet-pool-actions" onClick={(e) => e.stopPropagation()}>
                       {task.phase === 'todo' && task.subPhase === 'draft' && onApproveDraft && (
                         <button
                           type="button"
-                          className="btn btn-xs btn-ok"
+                          className="quiet-pool-action-btn is-approve"
                           data-testid={`quiet-approve-draft-${task.id}`}
                           title={`${tr(locale, 'approveDraft')} (A)`}
                           onClick={() => onApproveDraft(task)}
                         >
-                          <Check size={10} />
+                          <Check size={11} />
                           <span>{locale === 'zh' ? '通过' : 'Approve'}</span>
                         </button>
                       )}
                       {snoozed ? (
                         <button
                           type="button"
-                          className="btn btn-xs btn-ghost"
+                          className="quiet-pool-action-btn is-primary-slot"
                           onClick={() => onSnoozeTask(task.id, null)}
                         >
                           {tr(locale, 'unsnooze')}
@@ -611,7 +861,7 @@ export function FocusView({
                       ) : (
                         <button
                           type="button"
-                          className="btn btn-xs btn-ghost"
+                          className="quiet-pool-action-btn is-primary-slot"
                           title={tr(locale, 'pinToFocus')}
                           onClick={() => onTogglePin(task.id, true)}
                         >

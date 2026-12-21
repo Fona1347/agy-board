@@ -6,8 +6,10 @@ import {
   FlaskConical,
   FolderGit2,
   FolderPlus,
+  HelpCircle,
   Languages,
   Layers,
+  Link2,
   List,
   LogOut,
   Maximize2,
@@ -28,22 +30,39 @@ import {
   Trash2,
   X,
   Zap,
+  ChevronDown,
+  ExternalLink,
 } from 'lucide-react'
 import {
   hasOpenExecution,
   type BoardFocusRequest,
   type BoardSnapshot,
   type DiscoveredConversation,
+  type HostThemeSnapshot,
   type TaskPhase,
   type TaskRecord,
+  type TaskRefKind,
   type WorkspaceRecord,
 } from '../core/types.ts'
+import { matchTasksForConversation, shouldAutoOpenConversationMatch } from '../core/conversation-match.ts'
 import { requiresPermissionConfirmation } from '../core/handover.ts'
+import { resolveReviewReceipt } from '../core/review-receipt.ts'
 import { fileUriToPath, isPathEqualOrInside, matchWorkspaceForPath, normalizeFsPath, pathComparisonKey } from '../core/workspace.ts'
 import { boardApi, getSidecar, setBoardApiSandbox, type ConversationGovernanceConfig } from './api.ts'
 import { createDemoSandboxController, type DemoSandboxController } from './demoSandbox.ts'
-import { resolveReviewShortcut, shouldIgnoreBoardShortcut } from './shortcuts.ts'
+import { isUndoChord, resolveReviewShortcut, shouldIgnoreBoardShortcut, type UndoActionEntry } from './shortcuts.ts'
 import { computeSnoozeTarget, isTaskSnoozed } from './viewFilters.ts'
+import {
+  PRESET_BY_ID,
+  computeThemeTokens,
+  flipThemeSelection,
+  resolveHostPalette,
+  type ContrastMode,
+  type CustomThemeSeeds,
+  type ThemePolarity,
+  type ThemePresetId,
+  type ThemeSelection,
+} from './themes.ts'
 import { FocusView } from './components/FocusView.tsx'
 import { KanbanView, type BoardLayoutTier } from './components/KanbanView.tsx'
 import { ListView, type ListGroupBy } from './components/ListView.tsx'
@@ -53,11 +72,13 @@ import {
   isMissedSchedule,
   ScheduleAlertBanner,
 } from './components/ScheduleComposer.tsx'
-import { TaskDetailDrawer } from './components/TaskDetailDrawer.tsx'
+import { StatusGlyph } from './components/StatusGlyph.tsx'
+import { PopoverMenu, type PopoverMenuOption } from './components/PopoverMenu.tsx'
+import { TaskDetailDrawer, TaskDetailView } from './components/TaskDetailDrawer.tsx'
+import { ThemeStudioPopover, getPresetBadgeLabel } from './components/ThemeStudioPopover.tsx'
 import { tr, type Locale } from './i18n.ts'
 import {
   collectWorkspaceFolders,
-  detectColorLuminanceTheme,
   isInsideSidecarIframe,
   matchesWorkspaceFilter,
   parseWorkspaceFilter,
@@ -65,6 +86,23 @@ import {
 } from './utils.ts'
 
 export type BoardViewMode = 'focus' | 'kanban' | 'list'
+
+const HOST_CSS_VAR_KEYS = [
+  '--background',
+  '--foreground',
+  '--card',
+  '--muted-foreground',
+  '--placeholder',
+  '--primary',
+  '--primary-foreground',
+  '--success',
+  '--link',
+  '--warning',
+  '--accent',
+  '--error',
+] as const
+
+const HOST_CSS_VAR_SET = new Set<string>(HOST_CSS_VAR_KEYS)
 
 function readInitialLocale(): Locale {
   try {
@@ -76,14 +114,60 @@ function readInitialLocale(): Locale {
   return typeof navigator !== 'undefined' && navigator.language.toLowerCase().startsWith('zh') ? 'zh' : 'en'
 }
 
-function readInitialTheme(): 'dark' | 'light' | 'system' {
+function readInitialThemeSelection(): ThemeSelection {
   try {
-    const saved = globalThis.localStorage?.getItem('agy-board:theme')
-    if (saved === 'dark' || saved === 'light' || saved === 'system') return saved
+    const savedSel = globalThis.localStorage?.getItem('agy-board:themeSelection')
+    if (savedSel === 'agy') return 'agy'
+    if (savedSel && PRESET_BY_ID.has(savedSel as ThemePresetId)) {
+      return savedSel as ThemePresetId
+    }
+    const legacy = globalThis.localStorage?.getItem('agy-board:theme')
+    if (legacy === 'light') return 'default-light'
+    if (legacy === 'dark') return 'default-dark'
   } catch {
     // ignore
   }
-  return 'system'
+  return 'agy'
+}
+
+function readInitialContrastMode(): ContrastMode {
+  try {
+    const saved = globalThis.localStorage?.getItem('agy-board:contrast')
+    if (saved === 'strong' || saved === 'default') return saved
+  } catch {
+    // ignore
+  }
+  return 'default'
+}
+
+function readInitialCustomSeeds(): Partial<Record<ThemePolarity, CustomThemeSeeds | null>> {
+  try {
+    const raw = globalThis.localStorage?.getItem('agy-board:customSeeds')
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<Record<ThemePolarity, CustomThemeSeeds | null>>
+      if (parsed && typeof parsed === 'object') return parsed
+    }
+  } catch {
+    // ignore
+  }
+  return {}
+}
+
+function readHostCssVarsFromDom(): Record<string, string> {
+  if (typeof document === 'undefined') return {}
+  const root = document.documentElement
+  const computed = typeof getComputedStyle === 'function' ? getComputedStyle(root) : null
+  const out: Record<string, string> = {}
+  for (const key of HOST_CSS_VAR_KEYS) {
+    const inlineVal = root.style?.getPropertyValue(key)?.trim()
+    if (inlineVal) {
+      out[key] = inlineVal
+      continue
+    }
+    const compVal = computed?.getPropertyValue(key)?.trim()
+    if (compVal) out[key] = compVal
+  }
+  return out
 }
 
 function readInitialAutoOpen(): boolean {
@@ -95,6 +179,30 @@ function readInitialAutoOpen(): boolean {
     // ignore
   }
   return isInsideSidecarIframe()
+}
+
+function readInitialFollowConversation(): boolean {
+  try {
+    const saved = globalThis.localStorage?.getItem('agy-board:followConversation')
+    if (saved === 'true') return true
+    if (saved === 'false') return false
+  } catch {
+    // ignore
+  }
+  return true
+}
+
+function readHostConversationId(): string {
+  const fromSidecar = getSidecar()?.conversationId?.trim()
+  if (fromSidecar) return fromSidecar
+  try {
+    if (typeof window !== 'undefined' && window.location?.search) {
+      return new URLSearchParams(window.location.search).get('conversationId')?.trim() || ''
+    }
+  } catch {
+    // ignore
+  }
+  return ''
 }
 
 function readInitialView(): BoardViewMode {
@@ -110,27 +218,13 @@ function readInitialView(): BoardViewMode {
 function readInitialListGroupBy(): ListGroupBy {
   try {
     const saved = globalThis.localStorage?.getItem('agy-board:listGroupBy')
-    if (saved === 'workspace' || saved === 'status' || saved === 'schedule' || saved === 'tag') return saved
+    if (saved === 'workspace' || saved === 'track' || saved === 'status' || saved === 'schedule' || saved === 'tag') {
+      return saved
+    }
   } catch {
     // ignore
   }
   return 'workspace'
-}
-
-function readRootBackgroundTheme(): 'dark' | 'light' | null {
-  if (typeof document === 'undefined') return null
-  const inlineVal = document.documentElement.style.getPropertyValue('--background').trim()
-  if (inlineVal) {
-    const detected = detectColorLuminanceTheme(inlineVal)
-    if (detected) return detected
-  }
-  try {
-    const computedVal = getComputedStyle(document.documentElement).getPropertyValue('--background').trim()
-    if (computedVal) return detectColorLuminanceTheme(computedVal)
-  } catch {
-    // ignore
-  }
-  return null
 }
 
 function readMediaTheme(): 'dark' | 'light' {
@@ -176,6 +270,7 @@ const DEFAULT_GOVERNANCE_CONFIG: ConversationGovernanceConfig = {
 }
 
 const FOCUS_REQUEST_TTL_MS = 30_000
+const CONVERSATION_FOCUS_TTL_MS = 5 * 60_000
 const FOCUS_NONCE_STORAGE_KEY = 'agy-board:lastHandledFocusNonce'
 
 function readInitialUrlTaskId(): string | null {
@@ -221,28 +316,69 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
   const [search, setSearch] = useState('')
   const [showNarrowSearch, setShowNarrowSearch] = useState(false)
   const [selectedTag, setSelectedTag] = useState('')
+  const [showAllTags, setShowAllTags] = useState(false)
   const [onlyScheduled, setOnlyScheduled] = useState(false)
   const [viewMode, setViewModeState] = useState<BoardViewMode>(readInitialView)
   const [listGroupBy, setListGroupByState] = useState<ListGroupBy>(readInitialListGroupBy)
   const [showArchived, setShowArchived] = useState(false)
   const [locale, setLocale] = useState<Locale>(readInitialLocale)
-  const [themePref, setThemePref] = useState<'dark' | 'light' | 'system'>(readInitialTheme)
+  const [themeSelection, setThemeSelection] = useState<ThemeSelection>(readInitialThemeSelection)
+  const [contrastMode, setContrastMode] = useState<ContrastMode>(readInitialContrastMode)
+  const [customSeeds, setCustomSeeds] = useState<Partial<Record<ThemePolarity, CustomThemeSeeds | null>>>(
+    readInitialCustomSeeds,
+  )
   const [polledHostTheme, setPolledHostTheme] = useState<'dark' | 'light' | 'system' | null>(
     () => initialSnapshot?.hostTheme ?? null,
   )
-  const [rootBgTheme, setRootBgTheme] = useState<'dark' | 'light' | null>(readRootBackgroundTheme)
+  const [polledHostThemeSnapshot, setPolledHostThemeSnapshot] = useState<HostThemeSnapshot | null>(
+    () => initialSnapshot?.hostThemeSnapshot ?? null,
+  )
+  const [standaloneUrl, setStandaloneUrl] = useState<string | null>(
+    () => initialSnapshot?.standaloneUrl ?? null,
+  )
+  const [hostCssVars, setHostCssVars] = useState<Record<string, string>>(readHostCssVarsFromDom)
+  const hostCssVarsRef = useRef<Record<string, string>>(hostCssVars)
+  const lastLightPresetRef = useRef<ThemePresetId>('default-light')
+  const lastDarkPresetRef = useRef<ThemePresetId>('default-dark')
+  const [showThemeStudio, setShowThemeStudio] = useState(false)
+  const themeTriggerRef = useRef<HTMLButtonElement>(null)
   const [mediaTheme, setMediaTheme] = useState<'dark' | 'light'>(readMediaTheme)
   const [autoOpenSession, setAutoOpenSession] = useState<boolean>(readInitialAutoOpen)
+  const [followConversation, setFollowConversation] = useState<boolean>(readInitialFollowConversation)
+  const [currentConversationId, setCurrentConversationId] = useState<string>(readHostConversationId)
+  const currentConversationIdRef = useRef<string>(currentConversationId)
+  const autoSyncedConvRef = useRef<string | null>(null)
   const [governance, setGovernance] = useState<ConversationGovernanceConfig>(DEFAULT_GOVERNANCE_CONFIG)
   const [cleaningConversations, setCleaningConversations] = useState(false)
 
   const [showFilterPopover, setShowFilterPopover] = useState(false)
+  const [showHelpPopover, setShowHelpPopover] = useState(false)
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null)
+  const [userDrilledIn, setUserDrilledIn] = useState(false)
+  const [detailDirty, setDetailDirty] = useState(false)
+
+  const openTaskDetail = useCallback((taskId: string) => {
+    setUserDrilledIn(true)
+    setSelectedTaskId(taskId)
+  }, [])
+
+  const closeTaskDetail = useCallback(() => {
+    setUserDrilledIn(false)
+    setDetailDirty(false)
+    setSelectedTaskId(null)
+  }, [])
+  const [kanbanDetailPinned, setKanbanDetailPinned] = useState(false)
   const [showNewModal, setShowNewModal] = useState(false)
   const [newTaskDefaults, setNewTaskDefaults] = useState<{
     workspaceId?: string
     workspacePath?: string
     title?: string
+    description?: string
+    trackName?: string
+    discoveredFromTaskId?: string
+    discoveredFromTitle?: string
+    originSummary?: string
+    refs?: Array<{ kind: TaskRefKind; target: string; label?: string }>
     conversationId?: string
   }>({})
   const [showAddWorkspace, setShowAddWorkspace] = useState(false)
@@ -250,7 +386,11 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
   const [newWsName, setNewWsName] = useState('')
   const [renamingWsId, setRenamingWsId] = useState<string | null>(null)
   const [renameWsDraft, setRenameWsDraft] = useState('')
-  const [toast, setToast] = useState<string | null>(null)
+  const [toast, setToast] = useState<{ message: string; canUndo?: boolean } | null>(null)
+  const [undoStack, setUndoStack] = useState<UndoActionEntry[]>([])
+  const undoStackRef = useRef<UndoActionEntry[]>([])
+  undoStackRef.current = undoStack
+  const undoInFlightRef = useRef(false)
   const [dispatchConfirmTaskId, setDispatchConfirmTaskId] = useState<string | null>(null)
   const [dispatchConfirmBusy, setDispatchConfirmBusy] = useState(false)
   const [loadError, setLoadError] = useState<string | null>(null)
@@ -266,8 +406,12 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
     search: string
   } | null>(null)
 
-  const showToast = useCallback((msg: string) => {
-    setToast(msg)
+  const showToast = useCallback((msg: string, opts?: { canUndo?: boolean }) => {
+    setToast({ message: msg, canUndo: opts?.canUndo })
+  }, [])
+
+  const pushUndo = useCallback((entry: UndoActionEntry) => {
+    setUndoStack((prev) => [...prev.slice(-19), entry])
   }, [])
 
   useEffect(() => {
@@ -278,7 +422,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
 
   useEffect(() => {
     if (!toast) return
-    const timer = setTimeout(() => setToast(null), 3500)
+    const timer = setTimeout(() => setToast(null), toast.canUndo ? 5000 : 3500)
     return () => clearTimeout(timer)
   }, [toast])
 
@@ -296,6 +440,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
     if (target.archivedAt !== undefined) {
       setShowArchived(true)
     }
+    setUserDrilledIn(true)
     setSelectedTaskId(target.id)
     setPendingFocusTaskId(null)
   }, [pendingFocusTaskId, snapshot])
@@ -352,11 +497,21 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
       }
     }
     if (typeof document === 'undefined') return
-    setRootBgTheme(readRootBackgroundTheme())
+    const syncHostVarsFromDom = () => {
+      const next = readHostCssVarsFromDom()
+      const prev = hostCssVarsRef.current
+      const same =
+        HOST_CSS_VAR_KEYS.every((k) => (prev[k] ?? '') === (next[k] ?? ''))
+      if (!same) {
+        hostCssVarsRef.current = next
+        setHostCssVars(next)
+      }
+    }
+    syncHostVarsFromDom()
     let observer: MutationObserver | undefined
     if (typeof MutationObserver !== 'undefined') {
       observer = new MutationObserver(() => {
-        setRootBgTheme(readRootBackgroundTheme())
+        syncHostVarsFromDom()
       })
       observer.observe(document.documentElement, {
         attributes: true,
@@ -365,15 +520,24 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
     }
     const handleMessage = (event: MessageEvent) => {
       if (event.data?.type === 'theme-change') {
-        const bgVar = event.data?.payload?.cssVariables?.['--background']
-        if (typeof bgVar === 'string') {
-          const detected = detectColorLuminanceTheme(bgVar)
-          if (detected) {
-            setRootBgTheme(detected)
+        const msgVars = event.data?.payload?.cssVariables
+        if (msgVars && typeof msgVars === 'object') {
+          const merged: Record<string, string> = { ...hostCssVarsRef.current }
+          let changed = false
+          for (const key of HOST_CSS_VAR_KEYS) {
+            const raw = (msgVars as Record<string, unknown>)[key]
+            if (typeof raw === 'string' && raw.trim() && merged[key] !== raw.trim()) {
+              merged[key] = raw.trim()
+              changed = true
+            }
+          }
+          if (changed) {
+            hostCssVarsRef.current = merged
+            setHostCssVars(merged)
             return
           }
         }
-        queueMicrotask(() => setRootBgTheme(readRootBackgroundTheme()))
+        queueMicrotask(syncHostVarsFromDom)
       }
     }
     if (typeof window !== 'undefined') {
@@ -423,16 +587,23 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
     [activeWorkspaceUris],
   )
 
+  useEffect(() => {
+    currentConversationIdRef.current = currentConversationId
+    autoSyncedConvRef.current = null
+  }, [currentConversationId])
+
   const fetchSnapshot = useCallback(async () => {
     try {
-      const next = await boardApi.getSnapshot(activeWorkspacePaths)
+      const next = await boardApi.getSnapshot(activeWorkspacePaths, currentConversationId || undefined)
       setSnapshot(next)
       if (next.hostTheme) setPolledHostTheme(next.hostTheme)
+      if (next.hostThemeSnapshot) setPolledHostThemeSnapshot(next.hostThemeSnapshot)
+      if (next.standaloneUrl) setStandaloneUrl(next.standaloneUrl)
       setLoadError(null)
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : String(err))
     }
-  }, [activeWorkspacePaths])
+  }, [activeWorkspacePaths, currentConversationId])
 
   useEffect(() => {
     const sidecar = getSidecar()
@@ -471,14 +642,28 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
       if (!focus?.taskId || !focus.nonce) return
       if (focus.nonce === lastHandledFocusNonceRef.current) return
       const nowRef = typeof serverTime === 'number' && Number.isFinite(serverTime) ? serverTime : Date.now()
-      lastHandledFocusNonceRef.current = focus.nonce
-      saveLastHandledFocusNonce(focus.nonce)
-      if (nowRef - focus.ts > FOCUS_REQUEST_TTL_MS) return
+      if (focus.conversationId) {
+        const activeConv = currentConversationIdRef.current
+        const lineage = conversationLineageSetRef.current
+        const matchesThisPane = Boolean(
+          activeConv && (focus.conversationId === activeConv || lineage.has(focus.conversationId)),
+        )
+        if (!matchesThisPane) return
+        lastHandledFocusNonceRef.current = focus.nonce
+        saveLastHandledFocusNonce(focus.nonce)
+        if (nowRef - focus.ts > CONVERSATION_FOCUS_TTL_MS) return
+        autoSyncedConvRef.current = activeConv
+      } else {
+        lastHandledFocusNonceRef.current = focus.nonce
+        saveLastHandledFocusNonce(focus.nonce)
+        if (nowRef - focus.ts > FOCUS_REQUEST_TTL_MS) return
+      }
       setPendingFocusTaskId(focus.taskId)
       const currentTasks = snapshotRef.current?.tasks ?? []
       const existing = currentTasks.find((t) => t.id === focus.taskId)
       if (existing) {
         if (existing.archivedAt !== undefined) setShowArchived(true)
+        setUserDrilledIn(true)
         setSelectedTaskId(existing.id)
         setPendingFocusTaskId(null)
         showToast(locale === 'zh' ? `已定位到任务：${existing.title}` : `Focused task: ${existing.title}`)
@@ -487,10 +672,16 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
       }
     }
     const checkRevisionAndHostTheme = () => {
+      const detectedConv = readHostConversationId()
+      if (detectedConv !== currentConversationIdRef.current) {
+        setCurrentConversationId(detectedConv)
+      }
       void boardApi
         .getRevision()
-        .then(({ revision, serverTime, hostTheme, focus }) => {
+        .then(({ revision, serverTime, hostTheme, hostThemeSnapshot, standaloneUrl: nextStandaloneUrl, focus }) => {
           if (hostTheme) setPolledHostTheme(hostTheme)
+          if (hostThemeSnapshot) setPolledHostThemeSnapshot(hostThemeSnapshot)
+          if (nextStandaloneUrl) setStandaloneUrl(nextStandaloneUrl)
           if (revision !== revisionRef.current) {
             revisionRef.current = revision
             void fetchSnapshot()
@@ -500,6 +691,11 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
           }
         })
         .catch(() => {})
+    }
+    const onVisible = () => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        checkRevisionAndHostTheme()
+      }
     }
     checkRevisionAndHostTheme()
     if (!sidecar && typeof EventSource !== 'undefined') {
@@ -516,11 +712,6 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
         }
       })
       const themePoll = setInterval(checkRevisionAndHostTheme, 2000)
-      const onVisible = () => {
-        if (typeof document === 'undefined' || document.visibilityState === 'visible') {
-          checkRevisionAndHostTheme()
-        }
-      }
       if (typeof window !== 'undefined') {
         window.addEventListener('focus', onVisible)
       }
@@ -539,22 +730,169 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
       }
     }
     const poll = setInterval(checkRevisionAndHostTheme, 1500)
-    return () => clearInterval(poll)
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', onVisible)
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisible)
+    }
+    return () => {
+      clearInterval(poll)
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', onVisible)
+      }
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisible)
+      }
+    }
   }, [fetchSnapshot, initialSnapshot, demoMode, locale, showToast])
 
   const activeHostMode = polledHostTheme ?? snapshot?.hostTheme ?? null
   const pinnedHostTheme =
     activeHostMode === 'dark' || activeHostMode === 'light' ? activeHostMode : null
-  const effectiveTheme: 'dark' | 'light' =
-    themePref === 'dark' || themePref === 'light'
-      ? themePref
-      : (rootBgTheme ?? pinnedHostTheme ?? mediaTheme)
+  const activeHostThemeSnapshot = polledHostThemeSnapshot ?? snapshot?.hostThemeSnapshot ?? null
+
+  const hostPalette = useMemo(
+    () =>
+      resolveHostPalette({
+        hostThemeSnapshot: activeHostThemeSnapshot,
+        hostCssVars,
+        mediaPolarity: mediaTheme,
+        explicitHostPolarity: pinnedHostTheme,
+      }),
+    [activeHostThemeSnapshot, hostCssVars, mediaTheme, pinnedHostTheme],
+  )
+
+  const computedTheme = useMemo(
+    () =>
+      computeThemeTokens({
+        selection: themeSelection,
+        contrast: contrastMode,
+        customSeeds,
+        hostPalette,
+      }),
+    [themeSelection, contrastMode, customSeeds, hostPalette],
+  )
 
   useEffect(() => {
     if (typeof document === 'undefined') return
-    document.documentElement.dataset.theme = effectiveTheme
-    document.documentElement.dataset.themeSource = themePref === 'system' ? 'host' : 'user'
-  }, [effectiveTheme, themePref])
+    const root = document.documentElement
+    root.dataset.theme = computedTheme.polarity
+    root.dataset.polarity = computedTheme.polarity
+    root.dataset.contrast = contrastMode
+    root.dataset.themeSource = themeSelection === 'agy' ? 'host' : 'user'
+    root.style.colorScheme = computedTheme.polarity
+    for (const [prop, val] of Object.entries(computedTheme.cssVars)) {
+      if (!HOST_CSS_VAR_SET.has(prop)) {
+        root.style.setProperty(prop, val)
+      }
+    }
+    const shell = shellRef.current
+    if (shell) {
+      for (const [prop, val] of Object.entries(computedTheme.cssVars)) {
+        shell.style.setProperty(prop, val)
+      }
+      shell.style.setProperty('--primary', computedTheme.paletteSummary.primary)
+      shell.style.setProperty('--primary-fg', computedTheme.paletteSummary.primaryFg)
+    }
+    if (themeSelection !== 'agy') {
+      if (computedTheme.polarity === 'light') lastLightPresetRef.current = themeSelection
+      else lastDarkPresetRef.current = themeSelection
+    }
+  }, [computedTheme, contrastMode, themeSelection])
+
+  const persistThemeSelection = useCallback(
+    (next: ThemeSelection, nextPolarity: ThemePolarity) => {
+      setThemeSelection(next)
+      try {
+        globalThis.localStorage?.setItem('agy-board:themeSelection', next)
+        if (next === 'agy') {
+          globalThis.localStorage?.removeItem('agy-board:theme')
+        } else {
+          globalThis.localStorage?.setItem('agy-board:theme', nextPolarity)
+        }
+      } catch {
+        // ignore
+      }
+    },
+    [],
+  )
+
+  const selectThemeSelection = useCallback(
+    (next: ThemeSelection) => {
+      if (next === 'agy') {
+        persistThemeSelection('agy', hostPalette.polarity)
+        return
+      }
+      const preset = PRESET_BY_ID.get(next)
+      const pol = preset?.polarity ?? computedTheme.polarity
+      if (pol === 'light') lastLightPresetRef.current = next
+      else lastDarkPresetRef.current = next
+      persistThemeSelection(next, pol)
+    },
+    [computedTheme.polarity, hostPalette.polarity, persistThemeSelection],
+  )
+
+  const selectTheme = (next: 'system' | 'light' | 'dark') => {
+    if (next === 'system') {
+      selectThemeSelection('agy')
+    } else if (next === 'light') {
+      selectThemeSelection(lastLightPresetRef.current ?? 'default-light')
+    } else {
+      selectThemeSelection(lastDarkPresetRef.current ?? 'default-dark')
+    }
+  }
+
+  const handleFlipThemePolarity = () => {
+    const flipped = flipThemeSelection(
+      themeSelection,
+      computedTheme.polarity,
+      lastLightPresetRef.current,
+      lastDarkPresetRef.current,
+    )
+    selectThemeSelection(flipped)
+  }
+
+  const handleChangeContrast = (next: ContrastMode) => {
+    setContrastMode(next)
+    try {
+      globalThis.localStorage?.setItem('agy-board:contrast', next)
+    } catch {
+      // ignore
+    }
+  }
+
+  const handleUpdateCustomSeed = (field: 'bg' | 'fg' | 'accent', hex: string) => {
+    const pol = computedTheme.polarity
+    setCustomSeeds((prev) => {
+      const nextMap = {
+        ...prev,
+        [pol]: {
+          ...(prev[pol] ?? {}),
+          [field]: hex.toUpperCase(),
+        },
+      }
+      try {
+        globalThis.localStorage?.setItem('agy-board:customSeeds', JSON.stringify(nextMap))
+      } catch {
+        // ignore
+      }
+      return nextMap
+    })
+  }
+
+  const handleResetCustomSeeds = () => {
+    const pol = computedTheme.polarity
+    setCustomSeeds((prev) => {
+      const nextMap = { ...prev, [pol]: null }
+      try {
+        globalThis.localStorage?.setItem('agy-board:customSeeds', JSON.stringify(nextMap))
+      } catch {
+        // ignore
+      }
+      return nextMap
+    })
+  }
 
   const toggleLocale = () => {
     const next: Locale = locale === 'en' ? 'zh' : 'en'
@@ -566,24 +904,21 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
     }
   }
 
-  const selectTheme = (next: 'system' | 'light' | 'dark') => {
-    setThemePref(next)
-    try {
-      if (next === 'system') {
-        globalThis.localStorage?.removeItem('agy-board:theme')
-      } else {
-        globalThis.localStorage?.setItem('agy-board:theme', next)
-      }
-    } catch {
-      // ignore
-    }
-  }
-
   const toggleAutoOpenSession = () => {
     const next = !autoOpenSession
     setAutoOpenSession(next)
     try {
       globalThis.localStorage?.setItem('agy-board:autoOpenSession', String(next))
+    } catch {
+      // ignore
+    }
+  }
+
+  const toggleFollowConversation = () => {
+    const next = !followConversation
+    setFollowConversation(next)
+    try {
+      globalThis.localStorage?.setItem('agy-board:followConversation', String(next))
     } catch {
       // ignore
     }
@@ -647,6 +982,80 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
   const allTasks = snapshot?.tasks ?? []
   const workspaces = snapshot?.workspaces ?? []
 
+  const conversationMatches = useMemo(() => {
+    if (!currentConversationId || demoMode) return []
+    if (
+      snapshot?.conversationContext &&
+      snapshot.conversationContext.conversationId === currentConversationId
+    ) {
+      return snapshot.conversationContext.matches
+    }
+    return matchTasksForConversation(allTasks, currentConversationId)
+  }, [allTasks, currentConversationId, demoMode, snapshot?.conversationContext])
+
+  const conversationLineageSet = useMemo(() => {
+    const set = new Set<string>()
+    if (currentConversationId) set.add(currentConversationId)
+    if (
+      snapshot?.conversationContext &&
+      snapshot.conversationContext.conversationId === currentConversationId
+    ) {
+      for (const id of snapshot.conversationContext.lineageIds) {
+        if (id) set.add(id)
+      }
+    }
+    return set
+  }, [currentConversationId, snapshot?.conversationContext])
+
+  const conversationLineageSetRef = useRef<Set<string>>(conversationLineageSet)
+  useEffect(() => {
+    conversationLineageSetRef.current = conversationLineageSet
+  }, [conversationLineageSet])
+
+  const currentConversationTaskIds = useMemo(
+    () => new Set(conversationMatches.map((m) => m.taskId)),
+    [conversationMatches],
+  )
+  const primaryConversationMatch = conversationMatches[0]
+  const primaryConversationTask = primaryConversationMatch
+    ? allTasks.find((t) => t.id === primaryConversationMatch.taskId) ?? null
+    : null
+
+  useEffect(() => {
+    if (!currentConversationId || !followConversation || demoMode || !snapshot) return
+    if (pendingFocusTaskId || detailDirty) return
+    if (autoSyncedConvRef.current === currentConversationId) return
+    const top = conversationMatches[0]
+    if (!top) return
+    if (!shouldAutoOpenConversationMatch(top)) {
+      autoSyncedConvRef.current = currentConversationId
+      return
+    }
+    const target = allTasks.find((t) => t.id === top.taskId)
+    if (!target) return
+    autoSyncedConvRef.current = currentConversationId
+    if (containerWidth < 820 && viewMode === 'focus' && !userDrilledIn) {
+      // Narrow Aux Pane: keep FocusView list visible & rely on Current Session Bar until user clicks
+      return
+    }
+    if (!selectedTaskId) {
+      setSelectedTaskId(target.id)
+    }
+  }, [
+    allTasks,
+    containerWidth,
+    conversationMatches,
+    currentConversationId,
+    demoMode,
+    detailDirty,
+    followConversation,
+    pendingFocusTaskId,
+    selectedTaskId,
+    snapshot,
+    userDrilledIn,
+    viewMode,
+  ])
+
   const sortedWorkspaces = useMemo(() => {
     return [...workspaces].sort((a, b) => {
       if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1
@@ -706,13 +1115,56 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
     return ''
   }, [workspaceFilter, workspaceSelectOptionValues, normalizeCardWorkspaceFilter])
 
-  const knownTags = useMemo(() => {
-    const set = new Set<string>()
-    for (const t of allTasks) {
-      for (const tag of t.tags) set.add(tag.name)
+  const knownTagEntries = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const task of allTasks) {
+      if (showArchived) {
+        if (task.archivedAt === undefined) continue
+      } else {
+        if (
+          task.archivedAt !== undefined ||
+          task.phase === 'closed' ||
+          task.userMarks?.ignoredAt !== undefined
+        ) {
+          continue
+        }
+      }
+      if (onlyThisWorkspace && activeWorkspacePaths.length > 0) {
+        if (!task.workspacePath) continue
+        const matchesActive = activeWorkspacePaths.some(
+          (ap) => isPathEqualOrInside(task.workspacePath!, ap) || isPathEqualOrInside(ap, task.workspacePath!),
+        )
+        if (!matchesActive) continue
+      } else if (workspaceFilter) {
+        if (!matchesWorkspaceFilter(task, workspaceFilter, workspaces)) continue
+      }
+      const seenOnTask = new Set<string>()
+      for (const tag of task.tags) {
+        const clean = tag.name.trim()
+        if (clean && !seenOnTask.has(clean)) {
+          seenOnTask.add(clean)
+          counts.set(clean, (counts.get(clean) ?? 0) + 1)
+        }
+      }
     }
-    return [...set].sort()
-  }, [allTasks])
+    return [...counts.entries()]
+      .sort(([a, countA], [b, countB]) => (countB !== countA ? countB - countA : a.localeCompare(b)))
+      .map(([name, count]) => ({ name, count }))
+  }, [allTasks, showArchived, onlyThisWorkspace, activeWorkspacePaths, workspaceFilter, workspaces])
+
+  const knownTags = useMemo(() => knownTagEntries.map((entry) => entry.name), [knownTagEntries])
+
+  const TAG_COLLAPSE_LIMIT = 10
+  const visibleTagEntries = useMemo(() => {
+    if (showAllTags || knownTagEntries.length <= TAG_COLLAPSE_LIMIT) return knownTagEntries
+    const top = knownTagEntries.slice(0, TAG_COLLAPSE_LIMIT)
+    if (selectedTag && !top.some((e) => e.name === selectedTag)) {
+      const match = knownTagEntries.find((e) => e.name === selectedTag)
+      if (match) return [...top, match]
+    }
+    return top
+  }, [knownTagEntries, showAllTags, selectedTag])
+  const hiddenTagCount = knownTagEntries.length - visibleTagEntries.length
 
   const filteredTasks = useMemo(() => {
     return allTasks.filter((task) => {
@@ -734,6 +1186,14 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
       return true
     })
   }, [allTasks, showArchived, onlyThisWorkspace, activeWorkspacePaths, workspaceFilter, workspaces, selectedTag, onlyScheduled, search])
+
+  useEffect(() => {
+    if (!selectedTag) return
+    if (knownTags.includes(selectedTag)) return
+    if (filteredTasks.length === 0) {
+      setSelectedTag('')
+    }
+  }, [selectedTag, knownTags, filteredTasks.length])
 
   const hasNonSearchFilter = Boolean(workspaceFilter || onlyThisWorkspace || selectedTag || showArchived || onlyScheduled)
 
@@ -787,6 +1247,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
           t.archivedAt === undefined &&
           t.phase !== 'closed' &&
           t.userMarks?.ignoredAt === undefined &&
+          !isTaskSnoozed(t, now) &&
           ((t.reminderAt !== undefined &&
             t.reminderAt <= now &&
             (t.remindedAt === undefined || t.remindedAt < t.reminderAt)) ||
@@ -802,9 +1263,10 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
           t.archivedAt === undefined &&
           t.phase !== 'closed' &&
           t.userMarks?.ignoredAt === undefined &&
+          !isTaskSnoozed(t, now) &&
           isMissedSchedule(t.schedule),
       ),
-    [allTasks],
+    [allTasks, now],
   )
 
   const selectedTask = selectedTaskId ? allTasks.find((t) => t.id === selectedTaskId) ?? null : null
@@ -825,6 +1287,8 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
     const ctrl = createDemoSandboxController({ locale })
     demoControllerRef.current = ctrl
     setBoardApiSandbox(ctrl.api)
+    setUndoStack([])
+    undoStackRef.current = []
     setDemoMode(true)
     setSelectedTaskId(null)
     setWorkspaceFilter('')
@@ -842,6 +1306,8 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
   const resetDemoSandbox = useCallback(() => {
     if (!demoControllerRef.current) return
     const next = demoControllerRef.current.reset(Date.now(), locale)
+    setUndoStack([])
+    undoStackRef.current = []
     setSnapshot(next)
     setSelectedTaskId(null)
     setWorkspaceFilter('')
@@ -856,6 +1322,8 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
   const exitDemoSandbox = useCallback(() => {
     setBoardApiSandbox(null)
     demoControllerRef.current = null
+    setUndoStack([])
+    undoStackRef.current = []
     setDemoMode(false)
     setSelectedTaskId(null)
     setShowFilterPopover(false)
@@ -875,7 +1343,10 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
     showToast(tr(locale, 'demoSandboxExited'))
   }, [showToast])
 
-  const handleJump = async (conversationId: string, options?: { split?: 'right' }) => {
+  const handleJump = async (
+    conversationId: string,
+    options?: { split?: 'right'; taskId?: string },
+  ) => {
     try {
       const res = await boardApi.jumpToConversation(conversationId, options)
       showToast(res.message)
@@ -895,9 +1366,23 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
   }
 
   const handleApproveAndClose = async (taskId: string) => {
+    const prev = allTasks.find((t) => t.id === taskId)
     try {
       await boardApi.transitionTask(taskId, 'closed', { subPhase: 'done' })
-      showToast(locale === 'zh' ? '已验收通过' : 'Approved & completed')
+      if (prev) {
+        pushUndo({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          labelZh: '验收通过',
+          labelEn: 'Approve & complete',
+          undo: async () => {
+            await boardApi.transitionTask(taskId, prev.phase, {
+              subPhase: prev.subPhase,
+              blockedReason: prev.blockedReason ?? null,
+            })
+          },
+        })
+      }
+      showToast(locale === 'zh' ? '已验收通过' : 'Approved & completed', { canUndo: Boolean(prev) })
       await fetchSnapshot()
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err))
@@ -956,7 +1441,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
     try {
       const res = await boardApi.dispatch(task.id, { mode: 'auto' })
       if (autoOpenSession && res.conversationId) {
-        void boardApi.jumpToConversation(res.conversationId)
+        void boardApi.jumpToConversation(res.conversationId, { taskId: task.id })
       }
       showToast(
         demoMode
@@ -975,11 +1460,14 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
 
   const handleSnoozeReminder = async (task: TaskRecord) => {
     try {
-      await boardApi.setReminder(task.id, Date.now() + 60 * 60_000)
+      await boardApi.setReminder(task.id, Date.now() + 4 * 60 * 60_000)
+      if (task.schedule && (task.schedule.action ?? 'dispatch') === 'remind' && isMissedSchedule(task.schedule)) {
+        await boardApi.catchUpSchedule(task.id, 'skip')
+      }
       if (task.phase === 'needs_you' && task.subPhase === 'reminder_due') {
         await boardApi.transitionTask(task.id, 'todo', { subPhase: 'ready', blockedReason: null })
       }
-      showToast(locale === 'zh' ? '已延后 1 小时提醒' : 'Snoozed 1h')
+      showToast(locale === 'zh' ? '已延后 4 小时提醒' : 'Snoozed 4h')
       await fetchSnapshot()
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err))
@@ -990,6 +1478,9 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
     try {
       if (task.reminderAt !== undefined) {
         await boardApi.setReminder(task.id, null)
+      }
+      if (task.schedule && (task.schedule.action ?? 'dispatch') === 'remind' && isMissedSchedule(task.schedule)) {
+        await boardApi.catchUpSchedule(task.id, 'skip')
       }
       if (task.phase === 'needs_you' && task.subPhase === 'reminder_due') {
         await boardApi.transitionTask(task.id, 'todo', { subPhase: 'ready', blockedReason: null })
@@ -1008,6 +1499,27 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
       } else {
         await boardApi.transitionTask(task.id, 'closed', { subPhase: 'done' })
       }
+      pushUndo({
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        labelZh: task.phase === 'closed' ? '恢复未完成' : '标记完成',
+        labelEn: task.phase === 'closed' ? 'Reopen' : 'Complete',
+        undo: async () => {
+          await boardApi.transitionTask(task.id, task.phase, {
+            subPhase: task.subPhase,
+            blockedReason: task.blockedReason ?? null,
+          })
+        },
+      })
+      showToast(
+        task.phase === 'closed'
+          ? locale === 'zh'
+            ? '已恢复为待办'
+            : 'Reopened'
+          : locale === 'zh'
+            ? '已完成'
+            : 'Completed',
+        { canUndo: true },
+      )
       await fetchSnapshot()
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err))
@@ -1017,6 +1529,15 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
   const handleToggleIgnore = async (taskId: string, ignore: boolean) => {
     try {
       await boardApi.setMarks(taskId, { ignore })
+      pushUndo({
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        labelZh: ignore ? '忽略任务' : '寻回任务',
+        labelEn: ignore ? 'Ignore' : 'Restore',
+        undo: async () => {
+          await boardApi.setMarks(taskId, { ignore: !ignore })
+        },
+      })
+      showToast(ignore ? tr(locale, 'ignoreTask') : tr(locale, 'unignoreTask'), { canUndo: true })
       await fetchSnapshot()
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err))
@@ -1027,19 +1548,36 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
     async (taskId: string, pin: boolean) => {
       try {
         await boardApi.setMarks(taskId, { pin })
-        showToast(pin ? tr(locale, 'pinToFocus') : tr(locale, 'unpinFromFocus'))
+        pushUndo({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          labelZh: pin ? '星标置顶' : '取消星标',
+          labelEn: pin ? 'Star' : 'Unstar',
+          undo: async () => {
+            await boardApi.setMarks(taskId, { pin: !pin })
+          },
+        })
+        showToast(pin ? tr(locale, 'pinToFocus') : tr(locale, 'unpinFromFocus'), { canUndo: true })
         await fetchSnapshot()
       } catch (err) {
         showToast(err instanceof Error ? err.message : String(err))
       }
     },
-    [fetchSnapshot, locale, showToast],
+    [fetchSnapshot, locale, pushUndo, showToast],
   )
 
   const handleSnoozeTask = useCallback(
     async (taskId: string, snoozeUntil: number | null) => {
+      const prevSnoozed = snapshotRef.current?.tasks.find((t) => t.id === taskId)?.userMarks?.snoozedUntil ?? null
       try {
         await boardApi.setMarks(taskId, { snoozeUntil })
+        pushUndo({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          labelZh: snoozeUntil === null ? '解除延后' : '延后提醒',
+          labelEn: snoozeUntil === null ? 'Unsnooze' : 'Snooze',
+          undo: async () => {
+            await boardApi.setMarks(taskId, { snoozeUntil: prevSnoozed })
+          },
+        })
         showToast(
           snoozeUntil === null
             ? locale === 'zh'
@@ -1048,27 +1586,85 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
             : locale === 'zh'
               ? '已延后提醒'
               : 'Snoozed',
+          { canUndo: true },
         )
         await fetchSnapshot()
       } catch (err) {
         showToast(err instanceof Error ? err.message : String(err))
       }
     },
-    [fetchSnapshot, locale, showToast],
+    [fetchSnapshot, locale, pushUndo, showToast],
   )
 
   const handleApproveDraftToReady = useCallback(
     async (task: TaskRecord) => {
       try {
         await boardApi.transitionTask(task.id, 'todo', { subPhase: 'ready' })
-        showToast(locale === 'zh' ? '已审校，移入 Ready' : 'Approved to Ready')
+        pushUndo({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          labelZh: '草稿转 Ready',
+          labelEn: 'Approve draft',
+          undo: async () => {
+            await boardApi.transitionTask(task.id, task.phase, {
+              subPhase: task.subPhase,
+              blockedReason: task.blockedReason ?? null,
+            })
+          },
+        })
+        showToast(locale === 'zh' ? '已审校，移入 Ready' : 'Approved to Ready', { canUndo: true })
         await fetchSnapshot()
       } catch (err) {
         showToast(err instanceof Error ? err.message : String(err))
       }
     },
-    [fetchSnapshot, locale, showToast],
+    [fetchSnapshot, locale, pushUndo, showToast],
   )
+
+  const handleReturnToDraft = useCallback(
+    async (task: TaskRecord) => {
+      try {
+        await boardApi.transitionTask(task.id, 'todo', { subPhase: 'draft' })
+        pushUndo({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          labelZh: '退回 AI 草稿',
+          labelEn: 'Return to AI Draft',
+          undo: async () => {
+            await boardApi.transitionTask(task.id, task.phase, {
+              subPhase: task.subPhase,
+              blockedReason: task.blockedReason ?? null,
+            })
+          },
+        })
+        showToast(tr(locale, 'returnToDraft'), { canUndo: true })
+        await fetchSnapshot()
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err))
+      }
+    },
+    [fetchSnapshot, locale, pushUndo, showToast],
+  )
+
+  const handleUndo = useCallback(async () => {
+    if (undoInFlightRef.current) return false
+    const stack = undoStackRef.current
+    if (stack.length === 0) return false
+    const latest = stack[stack.length - 1]
+    const nextStack = stack.slice(0, -1)
+    undoStackRef.current = nextStack
+    setUndoStack(nextStack)
+    undoInFlightRef.current = true
+    try {
+      await latest.undo()
+      await fetchSnapshot()
+      showToast(locale === 'zh' ? `已撤销：${latest.labelZh}` : `Undone: ${latest.labelEn}`)
+      return true
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err))
+      return false
+    } finally {
+      undoInFlightRef.current = false
+    }
+  }, [fetchSnapshot, locale, showToast])
 
   const handleConfirmShortcutDispatch = useCallback(
     async (task: TaskRecord) => {
@@ -1084,7 +1680,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
         }
         const res = await boardApi.dispatch(task.id, { mode: 'auto' })
         if (autoOpenSession && res.conversationId) {
-          void boardApi.jumpToConversation(res.conversationId).catch(() => {})
+          void boardApi.jumpToConversation(res.conversationId, { taskId: task.id }).catch(() => {})
         }
         showToast(
           demoMode
@@ -1106,9 +1702,32 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
     [autoOpenSession, demoMode, dispatchConfirmBusy, fetchSnapshot, locale, showToast, snapshot?.sessionDefaultPermission],
   )
 
+  const isDetailVisible = Boolean(
+    selectedTask && (viewMode !== 'focus' || containerWidth >= 820 || userDrilledIn || detailDirty),
+  )
+
   useEffect(() => {
     if (typeof window === 'undefined') return
+    const hasOpenOverlay = () => {
+      if (showNewModal || showFilterPopover || showThemeStudio || showHelpPopover || dispatchConfirmTaskId) {
+        return true
+      }
+      if (typeof document !== 'undefined') {
+        return Boolean(
+          document.querySelector(
+            '[data-testid="ref-preview-modal"], [role="listbox"], .popover-menu-list, .dt-popover-panel, .snooze-menu',
+          ),
+        )
+      }
+      return false
+    }
+
     const onReviewKeyDown = (e: KeyboardEvent) => {
+      if (showHelpPopover && e.key === 'Escape') {
+        e.preventDefault()
+        setShowHelpPopover(false)
+        return
+      }
       if (dispatchConfirmTaskId) {
         if (e.key === 'Escape') {
           e.preventDefault()
@@ -1128,11 +1747,39 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
         return
       }
 
-      if (!selectedTask) return
-      if (showNewModal || showFilterPopover) return
-      if (typeof document !== 'undefined' && document.querySelector('[data-testid="ref-preview-modal"]')) {
+      if (isUndoChord(e, typeof document !== 'undefined' ? document : undefined)) {
+        if (hasOpenOverlay()) return
+        if (undoStackRef.current.length > 0) {
+          e.preventDefault()
+          void handleUndo()
+          return
+        }
+        if (
+          isDetailVisible &&
+          selectedTask &&
+          selectedTask.phase === 'todo' &&
+          selectedTask.subPhase === 'ready' &&
+          selectedTask.createdBy === 'ai' &&
+          !hasOpenExecution(selectedTask)
+        ) {
+          e.preventDefault()
+          void handleReturnToDraft(selectedTask)
+        }
         return
       }
+
+      if (
+        e.key === '?' &&
+        !shouldIgnoreBoardShortcut(e, typeof document !== 'undefined' ? document : undefined) &&
+        !showNewModal
+      ) {
+        e.preventDefault()
+        setShowHelpPopover((v) => !v)
+        return
+      }
+
+      if (!isDetailVisible || !selectedTask) return
+      if (hasOpenOverlay()) return
       if (shouldIgnoreBoardShortcut(e, typeof document !== 'undefined' ? document : undefined)) {
         return
       }
@@ -1140,6 +1787,22 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
       const action = resolveReviewShortcut(e.key)
       if (!action) return
       e.preventDefault()
+
+      if (action === 'undo') {
+        if (undoStackRef.current.length > 0) {
+          void handleUndo()
+        } else if (
+          selectedTask.phase === 'todo' &&
+          selectedTask.subPhase === 'ready' &&
+          selectedTask.createdBy === 'ai' &&
+          !hasOpenExecution(selectedTask)
+        ) {
+          void handleReturnToDraft(selectedTask)
+        } else {
+          showToast(locale === 'zh' ? '暂无可撤销操作' : 'Nothing to undo')
+        }
+        return
+      }
 
       if (action === 'approve_draft') {
         if (selectedTask.archivedAt === undefined && selectedTask.phase === 'todo' && selectedTask.subPhase === 'draft') {
@@ -1197,12 +1860,17 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
     dispatchConfirmTaskId,
     handleApproveDraftToReady,
     handleConfirmShortcutDispatch,
+    handleReturnToDraft,
     handleSnoozeTask,
     handleTogglePin,
+    handleUndo,
+    isDetailVisible,
     locale,
     selectedTask,
     showFilterPopover,
+    showHelpPopover,
     showNewModal,
+    showThemeStudio,
     showToast,
   ])
 
@@ -1212,6 +1880,15 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
       const nextSub =
         task.subPhase === 'backlog' ? 'ready' : task.subPhase === 'draft' ? 'ready' : 'backlog'
       await boardApi.transitionTask(task.id, 'todo', { subPhase: nextSub })
+      pushUndo({
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        labelZh: '切换状态',
+        labelEn: 'Switch sub-phase',
+        undo: async () => {
+          await boardApi.transitionTask(task.id, 'todo', { subPhase: task.subPhase })
+        },
+      })
+      showToast(nextSub === 'ready' ? 'Ready' : 'Backlog', { canUndo: true })
       await fetchSnapshot()
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err))
@@ -1256,7 +1933,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
             : 'AI session started',
       )
       if (autoOpenSession && res.conversationId) {
-        void boardApi.jumpToConversation(res.conversationId).catch(() => {})
+        void boardApi.jumpToConversation(res.conversationId, { taskId }).catch(() => {})
       }
       await fetchSnapshot()
     } catch (err) {
@@ -1278,7 +1955,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
             : 'Permission confirmed & AI started',
       )
       if (autoOpenSession && res.conversationId) {
-        void boardApi.jumpToConversation(res.conversationId).catch(() => {})
+        void boardApi.jumpToConversation(res.conversationId, { taskId }).catch(() => {})
       }
       await fetchSnapshot()
     } catch (err) {
@@ -1399,7 +2076,18 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
 
   const handleOpenFullScreen = () => {
     if (typeof window === 'undefined') return
-    const url = window.location.href
+    const base = standaloneUrl || window.location.origin
+    const url = standaloneUrl
+      ? `${base.replace(/\/$/, '')}/?surface=standalone`
+      : (() => {
+          try {
+            const parsed = new URL(window.location.href)
+            parsed.searchParams.set('surface', 'standalone')
+            return parsed.toString()
+          } catch {
+            return window.location.href
+          }
+        })()
     let win: Window | null = null
     try {
       win = window.open(url, '_blank', 'noopener,noreferrer')
@@ -1412,7 +2100,48 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
     }
   }
 
+  const handleDeriveFollowUp = useCallback(
+    (sourceTask: TaskRecord) => {
+      const receipt = resolveReviewReceipt(sourceTask)
+      const conclusion =
+        receipt?.fullSummary?.trim() ||
+        sourceTask.freeze?.progress?.trim() ||
+        sourceTask.nextAction?.trim() ||
+        sourceTask.description?.trim() ||
+        ''
+      const clippedConclusion = conclusion.length > 120 ? `${conclusion.slice(0, 117)}…` : conclusion
+      const originSummary = clippedConclusion
+        ? locale === 'zh'
+          ? `承接「${sourceTask.title}」：${clippedConclusion}`
+          : `Follow-up to "${sourceTask.title}": ${clippedConclusion}`
+        : locale === 'zh'
+          ? `派生自前序任务「${sourceTask.title}」`
+          : `Derived from "${sourceTask.title}"`
+      const carriedRefs = sourceTask.refs
+        .slice(0, 6)
+        .map((r) => ({ kind: r.kind, target: r.target, ...(r.label ? { label: r.label } : {}) }))
+      setNewTaskDefaults({
+        workspaceId: sourceTask.workspaceId,
+        workspacePath: sourceTask.workspacePath,
+        trackName: sourceTask.trackName,
+        discoveredFromTaskId: sourceTask.id,
+        discoveredFromTitle: sourceTask.title,
+        originSummary,
+        description: clippedConclusion
+          ? locale === 'zh'
+            ? `承接前序结论：${clippedConclusion}`
+            : `Based on predecessor conclusion: ${clippedConclusion}`
+          : undefined,
+        refs: carriedRefs,
+      })
+      setShowNewModal(true)
+    },
+    [locale],
+  )
+
   const sessionDefaultPermission = snapshot?.sessionDefaultPermission ?? 'read-only'
+  const showThemeLabel = containerWidth >= 720
+  const activeThemeLabel = getPresetBadgeLabel(themeSelection, hostPalette, locale)
 
   return (
     <div
@@ -1421,8 +2150,8 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
       data-layout={layoutTier}
       data-ag-no-i18n="true"
     >
-      {/* Single-Row Hong-Style Header */}
-      <header className="board-header">
+      {/* Single-Row Quiet Workbench Toolbar */}
+      <header id="board-topbar" className="board-header">
         <div className="header-left">
           <span className="brand-title">{tr(locale, 'todosTitle')}</span>
           <div className="view-tabs" role="tablist" aria-label="View mode">
@@ -1499,6 +2228,58 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
             </button>
           )}
 
+          {/* Native Plugin UI-Layer Theme Studio Control */}
+          <div className="theme-studio-control" data-role="plugin-ui-theme-control">
+            <button
+              ref={themeTriggerRef}
+              type="button"
+              id="board-theme-btn"
+              data-role="board-theme-btn"
+              data-testid="board-theme-btn"
+              className={`theme-studio-trigger${showThemeStudio ? ' is-open' : ''}`}
+              title={
+                locale === 'zh'
+                  ? '切换主题配色（支持跟随 Antigravity 宿主、7 套内置浅色、12 套内置深色及三色种子自定义）'
+                  : 'Switch Theme (Follow Antigravity Host, 7 Light, 12 Dark, 3-Seed Customizer)'
+              }
+              aria-label={locale === 'zh' ? '主题配色工作台' : 'Theme Studio'}
+              onClick={() => setShowThemeStudio((v) => !v)}
+            >
+              <span className="swatch-pair" aria-hidden="true">
+                <span className="swatch-dot" style={{ background: computedTheme.seedBg }} />
+                <span className="swatch-dot" style={{ background: computedTheme.seedFg }} />
+                <span className="swatch-dot" style={{ background: computedTheme.seedAccent }} />
+              </span>
+              {showThemeLabel && <span className="theme-studio-label">{activeThemeLabel}</span>}
+              <ChevronDown size={11} style={{ color: 'var(--fg-muted, var(--agy-muted-fg))' }} />
+            </button>
+            <button
+              type="button"
+              id="board-polarity-flip"
+              data-role="board-polarity-flip"
+              data-testid="board-polarity-flip"
+              className="theme-polarity-btn"
+              title={locale === 'zh' ? '一键成对翻转浅色 / 深色主题' : 'Flip Light / Dark theme pair'}
+              aria-label={locale === 'zh' ? '切换浅色与深色' : 'Flip Light / Dark polarity'}
+              onClick={handleFlipThemePolarity}
+            >
+              {computedTheme.polarity === 'dark' ? <Sun size={13} /> : <Moon size={13} />}
+            </button>
+          </div>
+
+          {layoutTier === 'wide' && (
+            <button
+              type="button"
+              className="btn btn-xs btn-ghost"
+              data-testid="open-standalone-btn"
+              onClick={handleOpenFullScreen}
+              title={locale === 'zh' ? '常驻独立小窗打开' : 'Open standalone window'}
+            >
+              <ExternalLink size={12} />
+              <span>{locale === 'zh' ? '常驻小窗' : 'Standalone'}</span>
+            </button>
+          )}
+
           <button
             type="button"
             className={`icon-btn${showFilterPopover || hasNonSearchFilter ? ' is-active' : ''}`}
@@ -1512,6 +2293,17 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
 
           <button
             type="button"
+            className={`icon-btn${showHelpPopover ? ' is-active' : ''}`}
+            data-testid="shortcut-help-btn"
+            onClick={() => setShowHelpPopover((v) => !v)}
+            aria-label={tr(locale, 'shortcutHelpTitle')}
+            title={`${tr(locale, 'shortcutHelpTitle')} (?)`}
+          >
+            <HelpCircle size={14} />
+          </button>
+
+          <button
+            type="button"
             className="btn btn-primary"
             onClick={() => {
               setNewTaskDefaults(resolveNewTaskDefaultsFromFilter())
@@ -1519,7 +2311,9 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
             }}
           >
             <Plus size={13} />
-            <span>{layoutTier === 'narrow' ? tr(locale, 'quickTask').replace(/^\+\s*/, '') : tr(locale, 'newTask')}</span>
+            <span className="new-task-btn-label">
+              {layoutTier === 'narrow' ? tr(locale, 'quickTask').replace(/^\+\s*/, '') : tr(locale, 'newTask')}
+            </span>
           </button>
         </div>
       </header>
@@ -1559,40 +2353,41 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
 
             <div className="popover-section">
               <span className="popover-label">{tr(locale, 'workspace')}</span>
-              <select
-                className="select-field"
-                aria-label={tr(locale, 'workspace')}
+              <PopoverMenu
+                ariaLabel={tr(locale, 'workspace')}
                 value={resolvedSelectFilterValue}
-                onChange={(e) => {
-                  setWorkspaceFilter(e.target.value)
+                options={(() => {
+                  const opts: PopoverMenuOption[] = [{ value: '', label: tr(locale, 'allWorkspaces') }]
+                  if (workspaceFilter === '__unbound__') {
+                    opts.push({ value: '__unbound__', label: tr(locale, 'unboundBadge') })
+                  }
+                  for (const ws of sortedWorkspaces) {
+                    const folders = collectWorkspaceFolders(ws)
+                    const hasMulti =
+                      folders.length > 1 ||
+                      (folders.length === 1 && pathComparisonKey(folders[0]) !== pathComparisonKey(ws.rootPath))
+                    opts.push({
+                      value: ws.id,
+                      label: `${ws.pinned ? '★ ' : ''}${ws.name}`,
+                      hint: ws.rootPath || undefined,
+                    })
+                    if (hasMulti) {
+                      for (const fp of folders) {
+                        opts.push({
+                          value: `path:${fp}`,
+                          label: `↳ ${ws.name} / ${pathBasename(fp)}`,
+                          hint: fp,
+                        })
+                      }
+                    }
+                  }
+                  return opts
+                })()}
+                onChange={(val) => {
+                  setWorkspaceFilter(val)
                   setOnlyThisWorkspace(false)
                 }}
-              >
-                <option value="">{tr(locale, 'allWorkspaces')}</option>
-                {workspaceFilter === '__unbound__' && (
-                  <option value="__unbound__">{tr(locale, 'unboundBadge')}</option>
-                )}
-                {sortedWorkspaces.map((ws) => {
-                  const folders = collectWorkspaceFolders(ws)
-                  const hasMulti =
-                    folders.length > 1 ||
-                    (folders.length === 1 && pathComparisonKey(folders[0]) !== pathComparisonKey(ws.rootPath))
-                  return [
-                    <option key={ws.id} value={ws.id}>
-                      {ws.pinned ? '★ ' : ''}
-                      {ws.name}
-                      {ws.rootPath ? ` (${ws.rootPath})` : ''}
-                    </option>,
-                    ...(hasMulti
-                      ? folders.map((fp) => (
-                          <option key={`${ws.id}:path:${fp}`} value={`path:${fp}`}>
-                            {'  '}↳ {ws.name} / {pathBasename(fp)} ({fp})
-                          </option>
-                        ))
-                      : []),
-                  ]
-                })}
-              </select>
+              />
 
               <div className="row-wrap">
                 {activeWorkspacePaths.length > 0 && (
@@ -1620,7 +2415,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
             </div>
 
             {showAddWorkspace && (
-              <div className="popover-section" style={{ borderTop: '1px solid var(--agy-border)', paddingTop: 8 }}>
+              <div className="popover-section" style={{ paddingTop: 8 }}>
                 <form className="row-wrap" onSubmit={(e) => void handleRegisterWorkspace(e)}>
                   <input
                     className="input-field"
@@ -1733,7 +2528,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
             )}
 
             {knownTags.length > 0 && (
-              <div className="popover-section">
+              <div className="popover-section" data-testid="filter-tags-section">
                 <span className="popover-label">{tr(locale, 'allTags')}</span>
                 <div className="row-wrap">
                   <button
@@ -1743,7 +2538,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
                   >
                     {tr(locale, 'allTags')}
                   </button>
-                  {knownTags.map((tag) => (
+                  {visibleTagEntries.map(({ name: tag, count }) => (
                     <button
                       key={tag}
                       type="button"
@@ -1751,8 +2546,27 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
                       onClick={() => setSelectedTag((cur) => (cur === tag ? '' : tag))}
                     >
                       #{tag}
+                      <span className="tag-pill-count" aria-hidden="true">
+                        {count}
+                      </span>
                     </button>
                   ))}
+                  {(hiddenTagCount > 0 || (showAllTags && knownTags.length > TAG_COLLAPSE_LIMIT)) && (
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-pill btn-ghost"
+                      data-testid="filter-tags-expand-toggle"
+                      onClick={() => setShowAllTags((v) => !v)}
+                    >
+                      {showAllTags
+                        ? locale === 'zh'
+                          ? '收起'
+                          : 'Less'
+                        : locale === 'zh'
+                          ? `+${hiddenTagCount} 更多`
+                          : `+${hiddenTagCount} more`}
+                    </button>
+                  )}
                 </div>
               </div>
             )}
@@ -1766,6 +2580,13 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
                   onClick={() => setListGroupBy('workspace')}
                 >
                   {tr(locale, 'groupByWorkspace')}
+                </button>
+                <button
+                  type="button"
+                  className={`btn btn-xs${listGroupBy === 'track' ? ' is-active' : ''}`}
+                  onClick={() => setListGroupBy('track')}
+                >
+                  {tr(locale, 'groupByTrack')}
                 </button>
                 <button
                   type="button"
@@ -1796,7 +2617,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
               <div className="popover-grid-3" role="group" aria-label={tr(locale, 'themeLabel')}>
                 <button
                   type="button"
-                  className={`btn btn-xs${themePref === 'system' ? ' is-active' : ''}`}
+                  className={`btn btn-xs${themeSelection === 'agy' ? ' is-active' : ''}`}
                   onClick={() => selectTheme('system')}
                 >
                   <Monitor size={11} />
@@ -1804,7 +2625,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
                 </button>
                 <button
                   type="button"
-                  className={`btn btn-xs${themePref === 'light' ? ' is-active' : ''}`}
+                  className={`btn btn-xs${themeSelection !== 'agy' && computedTheme.polarity === 'light' ? ' is-active' : ''}`}
                   onClick={() => selectTheme('light')}
                 >
                   <Sun size={11} />
@@ -1812,7 +2633,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
                 </button>
                 <button
                   type="button"
-                  className={`btn btn-xs${themePref === 'dark' ? ' is-active' : ''}`}
+                  className={`btn btn-xs${themeSelection !== 'agy' && computedTheme.polarity === 'dark' ? ' is-active' : ''}`}
                   onClick={() => selectTheme('dark')}
                 >
                   <Moon size={11} />
@@ -1821,7 +2642,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
               </div>
             </div>
 
-            <div className="popover-section" style={{ borderTop: '1px solid var(--agy-border)', paddingTop: 10 }}>
+            <div className="popover-section" style={{ paddingTop: 8 }}>
               <div className="popover-grid-2">
                 <button
                   type="button"
@@ -1850,6 +2671,15 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
                   <Zap size={11} />
                   <span>{tr(locale, 'autoOpenSession')}</span>
                 </button>
+                <button
+                  type="button"
+                  className={`btn btn-xs${followConversation ? ' is-active' : ''}`}
+                  data-testid="toggle-follow-conversation"
+                  onClick={toggleFollowConversation}
+                >
+                  <Link2 size={11} />
+                  <span>{tr(locale, 'followConversation')}</span>
+                </button>
                 <button type="button" className="btn btn-xs" onClick={toggleLocale}>
                   <Languages size={11} />
                   <span>{locale === 'en' ? '中文' : 'English'}</span>
@@ -1870,7 +2700,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
               </div>
             </div>
 
-            <div className="popover-section" style={{ borderTop: '1px solid var(--agy-border)', paddingTop: 10 }}>
+            <div className="popover-section" style={{ paddingTop: 8 }}>
               <span className="popover-label">
                 {locale === 'zh' ? '会话侧栏治理 (agy 2.35+)' : 'Sidebar Governance (agy 2.35+)'}
               </span>
@@ -1937,7 +2767,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
               </div>
             </div>
 
-            <div className="popover-section" style={{ borderTop: '1px solid var(--agy-border)', paddingTop: 10 }}>
+            <div className="popover-section" style={{ paddingTop: 8 }}>
               <button
                 type="button"
                 className={`demo-sandbox-toggle-btn${demoMode ? ' is-active' : ''}`}
@@ -2029,7 +2859,8 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
               className="btn btn-xs btn-pill is-active"
               onClick={() => setOnlyScheduled(false)}
             >
-              <span>⏰ {tr(locale, 'onlyScheduled')}</span>
+              <Clock size={10} aria-hidden="true" />
+              <span>{tr(locale, 'onlyScheduled')}</span>
               <X size={10} />
             </button>
           )}
@@ -2059,12 +2890,44 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
         </div>
       )}
 
+      {primaryConversationTask && !demoMode && (selectedTaskId !== primaryConversationTask.id || (viewMode === 'focus' && containerWidth < 820 && !(userDrilledIn || detailDirty))) && (
+        <div className="current-session-bar" data-testid="current-session-bar">
+          <div className="current-session-bar-main">
+            <span className="current-session-pill">
+              <Link2 size={10} />
+              <span>{tr(locale, 'currentSessionBarLabel')}</span>
+            </span>
+            <StatusGlyph
+              phase={primaryConversationTask.phase}
+              subPhase={primaryConversationTask.subPhase}
+              size={13}
+            />
+            <span className="current-session-bar-title" title={primaryConversationTask.title}>
+              {primaryConversationTask.title}
+            </span>
+          </div>
+          <div className="current-session-bar-actions">
+            {conversationMatches.length > 1 && (
+              <span className="badge tabular-nums">+{conversationMatches.length - 1}</span>
+            )}
+            <button
+              type="button"
+              className="btn btn-xs btn-primary"
+              data-testid="open-current-session-task-btn"
+              onClick={() => openTaskDetail(primaryConversationTask.id)}
+            >
+              {tr(locale, 'openCurrentTask')}
+            </button>
+          </div>
+        </div>
+      )}
+
       <ScheduleAlertBanner
         locale={locale}
         now={now}
         dueReminders={dueReminderTasks}
         missedSchedules={missedScheduleTasks}
-        onOpenTask={setSelectedTaskId}
+        onOpenTask={openTaskDetail}
         onStartSession={(t) => void handleAlertStartSession(t)}
         onSnoozeReminder={(t) => void handleSnoozeReminder(t)}
         onAckReminder={(t) => void handleAckReminder(t)}
@@ -2078,15 +2941,22 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
         </div>
       )}
 
-      <main className={`board-main${viewMode === 'list' ? ' is-list-mode' : ''}`}>
-        {viewMode === 'focus' && (
+      <main
+        className={`board-main${viewMode === 'list' ? ' is-list-mode' : ''}${
+          viewMode === 'kanban' && selectedTask && containerWidth >= 1160 && kanbanDetailPinned
+            ? ' is-split'
+            : ''
+        }${viewMode === 'focus' && selectedTask && containerWidth < 820 && (userDrilledIn || detailDirty) ? ' is-drill-mode' : ''}`}
+      >
+        {viewMode === 'focus' && !(selectedTask && containerWidth < 820 && (userDrilledIn || detailDirty)) && (
           <FocusView
             tasks={filteredTasks}
             locale={locale}
             sessionDefaultPermission={sessionDefaultPermission}
             now={now}
             showWorkspaceTag
-            onOpenTask={setSelectedTaskId}
+            currentConversationTaskIds={currentConversationTaskIds}
+            onOpenTask={openTaskDetail}
             onFilterWorkspace={(key) => {
               const normalized = normalizeCardWorkspaceFilter(key)
               setOnlyThisWorkspace(false)
@@ -2097,62 +2967,139 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
             onTogglePin={(id, pin) => void handleTogglePin(id, pin)}
             onSnoozeTask={(id, until) => void handleSnoozeTask(id, until)}
             onJump={(cid, opts) => void handleJump(cid, opts)}
+            onJumpTask={(taskId, cid, opts) => void handleJump(cid, { ...opts, taskId })}
             onConfirmPermission={(id) => void handleConfirmPermission(id)}
             onApproveAndClose={(id) => void handleApproveAndClose(id)}
             onApproveDraft={(t) => void handleApproveDraftToReady(t)}
             onAcceptScheduleCycle={(id) => void handleAcceptScheduleCycle(id)}
+            onReorderTodo={(ids) => void handleReorderPhase('todo', ids)}
           />
         )}
 
+        {viewMode === 'focus' && selectedTask && containerWidth < 820 && (userDrilledIn || detailDirty) && (
+          <div className="single-drill-pane">
+            <TaskDetailView
+              key={selectedTask.id}
+              task={selectedTask}
+              allTasks={allTasks}
+              locale={locale}
+              workspaces={sortedWorkspaces}
+              recentConversations={snapshot?.recentConversations ?? []}
+              sessionDefaultPermission={sessionDefaultPermission}
+              autoOpenSession={autoOpenSession}
+              defaultTimeZone={snapshot?.timeZone}
+              isCurrentConversation={currentConversationTaskIds.has(selectedTask.id)}
+              variant="inline"
+              showBackButton
+              backLabel={locale === 'zh' ? '返回焦点' : 'Back to Focus'}
+              onSelectTaskId={openTaskDetail}
+              onDeriveFollowUp={handleDeriveFollowUp}
+              onPushUndo={pushUndo}
+              onDirtyChange={setDetailDirty}
+              onClose={closeTaskDetail}
+              onTaskUpdated={fetchSnapshot}
+              onToast={showToast}
+            />
+          </div>
+        )}
+
         {viewMode === 'kanban' && (
-          <KanbanView
-            tasks={filteredTasks}
-            locale={locale}
-            layoutTier={layoutTier}
-            sessionDefaultPermission={sessionDefaultPermission}
-            maxConcurrentLaunches={snapshot?.maxConcurrentLaunches ?? 3}
-            now={now}
-            showWorkspaceTag
-            onOpenTask={setSelectedTaskId}
-            onFilterWorkspace={(key) => {
-              const normalized = normalizeCardWorkspaceFilter(key)
-              setOnlyThisWorkspace(false)
-              setWorkspaceFilter((cur) => (normalizeCardWorkspaceFilter(cur) === normalized ? '' : normalized))
-            }}
-            onToggleManualComplete={(t) => void handleToggleManualComplete(t)}
-            onJump={(cid, opts) => void handleJump(cid, opts)}
-            onConfirmPermission={(id) => void handleConfirmPermission(id)}
-            onApproveAndClose={(id) => void handleApproveAndClose(id)}
-            onApproveDraft={(t) => void handleApproveDraftToReady(t)}
-            onAcceptScheduleCycle={(id) => void handleAcceptScheduleCycle(id)}
-            onMovePhase={(id, phase, order) => void handleMovePhase(id, phase, order)}
-            onReorderPhase={(phase, ids) => void handleReorderPhase(phase, ids)}
-            onDispatchTask={handleKanbanDispatch}
-            onConfirmAndDispatch={handleKanbanConfirmAndDispatch}
-            onSwitchToList={(nextGroupBy) => {
-              if (nextGroupBy) setListGroupBy(nextGroupBy)
-              setViewMode('list')
-            }}
-          />
+          <div
+            className={
+              selectedTask && containerWidth >= 1160 && kanbanDetailPinned ? 'board-split-main' : undefined
+            }
+          >
+            <KanbanView
+              tasks={filteredTasks}
+              workspaces={sortedWorkspaces}
+              activeWorkspacePaths={
+                demoMode ? snapshot?.activeWorkspacePaths ?? [] : activeWorkspacePaths
+              }
+              selectedTaskId={selectedTaskId}
+              locale={locale}
+              layoutTier={layoutTier}
+              sessionDefaultPermission={sessionDefaultPermission}
+              maxConcurrentLaunches={snapshot?.maxConcurrentLaunches ?? 3}
+              now={now}
+              showWorkspaceTag
+              currentConversationTaskIds={currentConversationTaskIds}
+              onOpenTask={openTaskDetail}
+              onFilterWorkspace={(key) => {
+                const normalized = normalizeCardWorkspaceFilter(key)
+                setOnlyThisWorkspace(false)
+                setWorkspaceFilter((cur) => (normalizeCardWorkspaceFilter(cur) === normalized ? '' : normalized))
+              }}
+              onToggleManualComplete={(t) => void handleToggleManualComplete(t)}
+              onJump={(cid, opts) => void handleJump(cid, opts)}
+              onJumpTask={(taskId, cid, opts) => void handleJump(cid, { ...opts, taskId })}
+              onConfirmPermission={(id) => void handleConfirmPermission(id)}
+              onApproveAndClose={(id) => void handleApproveAndClose(id)}
+              onApproveDraft={(t) => void handleApproveDraftToReady(t)}
+              onAcceptScheduleCycle={(id) => void handleAcceptScheduleCycle(id)}
+              onMovePhase={(id, phase, order) => void handleMovePhase(id, phase, order)}
+              onReorderPhase={(phase, ids) => void handleReorderPhase(phase, ids)}
+              onDispatchTask={handleKanbanDispatch}
+              onConfirmAndDispatch={handleKanbanConfirmAndDispatch}
+              onSwitchToList={(nextGroupBy) => {
+                if (nextGroupBy) setListGroupBy(nextGroupBy)
+                setViewMode('list')
+              }}
+            />
+          </div>
+        )}
+
+        {viewMode === 'kanban' && selectedTask && containerWidth >= 1160 && kanbanDetailPinned && (
+          <aside className="board-split-right">
+            <TaskDetailView
+              key={selectedTask.id}
+              task={selectedTask}
+              allTasks={allTasks}
+              locale={locale}
+              workspaces={sortedWorkspaces}
+              recentConversations={snapshot?.recentConversations ?? []}
+              sessionDefaultPermission={sessionDefaultPermission}
+              autoOpenSession={autoOpenSession}
+              defaultTimeZone={snapshot?.timeZone}
+              isCurrentConversation={currentConversationTaskIds.has(selectedTask.id)}
+              variant="inline"
+              showBackButton
+              backLabel={locale === 'zh' ? '返回看板' : 'Back to Kanban'}
+              showKanbanPin
+              kanbanDetailPinned
+              onToggleKanbanPin={() => setKanbanDetailPinned(false)}
+              onSelectTaskId={openTaskDetail}
+              onDeriveFollowUp={handleDeriveFollowUp}
+              onPushUndo={pushUndo}
+              onDirtyChange={setDetailDirty}
+              onClose={closeTaskDetail}
+              onTaskUpdated={fetchSnapshot}
+              onToast={showToast}
+            />
+          </aside>
         )}
 
         {viewMode === 'list' && (
           <ListView
             tasks={filteredTasks}
+            allTasks={allTasks}
             workspaces={sortedWorkspaces}
             recentConversations={snapshot?.recentConversations ?? []}
             activeWorkspacePaths={activeWorkspacePaths}
             hasActiveFilter={Boolean(search.trim() || selectedTag || workspaceFilter || onlyThisWorkspace || showArchived || onlyScheduled)}
+            showArchived={showArchived}
             locale={locale}
             now={now}
             groupBy={listGroupBy}
             isNarrow={containerWidth < 740}
             selectedTask={selectedTask}
+            currentConversationTaskIds={currentConversationTaskIds}
             sessionDefaultPermission={sessionDefaultPermission}
             autoOpenSession={autoOpenSession}
             defaultTimeZone={snapshot?.timeZone}
             onChangeGroupBy={setListGroupBy}
-            onSelectTask={setSelectedTaskId}
+            onSelectTask={(id) => (id ? openTaskDetail(id) : closeTaskDetail())}
+            onDeriveFollowUp={handleDeriveFollowUp}
+            onDirtyChange={setDetailDirty}
             onCreateInWorkspace={(wsPath, wsId, conv?: DiscoveredConversation) => {
               setNewTaskDefaults({
                 workspacePath: wsPath,
@@ -2165,6 +3112,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
             onToggleManualComplete={(t) => void handleToggleManualComplete(t)}
             onTogglePin={(id, pin) => void handleTogglePin(id, pin)}
             onToggleTodoSubPhase={(t) => void handleToggleTodoSubPhase(t)}
+            onPushUndo={pushUndo}
             onTaskUpdated={fetchSnapshot}
             onToast={showToast}
           />
@@ -2179,6 +3127,12 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
           defaultWorkspaceId={newTaskDefaults.workspaceId}
           defaultWorkspacePath={newTaskDefaults.workspacePath}
           defaultTitle={newTaskDefaults.title}
+          defaultDescription={newTaskDefaults.description}
+          defaultTrackName={newTaskDefaults.trackName}
+          defaultDiscoveredFromTaskId={newTaskDefaults.discoveredFromTaskId}
+          defaultDiscoveredFromTitle={newTaskDefaults.discoveredFromTitle}
+          defaultOriginSummary={newTaskDefaults.originSummary}
+          defaultRefs={newTaskDefaults.refs}
           defaultConversationId={newTaskDefaults.conversationId}
           defaultPinToFocus={viewMode === 'focus'}
           onClose={() => setShowNewModal(false)}
@@ -2202,21 +3156,42 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
         />
       )}
 
-      {selectedTask && viewMode !== 'list' && (
-        <TaskDetailDrawer
-          key={selectedTask.id}
-          task={selectedTask}
-          locale={locale}
-          workspaces={sortedWorkspaces}
-          recentConversations={snapshot?.recentConversations ?? []}
-          sessionDefaultPermission={sessionDefaultPermission}
-          autoOpenSession={autoOpenSession}
-          defaultTimeZone={snapshot?.timeZone}
-          onClose={() => setSelectedTaskId(null)}
-          onTaskUpdated={fetchSnapshot}
-          onToast={showToast}
-        />
-      )}
+      {selectedTask &&
+        viewMode !== 'list' &&
+        !(viewMode === 'focus' && containerWidth < 820 && (userDrilledIn || detailDirty)) &&
+        !(viewMode === 'kanban' && containerWidth >= 1160 && kanbanDetailPinned) && (
+          <TaskDetailDrawer
+            key={selectedTask.id}
+            task={selectedTask}
+            allTasks={allTasks}
+            locale={locale}
+            workspaces={sortedWorkspaces}
+            recentConversations={snapshot?.recentConversations ?? []}
+            sessionDefaultPermission={sessionDefaultPermission}
+            autoOpenSession={autoOpenSession}
+            defaultTimeZone={snapshot?.timeZone}
+            isCurrentConversation={currentConversationTaskIds.has(selectedTask.id)}
+            onSelectTaskId={openTaskDetail}
+            onDeriveFollowUp={handleDeriveFollowUp}
+            onPushUndo={pushUndo}
+            onDirtyChange={setDetailDirty}
+            backLabel={
+              viewMode === 'kanban'
+                ? locale === 'zh'
+                  ? '返回看板'
+                  : 'Back to Kanban'
+                : locale === 'zh'
+                  ? '返回焦点'
+                  : 'Back to Focus'
+            }
+            showKanbanPin={viewMode === 'kanban' && containerWidth >= 1160}
+            kanbanDetailPinned={kanbanDetailPinned}
+            onToggleKanbanPin={() => setKanbanDetailPinned((v) => !v)}
+            onClose={closeTaskDetail}
+            onTaskUpdated={fetchSnapshot}
+            onToast={showToast}
+          />
+        )}
 
       {dispatchConfirmTask && (
         <div className="modal-backdrop" onClick={() => !dispatchConfirmBusy && setDispatchConfirmTaskId(null)}>
@@ -2303,7 +3278,92 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
         </div>
       )}
 
-      {toast && <div className="toast-bar">{toast}</div>}
+      {showHelpPopover && (
+        <>
+          <div className="popover-backdrop" onClick={() => setShowHelpPopover(false)} />
+          <div
+            className="shortcut-help-popover"
+            role="dialog"
+            aria-label={tr(locale, 'shortcutHelpTitle')}
+            data-testid="shortcut-help-popover"
+          >
+            <div className="popover-head">
+              <span>{tr(locale, 'shortcutHelpTitle')}</span>
+              <button
+                type="button"
+                className="btn btn-xs btn-ghost"
+                onClick={() => setShowHelpPopover(false)}
+                aria-label={tr(locale, 'close')}
+              >
+                <X size={13} />
+              </button>
+            </div>
+            <div className="shortcut-help-row">
+              <span>{tr(locale, 'shortcutSelect')}</span>
+              <kbd className="help-kbd">↑ / ↓</kbd>
+            </div>
+            <div className="shortcut-help-row">
+              <span>{tr(locale, 'shortcutApproveReady')}</span>
+              <kbd className="help-kbd">A</kbd>
+            </div>
+            <div className="shortcut-help-row">
+              <span>{tr(locale, 'shortcutToggleFocus')}</span>
+              <kbd className="help-kbd">F</kbd>
+            </div>
+            <div className="shortcut-help-row">
+              <span>{tr(locale, 'shortcutSnooze')}</span>
+              <kbd className="help-kbd">S</kbd>
+            </div>
+            <div className="shortcut-help-row">
+              <span>{tr(locale, 'shortcutDispatch')}</span>
+              <kbd className="help-kbd">D</kbd>
+            </div>
+            <div className="shortcut-help-row">
+              <span>{tr(locale, 'shortcutUndo')}</span>
+              <kbd className="help-kbd">Z / ⌘Z</kbd>
+            </div>
+            <div className="shortcut-help-row">
+              <span>{tr(locale, 'close')}</span>
+              <kbd className="help-kbd">Esc</kbd>
+            </div>
+          </div>
+        </>
+      )}
+
+      <ThemeStudioPopover
+        open={showThemeStudio}
+        anchorEl={themeTriggerRef.current}
+        locale={locale}
+        selection={themeSelection}
+        contrast={contrastMode}
+        hostPalette={hostPalette}
+        seedBg={computedTheme.seedBg}
+        seedFg={computedTheme.seedFg}
+        seedAccent={computedTheme.seedAccent}
+        customSeeds={customSeeds}
+        activePolarity={computedTheme.polarity}
+        onSelectTheme={selectThemeSelection}
+        onChangeContrast={handleChangeContrast}
+        onUpdateCustomSeed={handleUpdateCustomSeed}
+        onResetCustomSeeds={handleResetCustomSeeds}
+        onClose={() => setShowThemeStudio(false)}
+      />
+
+      {toast && (
+        <div className="toast-bar" data-testid="toast-bar">
+          <span>{toast.message}</span>
+          {toast.canUndo && undoStack.length > 0 && (
+            <button
+              type="button"
+              className="toast-undo-btn"
+              data-testid="toast-undo-btn"
+              onClick={() => void handleUndo()}
+            >
+              {tr(locale, 'undoAction')}
+            </button>
+          )}
+        </div>
+      )}
     </div>
   )
 }

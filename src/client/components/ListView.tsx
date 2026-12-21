@@ -2,7 +2,6 @@ import { useEffect, useMemo, useState } from 'react'
 import {
   AlertTriangle,
   Archive,
-  CheckSquare,
   ChevronDown,
   ChevronRight,
   ChevronUp,
@@ -10,6 +9,7 @@ import {
   Circle,
   Clock,
   FolderGit2,
+  Layers,
   PauseCircle,
   Plus,
   Repeat,
@@ -17,6 +17,7 @@ import {
   Trash2,
 } from 'lucide-react'
 import { requiresPermissionConfirmation } from '../../core/handover.ts'
+import { isSystemReviewBoilerplate } from '../../core/review-receipt.ts'
 import {
   hasOpenExecution,
   type BatchTaskAction,
@@ -28,9 +29,9 @@ import {
 } from '../../core/types.ts'
 import { isPathEqualOrInside, pathComparisonKey } from '../../core/workspace.ts'
 import { boardApi } from '../api.ts'
-import { formatPhaseLabel, formatPriorityLabel, tr, type Locale } from '../i18n.ts'
-import { isEditableElement } from '../shortcuts.ts'
-import { collectWorkspaceFolders, formatCreatedStamp, formatShortDue, formatWorkspaceBadge } from '../utils.ts'
+import { formatPhaseLabel, formatPhaseSubPhaseLabel, formatPriorityLabel, tr, type Locale } from '../i18n.ts'
+import { isEditableElement, type UndoActionEntry } from '../shortcuts.ts'
+import { collectWorkspaceFolders, firstLinePreview, formatCreatedStamp, formatShortDue, formatWorkspaceBadge } from '../utils.ts'
 import { ScheduleMicroBadge } from './ScheduleComposer.tsx'
 import {
   classifyScheduleBucket,
@@ -41,21 +42,25 @@ import {
   type StatusBucketKey,
 } from '../viewFilters.ts'
 import { StatusGlyph } from './StatusGlyph.tsx'
+import { PopoverMenu } from './PopoverMenu.tsx'
 import { TaskDetailView } from './TaskDetailDrawer.tsx'
 
-export type ListGroupBy = 'workspace' | 'status' | 'schedule' | 'tag'
+export type ListGroupBy = 'workspace' | 'track' | 'status' | 'schedule' | 'tag'
 
 interface ListViewProps {
   tasks: TaskRecord[]
+  allTasks?: readonly TaskRecord[]
   workspaces: WorkspaceRecord[]
   recentConversations: DiscoveredConversation[]
   activeWorkspacePaths: string[]
   hasActiveFilter: boolean
+  showArchived?: boolean
   locale: Locale
   now: number
   groupBy: ListGroupBy
   isNarrow: boolean
   selectedTask: TaskRecord | null
+  currentConversationTaskIds?: ReadonlySet<string>
   sessionDefaultPermission: TaskPermission
   autoOpenSession?: boolean
   defaultTimeZone?: string
@@ -66,11 +71,14 @@ interface ListViewProps {
     workspaceId?: string,
     conversation?: DiscoveredConversation,
   ) => void
+  onDeriveFollowUp?: (task: TaskRecord) => void
   onToggleManualComplete: (task: TaskRecord) => void
   onTogglePin?: (taskId: string, pin: boolean) => void
   onToggleTodoSubPhase?: (task: TaskRecord) => void
+  onDirtyChange?: (dirty: boolean) => void
+  onPushUndo?: (entry: UndoActionEntry) => void
   onTaskUpdated: () => Promise<void>
-  onToast: (msg: string) => void
+  onToast: (msg: string, opts?: { canUndo?: boolean }) => void
 }
 
 const STATUS_GROUPS: ReadonlyArray<{
@@ -117,13 +125,41 @@ function renderScheduleBucketIcon(key?: ScheduleBucketKey) {
 interface RenderedGroup {
   key: string
   label: string
-  kind: 'workspace' | 'status' | 'schedule' | 'tag'
+  kind: 'workspace' | 'track' | 'status' | 'schedule' | 'tag'
   phase?: TaskRecord['phase']
   subPhase?: TaskRecord['subPhase']
   scheduleKey?: ScheduleBucketKey
   workspacePath?: string
   workspaceId?: string
   items: TaskRecord[]
+}
+
+function resolveListStatusMeta(
+  task: TaskRecord,
+  locale: Locale,
+): { cls: string; label: string } | null {
+  if (task.phase === 'active') {
+    return { cls: 'is-active', label: locale === 'zh' ? '运行中' : 'Running' }
+  }
+  if (task.phase === 'needs_you') {
+    if (task.subPhase === 'review') {
+      return { cls: 'is-ok', label: formatPhaseSubPhaseLabel('needs_you', 'review', locale) }
+    }
+    if (task.subPhase === 'human_turn') {
+      return { cls: 'is-human', label: formatPhaseSubPhaseLabel('needs_you', 'human_turn', locale) }
+    }
+    if (task.subPhase === 'blocked') {
+      return { cls: 'is-danger', label: formatPhaseSubPhaseLabel('needs_you', 'blocked', locale) }
+    }
+    return { cls: 'is-warn', label: formatPhaseSubPhaseLabel('needs_you', task.subPhase, locale) }
+  }
+  if (task.phase === 'on_hold') {
+    return { cls: 'is-danger', label: formatPhaseSubPhaseLabel('on_hold', task.subPhase, locale) }
+  }
+  if (task.phase === 'closed') {
+    return { cls: 'is-closed', label: formatPhaseSubPhaseLabel('closed', task.subPhase, locale) }
+  }
+  return null
 }
 
 function formatScheduleMeta(task: TaskRecord, locale: Locale): string {
@@ -152,24 +188,30 @@ function formatScheduleMeta(task: TaskRecord, locale: Locale): string {
 
 export function ListView({
   tasks,
+  allTasks,
   workspaces,
   recentConversations,
   activeWorkspacePaths,
   hasActiveFilter,
+  showArchived = false,
   locale,
   now,
   groupBy,
   isNarrow,
   selectedTask,
+  currentConversationTaskIds,
   sessionDefaultPermission,
   autoOpenSession = false,
   defaultTimeZone,
   onChangeGroupBy,
   onSelectTask,
   onCreateInWorkspace,
+  onDeriveFollowUp,
   onToggleManualComplete,
   onTogglePin,
   onToggleTodoSubPhase,
+  onDirtyChange,
+  onPushUndo,
   onTaskUpdated,
   onToast,
 }: ListViewProps) {
@@ -177,6 +219,7 @@ export function ListView({
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({
     closed: true,
     unscheduled: true,
+    ignored: true,
   })
   const [showOtherWorkspaces, setShowOtherWorkspaces] = useState(false)
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
@@ -235,22 +278,81 @@ export function ListView({
       }))
     }
 
+    if (groupBy === 'track') {
+      const byTrack = new Map<string, TaskRecord[]>()
+      const unassigned: TaskRecord[] = []
+      const closedItems: TaskRecord[] = []
+      for (const task of sortedTasks) {
+        if (!showArchived && task.phase === 'closed') {
+          closedItems.push(task)
+          continue
+        }
+        const track = task.trackName?.trim()
+        if (!track) {
+          unassigned.push(task)
+          continue
+        }
+        const arr = byTrack.get(track) ?? []
+        arr.push(task)
+        byTrack.set(track, arr)
+      }
+      const trackGroups: RenderedGroup[] = [...byTrack.entries()]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([trackName, items]) => ({
+          key: `track:${trackName}`,
+          label: trackName,
+          kind: 'track' as const,
+          items,
+        }))
+      if (unassigned.length > 0) {
+        trackGroups.push({
+          key: '__unassigned_track__',
+          label: locale === 'zh' ? '未归入主线' : 'Unassigned Track',
+          kind: 'track' as const,
+          items: unassigned,
+        })
+      }
+      if (closedItems.length > 0) {
+        trackGroups.push({
+          key: 'closed',
+          label: locale === 'zh' ? '已收尾' : 'Completed',
+          kind: 'status' as const,
+          phase: 'closed',
+          items: closedItems,
+        })
+      }
+      return trackGroups
+    }
+
     if (groupBy === 'tag') {
       const byTag = new Map<string, TaskRecord[]>()
       const untagged: TaskRecord[] = []
+      const closedItems: TaskRecord[] = []
+      const ignoredItems: TaskRecord[] = []
       for (const task of sortedTasks) {
-        if (task.tags.length === 0) {
-          untagged.push(task)
+        if (!showArchived && task.userMarks?.ignoredAt !== undefined) {
+          ignoredItems.push(task)
           continue
         }
+        if (!showArchived && task.phase === 'closed') {
+          closedItems.push(task)
+          continue
+        }
+        let addedTag = false
         for (const tag of task.tags) {
-          const arr = byTag.get(tag.name) ?? []
+          const clean = tag.name.trim()
+          if (!clean) continue
+          const arr = byTag.get(clean) ?? []
           arr.push(task)
-          byTag.set(tag.name, arr)
+          byTag.set(clean, arr)
+          addedTag = true
+        }
+        if (!addedTag) {
+          untagged.push(task)
         }
       }
       const tagGroups: RenderedGroup[] = [...byTag.entries()]
-        .sort(([a], [b]) => a.localeCompare(b))
+        .sort(([a, itemsA], [b, itemsB]) => (itemsB.length !== itemsA.length ? itemsB.length - itemsA.length : a.localeCompare(b)))
         .map(([tagName, items]) => ({
           key: `tag:${tagName}`,
           label: `#${tagName}`,
@@ -263,6 +365,23 @@ export function ListView({
           label: tr(locale, 'untagged'),
           kind: 'tag' as const,
           items: untagged,
+        })
+      }
+      if (closedItems.length > 0) {
+        tagGroups.push({
+          key: 'closed',
+          label: locale === 'zh' ? '已收尾' : 'Completed',
+          kind: 'status' as const,
+          phase: 'closed',
+          items: closedItems,
+        })
+      }
+      if (ignoredItems.length > 0) {
+        tagGroups.push({
+          key: 'ignored',
+          label: tr(locale, 'ignoredSection'),
+          kind: 'tag' as const,
+          items: ignoredItems,
         })
       }
       return tagGroups
@@ -308,7 +427,7 @@ export function ListView({
         workspaceId: g.workspaceId,
         items: g.items,
       }))
-  }, [groupBy, locale, sortedTasks, activeWorkspacePaths])
+  }, [groupBy, locale, sortedTasks, activeWorkspacePaths, showArchived])
 
   const visibleOrderedIds = useMemo(() => {
     const out: string[] = []
@@ -430,6 +549,7 @@ export function ListView({
     const isSelected = selectedTask?.id === task.id
     const isChecked = selectedIds.has(task.id)
     const isPinned = Boolean(task.userMarks?.pinnedAt)
+    const isCurrentChat = Boolean(currentConversationTaskIds?.has(task.id))
     const needsPerm = requiresPermissionConfirmation(task, sessionDefaultPermission)
     const canToggle = !needsPerm && !hasOpenExecution(task) && task.phase !== 'active'
     const dueInfo = task.dueAt !== undefined && task.phase !== 'closed' ? formatShortDue(task.dueAt, now, locale) : null
@@ -442,13 +562,20 @@ export function ListView({
     if (createdStamp) subtitleParts.push(createdStamp.label)
     if (task.subgoalRollup.total > 0) subtitleParts.push(`${task.subgoalRollup.done}/${task.subgoalRollup.total}`)
     if (groupBy !== 'workspace' && wsBadge.label) subtitleParts.push(wsBadge.label)
-    if (groupBy !== 'status') subtitleParts.push(formatPhaseLabel(task.phase, locale))
-    if (task.blockedReason || task.nextAction) subtitleParts.push(task.blockedReason || task.nextAction || '')
+    if (groupBy !== 'status' && task.phase === 'todo' && !onToggleTodoSubPhase) {
+      subtitleParts.push(formatPhaseLabel(task.phase, locale))
+    }
+    const listStatusMeta = resolveListStatusMeta(task, locale)
+    const cleanBlocked =
+      task.blockedReason && !isSystemReviewBoilerplate(task.blockedReason) ? task.blockedReason : ''
+    const cleanNext = task.nextAction && !isSystemReviewBoilerplate(task.nextAction) ? task.nextAction : ''
+    const cleanDesc = firstLinePreview(task.description)
+    if (cleanBlocked || cleanNext || cleanDesc) subtitleParts.push(cleanBlocked || cleanNext || cleanDesc)
 
     return (
       <div
         key={`${keyPrefix}${task.id}`}
-        className={`list-row${isSelected ? ' is-selected' : ''}${isChecked ? ' is-checked' : ''}`}
+        className={`list-row${isSelected ? ' is-selected' : ''}${isChecked ? ' is-checked' : ''}${isCurrentChat ? ' is-current-session' : ''}`}
         onClick={() => onSelectTask(task.id)}
         data-testid={`task-card-${task.id}`}
       >
@@ -476,17 +603,64 @@ export function ListView({
           </button>
 
           <div className="list-row-text">
-            <div className="list-row-title">{task.title}</div>
+            <div className="list-row-title row-wrap" style={{ gap: 6 }}>
+              <span>{task.title}</span>
+              {isCurrentChat && (
+                <span className="current-session-pill" data-testid={`current-session-pill-${task.id}`}>
+                  {tr(locale, 'currentSessionBadge')}
+                </span>
+              )}
+            </div>
             {(subtitleParts.length > 0 || task.schedule || task.reminderAt !== undefined) && (
-              <div className="list-row-meta row-wrap" style={{ gap: 6 }}>
+              <div className="list-row-meta">
                 <ScheduleMicroBadge task={task} locale={locale} now={now} />
-                {subtitleParts.length > 0 && <span>{subtitleParts.join(' · ')}</span>}
+                {subtitleParts.length > 0 && (
+                  <span className="subtitle-ellipsis" title={subtitleParts.join(' · ')}>
+                    {subtitleParts.join(' · ')}
+                  </span>
+                )}
               </div>
             )}
           </div>
         </div>
 
         <div className="list-row-actions" onClick={(e) => e.stopPropagation()}>
+          {groupBy === 'schedule' && task.schedule && (
+            <button
+              type="button"
+              role="switch"
+              aria-checked={task.schedule.enabled}
+              aria-label={
+                locale === 'zh'
+                  ? task.schedule.enabled
+                    ? '暂停定时调度'
+                    : '启用定时调度'
+                  : task.schedule.enabled
+                    ? 'Pause schedule'
+                    : 'Enable schedule'
+              }
+              className={`list-schedule-switch${task.schedule.enabled ? ' is-on' : ''}`}
+              onClick={() => {
+                void boardApi
+                  .setSchedule(task.id, {
+                    ...task.schedule!,
+                    enabled: !task.schedule!.enabled,
+                  })
+                  .then(() => onTaskUpdated())
+                  .catch((err: unknown) => onToast(err instanceof Error ? err.message : String(err)))
+              }}
+            >
+              <span className="list-schedule-knob" />
+            </button>
+          )}
+          {listStatusMeta && (
+            <span
+              className={`list-status-pill ${listStatusMeta.cls}`}
+              data-testid={`list-status-pill-${task.id}`}
+            >
+              {listStatusMeta.label}
+            </span>
+          )}
           {task.phase === 'todo' && onToggleTodoSubPhase && (
             <button
               type="button"
@@ -505,7 +679,13 @@ export function ListView({
               }
               data-testid={`toggle-subphase-${task.id}`}
             >
-              {task.subPhase === 'backlog' ? 'Backlog' : task.subPhase === 'draft' ? tr(locale, 'draftBadge') : 'Ready'}
+              {task.subPhase === 'backlog'
+                ? 'Backlog'
+                : task.subPhase === 'draft'
+                  ? tr(locale, 'draftBadge')
+                  : locale === 'zh'
+                    ? '就绪'
+                    : 'Ready'}
             </button>
           )}
           {onTogglePin && (
@@ -542,14 +722,21 @@ export function ListView({
           <TaskDetailView
             key={selectedTask.id}
             task={selectedTask}
+            allTasks={allTasks ?? tasks}
             locale={locale}
             workspaces={workspaces}
             recentConversations={recentConversations}
             sessionDefaultPermission={sessionDefaultPermission}
             autoOpenSession={autoOpenSession}
             defaultTimeZone={defaultTimeZone}
+            isCurrentConversation={Boolean(currentConversationTaskIds?.has(selectedTask.id))}
             variant="inline"
             showBackButton
+            backLabel={locale === 'zh' ? '返回列表' : 'Back to List'}
+            onSelectTaskId={(id) => onSelectTask(id)}
+            onDeriveFollowUp={onDeriveFollowUp}
+            onDirtyChange={onDirtyChange}
+            onPushUndo={onPushUndo}
             onClose={() => onSelectTask(null)}
             onTaskUpdated={onTaskUpdated}
             onToast={onToast}
@@ -560,7 +747,10 @@ export function ListView({
   }
 
   return (
-    <div className={`list-master-detail${isNarrow ? ' is-narrow' : ''}`} data-testid="list-view">
+    <div
+      className={`list-master-detail${isNarrow ? ' is-narrow' : ''}${!isNarrow && !selectedTask ? ' has-no-selection' : ''}`}
+      data-testid="list-view"
+    >
       <div
         className="list-master-pane"
         tabIndex={0}
@@ -572,18 +762,19 @@ export function ListView({
             <span className="text-muted tabular-nums" style={{ fontSize: 11.5 }}>
               {tasks.length} {locale === 'zh' ? '条待办' : 'todos'}
             </span>
-            <select
-              className="list-sort-select"
-              aria-label={locale === 'zh' ? '排序方式' : 'Sort by'}
+            <PopoverMenu
+              compact
+              testId="list-sort-select"
+              ariaLabel={locale === 'zh' ? '排序方式' : 'Sort by'}
               value={sortBy}
-              onChange={(e) => setSortBy(e.target.value as ListSortBy)}
-              data-testid="list-sort-select"
-            >
-              <option value="updated">{tr(locale, 'sortUpdated')}</option>
-              <option value="due">{tr(locale, 'sortDue')}</option>
-              <option value="priority">{tr(locale, 'sortPriority')}</option>
-              <option value="created">{tr(locale, 'sortCreated')}</option>
-            </select>
+              options={[
+                { value: 'updated', label: tr(locale, 'sortUpdated') },
+                { value: 'due', label: tr(locale, 'sortDue') },
+                { value: 'priority', label: tr(locale, 'sortPriority') },
+                { value: 'created', label: tr(locale, 'sortCreated') },
+              ]}
+              onChange={(val) => setSortBy(val as ListSortBy)}
+            />
           </div>
           <div className="list-group-switch">
             <button
@@ -592,6 +783,13 @@ export function ListView({
               onClick={() => onChangeGroupBy('workspace')}
             >
               {tr(locale, 'groupByWorkspace')}
+            </button>
+            <button
+              type="button"
+              className={`list-switch-btn${groupBy === 'track' ? ' is-active' : ''}`}
+              onClick={() => onChangeGroupBy('track')}
+            >
+              {tr(locale, 'groupByTrack')}
             </button>
             <button
               type="button"
@@ -615,28 +813,6 @@ export function ListView({
               {tr(locale, 'groupByTag')}
             </button>
           </div>
-          <div className="shortcut-hint-bar list-shortcut-bar" data-testid="list-shortcut-hints">
-            <span className="shortcut-hint-item">
-              <kbd className="shortcut-kbd">↑↓</kbd>
-              <span>{tr(locale, 'shortcutSelect')}</span>
-            </span>
-            <span className="shortcut-hint-item">
-              <kbd className="shortcut-kbd">A</kbd>
-              <span>{tr(locale, 'shortcutApproveReady')}</span>
-            </span>
-            <span className="shortcut-hint-item">
-              <kbd className="shortcut-kbd">F</kbd>
-              <span>{tr(locale, 'shortcutToggleFocus')}</span>
-            </span>
-            <span className="shortcut-hint-item">
-              <kbd className="shortcut-kbd">S</kbd>
-              <span>{tr(locale, 'shortcutSnooze')}</span>
-            </span>
-            <span className="shortcut-hint-item">
-              <kbd className="shortcut-kbd">D</kbd>
-              <span>{tr(locale, 'shortcutDispatch')}</span>
-            </span>
-          </div>
         </div>
 
         <div className="list-groups-scroll">
@@ -654,10 +830,13 @@ export function ListView({
                   style={{ cursor: 'pointer' }}
                   onClick={() => toggleGroup(group.key)}
                 >
-                  <span className="row-wrap" style={{ minWidth: 0, flex: 1 }}>
+                  <span className="list-group-title-wrap">
                     {isCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
                     {group.kind === 'workspace' && (
                       <FolderGit2 size={12} style={{ color: 'var(--agy-muted-fg)' }} />
+                    )}
+                    {group.kind === 'track' && (
+                      <Layers size={12} style={{ color: 'var(--agy-muted-fg)' }} />
                     )}
                     {group.kind === 'status' && group.phase && (
                       <StatusGlyph
@@ -802,13 +981,17 @@ export function ListView({
               >
                 {locale === 'zh' ? '设 Backlog' : 'Set Backlog'}
               </button>
-              <select
-                className="list-batch-select"
-                aria-label={locale === 'zh' ? '批量工作区' : 'Batch workspace'}
+              <PopoverMenu
+                compact
+                ariaLabel={locale === 'zh' ? '批量工作区' : 'Batch workspace'}
                 value={batchWsVal}
                 disabled={batchBusy}
-                onChange={(e) => {
-                  const val = e.target.value
+                options={[
+                  { value: '', label: locale === 'zh' ? '工作区 ▾' : 'Workspace ▾' },
+                  { value: '__unbound__', label: tr(locale, 'unboundBadge') },
+                  ...workspaces.map((ws) => ({ value: ws.id, label: ws.name })),
+                ]}
+                onChange={(val) => {
                   setBatchWsVal('')
                   if (!val) return
                   if (val === '__unbound__') {
@@ -821,34 +1004,25 @@ export function ListView({
                     })
                   }
                 }}
-              >
-                <option value="">{locale === 'zh' ? '工作区 ▾' : 'Workspace ▾'}</option>
-                <option value="__unbound__">{tr(locale, 'unboundBadge')}</option>
-                {workspaces.map((ws) => (
-                  <option key={ws.id} value={ws.id}>
-                    {ws.name}
-                  </option>
-                ))}
-              </select>
-              <select
-                className="list-batch-select"
-                aria-label={locale === 'zh' ? '批量优先级' : 'Batch priority'}
+              />
+              <PopoverMenu
+                compact
+                ariaLabel={locale === 'zh' ? '批量优先级' : 'Batch priority'}
                 value={batchPrioVal}
                 disabled={batchBusy}
-                onChange={(e) => {
-                  const val = e.target.value as TaskPriority | ''
+                options={[
+                  { value: '', label: locale === 'zh' ? '优先级 ▾' : 'Priority ▾' },
+                  ...(['urgent', 'high', 'normal', 'low'] as const).map((p) => ({
+                    value: p,
+                    label: formatPriorityLabel(p, locale),
+                  })),
+                ]}
+                onChange={(val) => {
                   setBatchPrioVal('')
                   if (!val) return
-                  void runBatch('set_priority', { priority: val })
+                  void runBatch('set_priority', { priority: val as TaskPriority })
                 }}
-              >
-                <option value="">{locale === 'zh' ? '优先级 ▾' : 'Priority ▾'}</option>
-                {(['urgent', 'high', 'normal', 'low'] as const).map((p) => (
-                  <option key={p} value={p}>
-                    {formatPriorityLabel(p, locale)}
-                  </option>
-                ))}
-              </select>
+              />
               <button
                 type="button"
                 className="btn btn-xs"
@@ -884,28 +1058,33 @@ export function ListView({
         )}
       </div>
 
-      {/* Right Master-Detail Pane on Wide / Medium */}
+      {/* Right Master-Detail Pane on Wide / Medium (hidden cleanly via CSS when no task selected) */}
       {!isNarrow && (
         <div className="list-detail-pane">
           {selectedTask ? (
             <TaskDetailView
               key={selectedTask.id}
               task={selectedTask}
+              allTasks={allTasks ?? tasks}
               locale={locale}
               workspaces={workspaces}
               recentConversations={recentConversations}
               sessionDefaultPermission={sessionDefaultPermission}
               autoOpenSession={autoOpenSession}
               defaultTimeZone={defaultTimeZone}
+              isCurrentConversation={Boolean(currentConversationTaskIds?.has(selectedTask.id))}
               variant="inline"
               showBackButton={false}
+              onSelectTaskId={(id) => onSelectTask(id)}
+              onDeriveFollowUp={onDeriveFollowUp}
+              onDirtyChange={onDirtyChange}
+              onPushUndo={onPushUndo}
               onClose={() => onSelectTask(null)}
               onTaskUpdated={onTaskUpdated}
               onToast={onToast}
             />
           ) : (
             <div className="list-detail-empty">
-              <CheckSquare size={28} style={{ opacity: 0.38 }} />
               <span>{tr(locale, 'selectTaskHint')}</span>
             </div>
           )}

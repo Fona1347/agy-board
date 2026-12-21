@@ -3,7 +3,7 @@ import {
   nextRunAtMs,
   resolveHostTimeZone,
 } from '../core/schedule.ts'
-import { computeSubgoalRollup } from '../core/subgoals.ts'
+import { computeSubgoalRollup, parseSubgoalLines } from '../core/subgoals.ts'
 import {
   reconcilePhaseStatus,
   type BatchTaskAction,
@@ -94,7 +94,7 @@ function buildInitialData(now: number, locale: Locale): {
   const workspaces: WorkspaceRecord[] = [
     {
       id: 'demo-ws-board',
-      name: 'Agy Board',
+      name: 'agy-board',
       rootPath: 'E:\\demo\\agy-board',
       folderPaths: ['E:\\demo\\agy-board'],
       antigravityProjectId: 'demo-ws-board',
@@ -105,19 +105,29 @@ function buildInitialData(now: number, locale: Locale): {
     },
     {
       id: 'demo-ws-research',
-      name: 'Research Lab',
-      rootPath: 'E:\\demo\\research-lab',
-      folderPaths: ['E:\\demo\\research-lab', 'E:\\demo\\research-lab\\papers'],
+      name: 'ferro-lab',
+      rootPath: 'E:\\demo\\ferro-lab',
+      folderPaths: ['E:\\demo\\ferro-lab', 'E:\\demo\\ferro-lab\\papers'],
       antigravityProjectId: 'demo-ws-research',
       source: 'antigravity',
-      lastUsedAt: now - 35 * 60_000,
+      lastUsedAt: now - 25 * 60_000,
       createdAt: now - 10 * 86_400_000,
     },
     {
+      id: 'demo-ws-codespace',
+      name: 'phase-field-sim',
+      rootPath: 'E:\\demo\\phase-field-sim',
+      folderPaths: ['E:\\demo\\phase-field-sim'],
+      antigravityProjectId: 'demo-ws-codespace',
+      source: 'antigravity',
+      lastUsedAt: now - 18 * 60_000,
+      createdAt: now - 9 * 86_400_000,
+    },
+    {
       id: 'demo-ws-infra',
-      name: 'Cloud Gateway',
-      rootPath: 'E:\\demo\\cloud-gateway',
-      folderPaths: ['E:\\demo\\cloud-gateway'],
+      name: 'AtomisticSkills',
+      rootPath: 'E:\\demo\\AtomisticSkills',
+      folderPaths: ['E:\\demo\\AtomisticSkills'],
       antigravityProjectId: 'demo-ws-infra',
       source: 'custom',
       lastUsedAt: now - 2 * 3600_000,
@@ -278,6 +288,95 @@ function buildInitialData(now: number, locale: Locale): {
     },
   ])
 
+  const sgBtoRelay: SubgoalRecord[] = [
+    {
+      id: 'demo-sg-bto-1',
+      taskId: 'demo-bto-relay',
+      title: zh ? 'AI 拟合 pH=13.2 水热反应吉布斯自由能边界' : 'AI fits Gibbs free-energy phase boundary at pH 13.2',
+      detail: '',
+      status: 'done',
+      required: true,
+      kind: 'implementation',
+      assignee: 'agent',
+      sandboxDir: 'runs/bto-gibbs-01',
+      sortOrder: 0,
+      dependencies: [],
+      addedBy: 'agent',
+      createdAt: now - 8 * 3600_000,
+      closedAt: now - 40 * 60_000,
+    },
+    {
+      id: 'demo-sg-bto-2',
+      taskId: 'demo-bto-relay',
+      title: zh ? '人工配制 180℃ 反应釜前驱体并入烘箱（第2棒）' : 'Prepare 180C autoclave precursor batch (Human Baton 2)',
+      detail: '',
+      status: 'open',
+      required: true,
+      kind: 'review',
+      assignee: 'human',
+      reminderTime: '14:00',
+      remindCycle: 'once',
+      timeSlot: '14:00–15:30',
+      stepNote: zh ? '化学楼 302 反应釜 #4，称量后拍照留档即可勾完成。' : 'Chem Lab 302 Vessel #4; snap photo after sealing.',
+      sortOrder: 1,
+      dependencies: [],
+      addedBy: 'user',
+      createdAt: now - 8 * 3600_000,
+    },
+    {
+      id: 'demo-sg-bto-3',
+      taskId: 'demo-bto-relay',
+      title: zh ? 'AI 自动分析实测 XRD 晶相并校准相图误差线' : 'AI aligns measured XRD reflections with phase boundary',
+      detail: '',
+      status: 'open',
+      required: true,
+      kind: 'acceptance',
+      assignee: 'agent',
+      handoffTrigger: 'auto',
+      sandboxDir: 'runs/bto-xrd-03',
+      stepPrompt: 'Load raw XRD CSV under data/xrd/ and plot Rietveld comparison figure.',
+      sortOrder: 2,
+      dependencies: [],
+      addedBy: 'agent',
+      createdAt: now - 8 * 3600_000,
+    },
+  ]
+  const sgHumanBooking: SubgoalRecord[] = [
+    {
+      id: 'demo-sg-book-1',
+      taskId: 'demo-human-booking',
+      title: zh ? '核对样品架编号与辐射安全确认单' : 'Verify sample holder IDs & radiation safety sheet',
+      detail: '',
+      status: 'open',
+      required: true,
+      kind: 'review',
+      assignee: 'human',
+      reminderTime: '15:30',
+      remindCycle: 'once',
+      sortOrder: 0,
+      dependencies: [],
+      addedBy: 'user',
+      createdAt: now - 4 * 3600_000,
+    },
+  ]
+  const sgPhaseField: SubgoalRecord[] = [
+    {
+      id: 'demo-sg-pf-1',
+      taskId: 'demo-phasefield-run',
+      title: zh ? '生成 256×256 网格演化步长日志' : 'Generate 256x256 convergence trace',
+      detail: '',
+      status: 'in_progress',
+      required: true,
+      kind: 'implementation',
+      assignee: 'agent',
+      sandboxDir: 'runs/bto-phase-03',
+      sortOrder: 0,
+      dependencies: [],
+      addedBy: 'agent',
+      createdAt: now - 50 * 60_000,
+    },
+  ]
+
   const cronNextRun = nextRunAtMs('0 9 * * 1-5', now, timeZone) ?? now + 2 * 3600_000
 
   const tasks: ClientTaskRecord[] = [
@@ -384,7 +483,8 @@ function buildInitialData(now: number, locale: Locale): {
       priority: 'high',
       workspaceId: 'demo-ws-board',
       workspacePath: 'E:\\demo\\agy-board',
-      workspaceLabel: 'Agy Board',
+      workspaceLabel: 'agy-board',
+      trackName: 'v0.1.1 Workbench',
       nextAction: zh ? '预览交付物引用或点击「验收通过」' : 'Inspect deliverables or click Approve',
       dueAt: now + 3 * 3600_000,
       sortOrder: 2,
@@ -645,9 +745,10 @@ function buildInitialData(now: number, locale: Locale): {
       subPhase: 'paused',
       status: 'in_progress',
       priority: 'normal',
-      workspaceId: 'demo-ws-research',
-      workspacePath: 'E:\\demo\\research-lab',
-      workspaceLabel: 'Research Lab',
+      workspaceId: 'demo-ws-board',
+      workspacePath: 'E:\\demo\\agy-board',
+      workspaceLabel: 'agy-board',
+      trackName: 'v0.1.1 Workbench',
       blockedReason: zh
         ? '上游接口 HTTP 429 限流 · 系统已暂停等待配额恢复'
         : 'Upstream HTTP 429 rate limit · paused by system until quota resets',
@@ -822,7 +923,8 @@ function buildInitialData(now: number, locale: Locale): {
       priority: 'normal',
       workspaceId: 'demo-ws-board',
       workspacePath: 'E:\\demo\\agy-board',
-      workspaceLabel: 'Agy Board',
+      workspaceLabel: 'agy-board',
+      trackName: 'v0.1.1 Workbench',
       sortOrder: 0,
       writeGate: 'unlocked',
       reuseSession: true,
@@ -844,6 +946,118 @@ function buildInitialData(now: number, locale: Locale): {
           endedAt: now - 45 * 60_000,
           result: 'succeeded',
           summary: zh ? '已完成双主题色板调整与构建验证' : 'Updated dual-theme tokens and verified build.',
+          initiatedBy: 'ui',
+        },
+      ],
+    },
+    {
+      id: 'demo-bto-relay',
+      title: zh ? 'BTO-H2O 水热相图参数标定与实验配料（3棒接力）' : 'BTO-H2O phase diagram calibration & lab prep (3-baton relay)',
+      description: zh
+        ? '典型人机接力卡：第 1 棒 AI 已跑完 DFT 参数拟合；当前轮到你第 2 棒配液烧结；结束后自动唤醒第 3 棒 AI 整理衍射峰对比报告。'
+        : 'Human-AI relay: Baton 1 (AI) finished DFT fitting; Baton 2 awaits your lab prep; Baton 3 auto-dispatches XRD summary.',
+      prompt: 'Analyze post-synthesis XRD peaks against phase-field predictions.',
+      phase: 'needs_you',
+      subPhase: 'human_turn',
+      status: 'in_progress',
+      priority: 'high',
+      taskKind: 'relay',
+      timeSlot: '14:00–17:00',
+      trackName: 'BTO-H2O 相图计算',
+      workspaceId: 'demo-ws-research',
+      workspacePath: 'E:\\demo\\ferro-lab',
+      workspaceLabel: 'ferro-lab',
+      nextAction: zh ? '去 302 实验台称量 Ba(OH)2·8H2O 与 TiO2 溶胶配比' : 'Weigh precursors at Bench 302 and log firing temp',
+      dueAt: now + 4 * 3600_000,
+      sortOrder: 4,
+      writeGate: 'unlocked',
+      reuseSession: true,
+      tags: [{ name: 'bto' }, { name: 'relay' }],
+      planRevision: 2,
+      createdAt: now - 8 * 3600_000,
+      updatedAt: now - 10 * 60_000,
+      subgoals: sgBtoRelay,
+      subgoalRollup: cloneSubgoalRollup(sgBtoRelay),
+      refs: [
+        {
+          id: 'demo-ref-bto-1',
+          taskId: 'demo-bto-relay',
+          kind: 'file',
+          target: 'runs/bto-gibbs-01/phase-boundary.md',
+          label: zh ? '水热配方与边界条件表' : 'Hydrothermal boundary table',
+          addedBy: 'agent',
+          createdAt: now - 35 * 60_000,
+        },
+      ],
+      conversations: [],
+      executions: [],
+    },
+    {
+      id: 'demo-human-booking',
+      title: zh ? '预约同步辐射测试机时并提交安全审批表' : 'Book synchrotron beamtime & submit safety form',
+      description: zh
+        ? '纯本人事项：仅展示时间段与检查清单，不显示 AI 执行指令或派发按钮。'
+        : 'Personal schedule card: shows time slot & human checklist without Agent launch controls.',
+      prompt: '',
+      phase: 'todo',
+      subPhase: 'ready',
+      status: 'pending',
+      priority: 'normal',
+      taskKind: 'human',
+      humanSubKind: 'schedule',
+      timeSlot: '15:30–17:00',
+      trackName: '科研与机时日程',
+      workspaceId: 'demo-ws-research',
+      workspacePath: 'E:\\demo\\ferro-lab',
+      workspaceLabel: 'ferro-lab',
+      reminderAt: now + 3 * 3600_000,
+      sortOrder: 4,
+      writeGate: 'unlocked',
+      reuseSession: false,
+      tags: [{ name: 'schedule' }],
+      planRevision: 0,
+      createdAt: now - 4 * 3600_000,
+      updatedAt: now - 30 * 60_000,
+      subgoals: sgHumanBooking,
+      subgoalRollup: cloneSubgoalRollup(sgHumanBooking),
+      refs: [],
+      conversations: [],
+      executions: [],
+    },
+    {
+      id: 'demo-phasefield-run',
+      title: zh ? '相场法模拟晶界迁移并发矩阵 (#03)' : 'Phase-field grain boundary migration sweep (#03)',
+      description: zh
+        ? '多仓并发任务示例：在 phase-field-sim 隔离 runs/bto-phase-03 目录下推进热力学网格收敛。'
+        : 'Multi-repo concurrent Agent job inside phase-field-sim runs/bto-phase-03.',
+      prompt: 'Run 256x256 mesh convergence sweep and write summary JSON.',
+      phase: 'active',
+      subPhase: 'running',
+      status: 'in_progress',
+      priority: 'normal',
+      taskKind: 'agent',
+      trackName: 'BTO-H2O 相图计算',
+      workspaceId: 'demo-ws-codespace',
+      workspacePath: 'E:\\demo\\phase-field-sim',
+      workspaceLabel: 'phase-field-sim',
+      worktreeBranch: 'runs/bto-phase-03',
+      sortOrder: 1,
+      writeGate: 'unlocked',
+      reuseSession: true,
+      tags: [{ name: 'simulation' }],
+      planRevision: 1,
+      createdAt: now - 50 * 60_000,
+      updatedAt: now - 90_000,
+      subgoals: sgPhaseField,
+      subgoalRollup: cloneSubgoalRollup(sgPhaseField),
+      refs: [],
+      conversations: [],
+      executions: [
+        {
+          id: 'demo-exec-pf-1',
+          taskId: 'demo-phasefield-run',
+          workspaceId: 'demo-ws-codespace',
+          startedAt: now - 7 * 60_000,
           initiatedBy: 'ui',
         },
       ],
@@ -1144,6 +1358,15 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
         input.freeze && typeof input.freeze === 'object'
           ? { ...input.freeze, frozenAt: now, frozenBy: 'ui' }
           : undefined
+      const refs: TaskRefRecord[] = (input.refs ?? []).map((r) => ({
+        id: nextId('demo-ref'),
+        taskId,
+        kind: r.kind,
+        target: r.target,
+        ...(r.label ? { label: r.label } : {}),
+        addedBy: 'user',
+        createdAt: now,
+      }))
       const task: ClientTaskRecord = {
         id: taskId,
         title: input.title,
@@ -1154,6 +1377,12 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
         subPhase,
         status,
         priority: input.priority ?? 'normal',
+        taskKind: input.taskKind ?? 'agent',
+        ...(input.humanSubKind ? { humanSubKind: input.humanSubKind } : {}),
+        ...(input.timeSlot ? { timeSlot: input.timeSlot } : {}),
+        ...(input.trackName ? { trackName: input.trackName } : {}),
+        ...(input.originSummary ? { originSummary: input.originSummary } : {}),
+        ...(input.discoveredFromTaskId ? { discoveredFromTaskId: input.discoveredFromTaskId } : {}),
         workspaceId: input.workspaceId,
         workspacePath: input.workspacePath ?? ws?.rootPath,
         workspaceLabel: ws?.name ?? input.workspacePath?.split(/[\\/]/).filter(Boolean).pop(),
@@ -1177,7 +1406,7 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
         updatedAt: now,
         subgoals,
         subgoalRollup: cloneSubgoalRollup(subgoals),
-        refs: [],
+        refs,
         conversations: [],
         executions: [],
         ...(input.pin ? { userMarks: { taskId, pinnedAt: now, updatedAt: now } } : {}),
@@ -1442,6 +1671,7 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
       const now = Date.now()
       const sgId = nextId('demo-sg')
       const updated = updateTaskInPlace(taskId, (cur) => {
+        const assignee = input.assignee ?? (cur.taskKind === 'human' ? 'human' : 'agent')
         const sg: SubgoalRecord = {
           id: sgId,
           taskId,
@@ -1454,10 +1684,23 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
           dependencies: [],
           addedBy: 'user',
           createdAt: now,
+          assignee,
+          ...(input.reminderTime ? { reminderTime: input.reminderTime } : {}),
+          ...(input.remindCycle ? { remindCycle: input.remindCycle } : {}),
+          ...(input.timeSlot ? { timeSlot: input.timeSlot } : {}),
+          ...(input.stepNote ? { stepNote: input.stepNote } : {}),
+          ...(input.stepPrompt ? { stepPrompt: input.stepPrompt } : {}),
+          ...(input.handoffTrigger ? { handoffTrigger: input.handoffTrigger } : {}),
+          ...(input.sandboxDir ? { sandboxDir: input.sandboxDir } : {}),
         }
         const subgoals = [...cur.subgoals, sg]
+        const nextKind =
+          (cur.taskKind === 'agent' && assignee === 'human') || (cur.taskKind === 'human' && assignee === 'agent')
+            ? ('relay' as const)
+            : cur.taskKind
         return {
           ...cur,
+          taskKind: nextKind,
           subgoals,
           subgoalRollup: cloneSubgoalRollup(subgoals),
           planRevision: cur.planRevision + 1,
@@ -1471,20 +1714,29 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
 
     async planBreakdown(input) {
       const now = Date.now()
+      let addedCount = 0
       const updated = updateTaskInPlace(input.taskId, (cur) => {
         const base = input.replace ? [] : [...cur.subgoals]
-        const added: SubgoalRecord[] = input.subgoals.map((sg, idx) => ({
+        const rawItems =
+          input.subgoals && input.subgoals.length > 0
+            ? input.subgoals
+            : input.linesText?.trim()
+              ? parseSubgoalLines(input.linesText, cur.taskKind === 'human' ? 'human' : 'agent')
+              : []
+        addedCount = rawItems.length
+        const added: SubgoalRecord[] = rawItems.map((sg, idx) => ({
           id: nextId('demo-sg'),
           taskId: input.taskId,
           title: sg.title,
-          detail: sg.detail ?? '',
-          kind: sg.kind ?? 'implementation',
+          detail: 'detail' in sg && typeof sg.detail === 'string' ? sg.detail : '',
+          kind: 'kind' in sg && sg.kind ? sg.kind : 'implementation',
           required: sg.required ?? true,
           status: 'open',
           sortOrder: base.length + idx,
           dependencies: [],
           addedBy: 'user',
           createdAt: now,
+          assignee: sg.assignee ?? (cur.taskKind === 'human' ? 'human' : 'agent'),
         }))
         const subgoals = [...base, ...added]
         return {
@@ -1495,7 +1747,7 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
           updatedAt: now,
         }
       })
-      recordEvent(input.taskId, 'subgoal.plan_breakdown', { count: input.subgoals.length })
+      recordEvent(input.taskId, 'subgoal.plan_breakdown', { count: addedCount })
       notify('subgoal.breakdown')
       return { task: updated }
     },
@@ -1517,11 +1769,41 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
                     }
                   : {}),
                 ...(patch.sortOrder !== undefined ? { sortOrder: patch.sortOrder } : {}),
+                ...(patch.assignee !== undefined ? { assignee: patch.assignee } : {}),
+                ...(patch.reminderTime !== undefined ? { reminderTime: patch.reminderTime ?? undefined } : {}),
+                ...(patch.remindCycle !== undefined ? { remindCycle: patch.remindCycle ?? undefined } : {}),
+                ...(patch.timeSlot !== undefined ? { timeSlot: patch.timeSlot ?? undefined } : {}),
+                ...(patch.stepNote !== undefined ? { stepNote: patch.stepNote ?? undefined } : {}),
+                ...(patch.stepPrompt !== undefined ? { stepPrompt: patch.stepPrompt ?? undefined } : {}),
+                ...(patch.handoffTrigger !== undefined ? { handoffTrigger: patch.handoffTrigger ?? undefined } : {}),
+                ...(patch.sandboxDir !== undefined ? { sandboxDir: patch.sandboxDir ?? undefined } : {}),
               }
             : sg,
         )
+        let phase = cur.phase
+        let subPhase = cur.subPhase
+        if (cur.taskKind === 'relay' && patch.status === 'done') {
+          const nextOpen = [...subgoals]
+            .sort((a, b) => a.sortOrder - b.sortOrder)
+            .find((s) => s.status === 'open' || s.status === 'in_progress')
+          if (!nextOpen) {
+            phase = 'needs_you'
+            subPhase = 'review'
+          } else if (nextOpen.assignee === 'human') {
+            phase = 'needs_you'
+            subPhase = 'human_turn'
+          } else if (nextOpen.handoffTrigger === 'auto') {
+            phase = 'active'
+            subPhase = 'running'
+          } else {
+            phase = 'todo'
+            subPhase = 'ready'
+          }
+        }
         return {
           ...cur,
+          phase,
+          subPhase,
           subgoals,
           subgoalRollup: cloneSubgoalRollup(subgoals),
           updatedAt: now,
@@ -1749,6 +2031,58 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
       }
     },
 
+    async dispatchPrepConversation(taskId, input) {
+      const now = Date.now()
+      const conversationId = nextId('demo-prep-conv')
+      const updated = updateTaskInPlace(taskId, (cur) => ({
+        ...cur,
+        conversations: [
+          ...cur.conversations,
+          {
+            taskId,
+            subgoalId: input.subgoalId,
+            conversationId,
+            role: 'prep' as const,
+            workspaceId: cur.workspaceId,
+            linkedAt: now,
+            title: `[Prep] ${cur.title.slice(0, 28)}`,
+            summary: input.prompt.slice(0, 140),
+            liveStatus: 'IDLE',
+            isIdle: true,
+          },
+        ],
+        updatedAt: now,
+      }))
+      recordEvent(taskId, 'prep.simulated', { prompt: input.prompt }, { conversationId })
+      notify('task.prep')
+      return { ok: true as const, task: updated, conversationId }
+    },
+
+    async dispatchAdversarialReview(taskId) {
+      const now = Date.now()
+      const conversationId = nextId('demo-rev-conv')
+      const updated = updateTaskInPlace(taskId, (cur) => ({
+        ...cur,
+        conversations: [
+          ...cur.conversations,
+          {
+            taskId,
+            conversationId,
+            role: 'reviewer' as const,
+            workspaceId: cur.workspaceId,
+            linkedAt: now,
+            title: `[Review] ${cur.title.slice(0, 32)}`,
+            liveStatus: 'RUNNING',
+            isIdle: false,
+          },
+        ],
+        updatedAt: now,
+      }))
+      recordEvent(taskId, 'review.simulated_dispatch', {}, { conversationId })
+      notify('task.review_dispatch')
+      return { ok: true as const, task: updated, conversationId }
+    },
+
     async settle(taskId, outcome: ExecutionOutcome, summaryOrOpts) {
       const now = Date.now()
       const opts = typeof summaryOrOpts === 'string' ? { summary: summaryOrOpts } : (summaryOrOpts ?? {})
@@ -1867,16 +2201,29 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
       const updated = updateTaskInPlace(taskId, (cur) => ({
         ...cur,
         schedule: cur.schedule
-          ? {
-              ...cur.schedule,
-              missedSlotAt: undefined,
-              skippedReason: undefined,
-              skippedAt: now,
-              nextRunAt:
-                cur.schedule.mode === 'cron' && cur.schedule.cron
-                  ? nextRunAtMs(cur.schedule.cron, now, cur.schedule.timeZone)
-                  : cur.schedule.nextRunAt,
-            }
+          ? cur.schedule.mode === 'once'
+            ? {
+                ...cur.schedule,
+                enabled: false,
+                nextRunAt: undefined,
+                missedSlotAt: undefined,
+                skippedReason: undefined,
+                skippedAt: now,
+                endedAt: now,
+                endedReason: 'skipped',
+              }
+            : {
+                ...cur.schedule,
+                missedSlotAt: undefined,
+                skippedReason: undefined,
+                skippedAt: now,
+                nextRunAt:
+                  cur.schedule.mode === 'cron' && cur.schedule.cron
+                    ? nextRunAtMs(cur.schedule.cron, now, cur.schedule.timeZone)
+                    : cur.schedule.nextRunAt && cur.schedule.nextRunAt <= now
+                      ? undefined
+                      : cur.schedule.nextRunAt,
+              }
           : undefined,
         updatedAt: now,
       }))
@@ -1974,6 +2321,19 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
           locale === 'zh'
             ? `演示沙箱：已模拟${opts?.split ? '右侧分屏' : ''}打开会话 ${shortId}（不拉起真实窗口）`
             : `Demo Sandbox: simulated ${opts?.split ? 'split ' : ''}jump to ${shortId} (no real session opened)`,
+      }
+    },
+
+    async focusTask(taskId, opts) {
+      return {
+        ok: true as const,
+        focus: {
+          taskId,
+          ...(opts?.conversationId ? { conversationId: opts.conversationId } : {}),
+          nonce: `demo-focus-${Date.now()}`,
+          ts: Date.now(),
+        },
+        revision: state.snapshot.revision,
       }
     },
 

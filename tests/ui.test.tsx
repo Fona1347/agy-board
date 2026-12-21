@@ -216,16 +216,18 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
     fireEvent.click(poolBox.querySelector('button')!)
     expect(within(poolBox).getByText('Beta Literature Review')).toBeInTheDocument()
 
-    // Open Filter & Settings Popover -> Workspace select filter
+    // Open Filter & Settings Popover -> Workspace PopoverMenu filter
     fireEvent.click(screen.getByRole('button', { name: /Filters & Settings|筛选与设置/i }))
     const popover = screen.getByTestId('filter-popover')
     const wsSelect = within(popover).getByLabelText(/Workspace|工作区/i)
-    fireEvent.change(wsSelect, { target: { value: 'ws-alpha' } })
+    fireEvent.click(wsSelect)
+    fireEvent.click(within(screen.getByRole('listbox', { name: /Workspace|工作区/i })).getByRole('option', { name: /Alpha/i }))
     expect(screen.getByText('Alpha Permission Card')).toBeInTheDocument()
     expect(screen.queryByText('Beta Literature Review')).not.toBeInTheDocument()
 
     // Clear filter and switch to Kanban -> List -> persists view across remount
-    fireEvent.change(wsSelect, { target: { value: '' } })
+    fireEvent.click(wsSelect)
+    fireEvent.click(within(screen.getByRole('listbox', { name: /Workspace|工作区/i })).getByRole('option', { name: /All Workspaces|全部工作区/i }))
     fireEvent.click(within(popover).getByRole('button', { name: /Close|关闭/i }))
     fireEvent.click(screen.getByRole('button', { name: /Kanban|看板/i }))
     expect(screen.getByTestId('kanban-view')).toBeInTheDocument()
@@ -601,16 +603,18 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
 
     render(<App initialSnapshot={snap} />)
 
-    // Multi-folder dropdown inside Filter Popover lists ws-multi + both folderPaths
+    // Multi-folder PopoverMenu inside Filter Popover lists ws-multi + both folderPaths
     fireEvent.click(screen.getByRole('button', { name: /Filters & Settings|筛选与设置/i }))
     const popover = screen.getByTestId('filter-popover')
-    const wsSelect = within(popover).getByLabelText(/Workspace/i) as HTMLSelectElement
-    const optionValues = [...wsSelect.options].map((o) => o.value)
+    const wsSelect = within(popover).getByLabelText(/Workspace/i)
+    fireEvent.click(wsSelect)
+    const wsListbox = screen.getByRole('listbox', { name: /Workspace/i })
+    const optionValues = [...wsListbox.querySelectorAll('[role="option"]')].map((o) => o.getAttribute('data-value'))
     expect(optionValues).toContain('ws-multi')
     expect(optionValues).toContain('path:E:\\mono\\core')
     expect(optionValues).toContain('path:E:\\mono\\web')
 
-    fireEvent.change(wsSelect, { target: { value: 'path:E:\\mono\\web' } })
+    fireEvent.click(wsListbox.querySelector('[role="option"][data-value="path:E:\\\\mono\\\\web"]')!)
     fireEvent.click(within(popover).getByRole('button', { name: /Close|关闭/i }))
     expect(screen.queryByText('Core API Task')).not.toBeInTheDocument()
     expect(screen.getByText('Web Root Task')).toBeInTheDocument()
@@ -654,16 +658,18 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
     // Open NewTaskModal, fill quick DDL + Title + Subgoals + More Options -> Link recent session
     fireEvent.click(screen.getAllByRole('button', { name: /New Todo|新建待办/i })[0])
     const convModal = screen.getByTestId('new-task-modal')
-    fireEvent.change(within(convModal).getByLabelText(/Due At|截止时间/i), {
-      target: { value: '2026-12-01T18:00' },
-    })
+    fireEvent.click(within(convModal).getByLabelText(/Due At|截止时间/i))
+    const dueDialog = screen.getByRole('dialog', { name: /Due At|截止时间/i })
+    fireEvent.click(within(dueDialog).getByRole('button', { name: /Tomorrow 09:00|Tmrw 09:00|明早 09:00/i }))
     fireEvent.change(within(convModal).getByPlaceholderText(/One subgoal/i), {
       target: { value: 'Step A\nStep B' },
     })
     const moreDetails = within(convModal).getByTestId('new-task-more-options')
     fireEvent.click(moreDetails.querySelector('summary')!)
-    const convSelect = within(convModal).getByLabelText(/Link existing session|关联已有会话/i) as HTMLSelectElement
-    fireEvent.change(convSelect, { target: { value: 'conv-recent-web-1' } })
+    const convSelect = within(convModal).getByLabelText(/Link existing session|关联已有会话/i)
+    fireEvent.click(convSelect)
+    const convListbox = screen.getByRole('listbox', { name: /Link existing session|关联已有会话/i })
+    fireEvent.click(convListbox.querySelector('[role="option"][data-value="conv-recent-web-1"]')!)
     expect(within(convModal).getByDisplayValue('Web Checkout Investigation')).toBeInTheDocument()
     expect(within(convModal).getByDisplayValue('E:\\mono\\web')).toBeInTheDocument()
 
@@ -728,15 +734,13 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
 
     render(<App initialSnapshot={snap} />)
 
-    // !needsPerm guard inside TaskDetailDrawer disables Subgoal dispatch on Tab 1 and Relay / New, Continue Session, Rework on Agent Tab
+    // Enforces single primary Confirm Permission CTA on permission_pending task, then returns via Back button
     fireEvent.click(screen.getByTestId('task-card-t-alpha'))
     const drawer = screen.getByTestId('task-detail-drawer')
-    expect(within(drawer).getByTitle(/Start Session|Relay \/ New/i)).toBeDisabled()
+    expect(within(drawer).getByTestId('detail-primary-cta')).toHaveTextContent(/Confirm Permission|确认提权/i)
     fireEvent.click(within(drawer).getByRole('tab', { name: /Agent/i }))
-    expect(within(drawer).getByRole('button', { name: /Relay \/ New/i })).toBeDisabled()
-    expect(within(drawer).getByRole('button', { name: /Continue Session/i })).toBeDisabled()
-    expect(within(drawer).getByRole('button', { name: /^Rework$/i })).toBeDisabled()
-    fireEvent.click(within(drawer).getByRole('button', { name: /Close|关闭/i }))
+    expect(within(drawer).getByTestId('detail-primary-cta')).toHaveTextContent(/Confirm Permission|确认提权/i)
+    fireEvent.click(within(drawer).getByRole('button', { name: /Back|返回/i }))
 
     // Switch to Kanban to test InboxCard Split ↗ button directly
     fireEvent.click(screen.getByRole('button', { name: /Kanban|看板/i }))
@@ -895,19 +899,14 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
     expect(within(blockedCallout).getByText('review').tagName).toBe('CODE')
     expect(within(blockedCallout).getByRole('link', { name: 'docs' })).toHaveAttribute('href', 'https://example.org')
 
-    // 2. dueAt input edit on Tab 1 (My View) -> Save sends numeric dueAt, Clear -> dueAt: null
-    const dueInput = within(drawer).getByLabelText(/Due At/i) as HTMLInputElement
-    expect(dueInput.value).toBe('2026-08-10T16:30')
-    fireEvent.change(dueInput, { target: { value: '2026-09-01T09:15' } })
-    const saveButtons = within(drawer).getAllByRole('button', { name: /^Save$/i })
-    fireEvent.click(saveButtons[0])
+    // 2. dueAt DateTimePopover edit -> sends numeric dueAt, Clear -> dueAt: null
+    fireEvent.click(within(drawer).getByLabelText(/Due At/i))
+    const dueDlg = screen.getByRole('dialog', { name: /Due At/i })
+    fireEvent.click(within(dueDlg).getByRole('button', { name: /Tmrw 09:00/i }))
     await waitFor(() => expect(updateCalls.some((u) => typeof u.patch.dueAt === 'number')).toBe(true))
-    await waitFor(() => expect(saveButtons[0]).not.toBeDisabled())
 
     fireEvent.click(within(drawer).getByTitle(/^Clear$/i))
-    fireEvent.click(saveButtons[0])
     await waitFor(() => expect(updateCalls.some((u) => u.patch.dueAt === null)).toBe(true))
-    await waitFor(() => expect(saveButtons[0]).not.toBeDisabled())
 
     // 3. Switch to Tab 2 (Agent Control) -> Advanced Settings collapsed by default -> Handover, Comments, Freeze: null, Apply Path unbind
     fireEvent.click(within(drawer).getByRole('tab', { name: /Agent/i }))
@@ -1206,7 +1205,7 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
     const modal = screen.getByTestId('new-task-modal')
     const pinCheckbox = within(modal).getByRole('checkbox', { name: /Add to Today's Focus|加入今日聚焦/i }) as HTMLInputElement
     expect(pinCheckbox.checked).toBe(true)
-    fireEvent.change(within(modal).getByPlaceholderText(/What needs to be done|记一条/i), {
+    fireEvent.change(within(modal).getByPlaceholderText(/Short title|简短标题|What needs to be done|记一条/i), {
       target: { value: 'New Focus Task' },
     })
     fireEvent.click(within(modal).getByRole('button', { name: /^Save$|^保存$/i }))
@@ -1595,7 +1594,7 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
     const alertBanner = screen.getByTestId('schedule-alert-banner')
     expect(alertBanner).toBeInTheDocument()
     expect(within(alertBanner).getByRole('button', { name: /Catch Up Now|立即补跑/i })).toBeInTheDocument()
-    expect(within(alertBanner).getByRole('button', { name: /Snooze 1h|延后 1h/i })).toBeInTheDocument()
+    expect(within(alertBanner).getByRole('button', { name: /Snooze 4h|延后 4h/i })).toBeInTheDocument()
 
     // 2. FocusView shows ScheduleMicroBadge & recurring Accept Round button
     const alphaCard = screen.getByTestId('task-card-t-alpha')
@@ -1627,7 +1626,7 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
       />,
     )
     const modal = screen.getByTestId('new-task-modal')
-    fireEvent.change(within(modal).getByPlaceholderText(/记一条需要处理的待办/i), {
+    fireEvent.change(within(modal).getByPlaceholderText(/简短标题|记一条需要处理的待办/i), {
       target: { value: 'Daily Standup Sync' },
     })
     fireEvent.click(within(modal).getByRole('button', { name: '明早 09:00' }))
@@ -1674,7 +1673,7 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
     const { container: spinningGlyph } = render(<StatusGlyph phase="active" animate={true} />)
     expect(spinningGlyph.querySelector('.agy-spin')).toBeTruthy()
     const { container: blockedGlyph } = render(<StatusGlyph phase="needs_you" subPhase="blocked" />)
-    expect(blockedGlyph.querySelector('svg')).toHaveStyle({ color: 'var(--agy-danger-fg)' })
+    expect(blockedGlyph.querySelector('svg')).toHaveStyle({ color: 'var(--danger-ink, var(--agy-danger-fg))' })
   })
 
   it('supports Demo Sandbox mode with full-state samples, zero backend/sidecar calls, sample reset, and clean live restore', async () => {
@@ -1758,14 +1757,14 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
     fireEvent.click(screen.getByTestId('task-card-demo-todo-today'))
     const drawer = screen.getByTestId('task-detail-drawer')
     fireEvent.click(within(drawer).getByRole('tab', { name: /Agent Control|Agent 控制面/i }))
-    fireEvent.click(within(drawer).getAllByRole('button', { name: /Start Session|开始会话/i })[0])
+    fireEvent.click(within(drawer).getByTestId('detail-primary-cta'))
     await waitFor(() => expect(within(drawer).getByTestId('detail-status-slot')).toHaveTextContent(/Agent running|Agent 执行中/i))
-    fireEvent.click(within(drawer).getByRole('button', { name: /Close|关闭/i }))
+    fireEvent.click(within(drawer).getByRole('button', { name: /Back|返回/i }))
 
     // Create a brand new task inside sandbox
     fireEvent.click(screen.getByRole('button', { name: /New Todo|新建待办/i }))
     const modal = screen.getByTestId('new-task-modal')
-    fireEvent.change(within(modal).getByPlaceholderText(/What needs to be done|记一条需要处理的待办/i), {
+    fireEvent.change(within(modal).getByPlaceholderText(/Short title|简短标题|What needs to be done|记一条需要处理的待办/i), {
       target: { value: 'Sandbox Ephemeral Todo' },
     })
     fireEvent.click(within(modal).getByRole('button', { name: /Save|保存/i }))

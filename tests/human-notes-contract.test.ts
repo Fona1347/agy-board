@@ -311,7 +311,8 @@ describe('Human Notes, Agent Execution Contract & Dispatch Snapshots', () => {
       const updateTool = tools.tools.find((t) => t.name === 'board_update')!
 
       // Brief vs Contract guidance documented in MCP tool metadata
-      expect(createTool.description).toMatch(/1–3 sentence|<=150 chars/i)
+      expect(createTool.description).toMatch(/1–3 sentence/i)
+      expect(createTool.description).toMatch(/<=200 chars/i)
       expect(createTool.description).toMatch(/prompt/i)
       expect(updateTool.description).toMatch(/userNotes/i)
       expect(updateTool.description).toMatch(/board_comment_add/i)

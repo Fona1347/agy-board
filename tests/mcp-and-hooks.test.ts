@@ -79,8 +79,14 @@ describe('compiled MCP server (dist/mcp.mjs) & Hook handler (dist/hook.mjs)', ()
 
     try {
       const listed = await client.listTools()
-      const names = listed.tools.map((t) => t.name).sort()
-      expect(names).toEqual([
+      const modelVisibleNames = listed.tools
+        .filter((t) => {
+          const vis = (t._meta as { ui?: { visibility?: string[] } } | undefined)?.ui?.visibility
+          return !vis || vis.includes('model')
+        })
+        .map((t) => t.name)
+        .sort()
+      expect(modelVisibleNames).toEqual([
         'board_card',
         'board_comment_add',
         'board_create',
@@ -97,7 +103,21 @@ describe('compiled MCP server (dist/mcp.mjs) & Hook handler (dist/hook.mjs)', ()
         'next_ready_task',
         'plan_to_board',
       ])
-      expect(names).not.toContain('confirm_permission')
+      expect(modelVisibleNames).not.toContain('confirm_permission')
+
+      const appOnlyNames = listed.tools
+        .filter((t) => {
+          const vis = (t._meta as { ui?: { visibility?: string[] } } | undefined)?.ui?.visibility
+          return Array.isArray(vis) && vis.length === 1 && vis[0] === 'app'
+        })
+        .map((t) => t.name)
+        .sort()
+      expect(appOnlyNames).toEqual([
+        'board_app_approve_and_dispatch',
+        'board_app_approve_draft',
+        'board_app_confirm_permission',
+        'board_app_save_user_notes',
+      ])
 
       for (const uiTool of ['board_list', 'board_get', 'board_card']) {
         const toolDef = listed.tools.find((t) => t.name === uiTool)
@@ -164,6 +184,17 @@ describe('compiled MCP server (dist/mcp.mjs) & Hook handler (dist/hook.mjs)', ()
       await client.callTool({
         name: 'board_subgoal_update',
         arguments: { taskId, subgoalId: 'sg-2', status: 'done' },
+      })
+
+      const blockedTransition = await client.callTool({
+        name: 'board_transition',
+        arguments: { taskId, action: 'phase', phase: 'closed', subPhase: 'done' },
+      })
+      expect(blockedTransition.isError).toBe(true)
+
+      await client.callTool({
+        name: 'board_app_approve_draft',
+        arguments: { taskId },
       })
 
       await client.callTool({

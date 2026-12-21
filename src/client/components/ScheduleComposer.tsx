@@ -37,7 +37,8 @@ import type {
 } from '../../core/types.ts'
 import { boardApi, type ScheduleMutationPatch } from '../api.ts'
 import { tr, type Locale } from '../i18n.ts'
-import { dateTimeLocalToEpoch, epochToDateTimeLocal } from '../utils.ts'
+import { DateTimePopover, PopoverMenu } from './PopoverMenu.tsx'
+import { epochToDateTimeLocal, dateTimeLocalToEpoch } from '../utils.ts'
 
 const CURATED_TIME_ZONES = [
   'Asia/Shanghai',
@@ -386,13 +387,12 @@ export function ScheduleComposer({
             >
               {locale === 'zh' ? '下周一 09:00' : 'Next Mon 09:00'}
             </button>
-            <input
-              type="datetime-local"
-              className="input-field sched-dt-input"
-              aria-label={locale === 'zh' ? '单次触发时间' : 'One-shot datetime'}
+            <DateTimePopover
+              locale={locale}
+              ariaLabel={locale === 'zh' ? '单次触发时间' : 'One-shot datetime'}
               value={epochToDateTimeLocal(spec.at)}
-              onChange={(e) => {
-                const ts = dateTimeLocalToEpoch(e.target.value)
+              onChange={(raw) => {
+                const ts = dateTimeLocalToEpoch(raw)
                 updateSpec({ at: ts })
               }}
             />
@@ -625,49 +625,49 @@ export function ScheduleComposer({
           <div className="sched-advanced-grid">
             <label className="form-label">
               <span>{tr(locale, 'timeZoneLabel')}</span>
-              <select
-                className="select-field"
-                aria-label={tr(locale, 'timeZoneLabel')}
+              <PopoverMenu
+                compact
+                ariaLabel={tr(locale, 'timeZoneLabel')}
                 value={spec.timeZone}
-                onChange={(e) => updateSpec({ timeZone: e.target.value })}
-              >
-                <option value="">
-                  {locale === 'zh' ? `跟随系统 (${resolveHostTimeZone()})` : `System (${resolveHostTimeZone()})`}
-                </option>
-                {timeZones.map((tz) => (
-                  <option key={tz} value={tz}>
-                    {tz}
-                  </option>
-                ))}
-              </select>
+                options={[
+                  {
+                    value: '',
+                    label: locale === 'zh' ? `跟随系统 (${resolveHostTimeZone()})` : `System (${resolveHostTimeZone()})`,
+                  },
+                  ...timeZones.map((tz) => ({ value: tz, label: tz })),
+                ]}
+                onChange={(val) => updateSpec({ timeZone: val })}
+              />
             </label>
 
             <label className="form-label">
               <span>{locale === 'zh' ? '休眠错过策略' : 'Misfire policy'}</span>
-              <select
-                className="select-field"
-                aria-label={locale === 'zh' ? '休眠错过策略' : 'Misfire policy'}
+              <PopoverMenu
+                compact
+                ariaLabel={locale === 'zh' ? '休眠错过策略' : 'Misfire policy'}
                 value={spec.misfirePolicy}
-                onChange={(e) => updateSpec({ misfirePolicy: e.target.value as ScheduleMisfirePolicy })}
-              >
-                <option value="prompt">{locale === 'zh' ? '唤醒提示补跑' : 'Prompt on wake'}</option>
-                <option value="catch_up_once">{locale === 'zh' ? '唤醒自动补跑1次' : 'Auto catch up once'}</option>
-                <option value="skip">{locale === 'zh' ? '跳过' : 'Skip'}</option>
-              </select>
+                options={[
+                  { value: 'prompt', label: locale === 'zh' ? '唤醒提示补跑' : 'Prompt on wake' },
+                  { value: 'catch_up_once', label: locale === 'zh' ? '唤醒自动补跑1次' : 'Auto catch up once' },
+                  { value: 'skip', label: locale === 'zh' ? '跳过' : 'Skip' },
+                ]}
+                onChange={(val) => updateSpec({ misfirePolicy: val as ScheduleMisfirePolicy })}
+              />
             </label>
 
             {spec.action === 'dispatch' && (
               <label className="form-label">
                 <span>{locale === 'zh' ? '未验收防叠跑' : 'Overlap policy'}</span>
-                <select
-                  className="select-field"
-                  aria-label={locale === 'zh' ? '未验收防叠跑' : 'Overlap policy'}
+                <PopoverMenu
+                  compact
+                  ariaLabel={locale === 'zh' ? '未验收防叠跑' : 'Overlap policy'}
                   value={spec.overlapPolicy}
-                  onChange={(e) => updateSpec({ overlapPolicy: e.target.value as ScheduleOverlapPolicy })}
-                >
-                  <option value="wait_review">{locale === 'zh' ? '等待本轮验收' : 'Wait for review'}</option>
-                  <option value="allow_replace">{locale === 'zh' ? '允许直接覆盖' : 'Allow overwrite'}</option>
-                </select>
+                  options={[
+                    { value: 'wait_review', label: locale === 'zh' ? '等待本轮验收' : 'Wait for review' },
+                    { value: 'allow_replace', label: locale === 'zh' ? '允许直接覆盖' : 'Allow overwrite' },
+                  ]}
+                  onChange={(val) => updateSpec({ overlapPolicy: val as ScheduleOverlapPolicy })}
+                />
               </label>
             )}
 
@@ -1162,7 +1162,8 @@ export function ScheduleMicroBadge({
       const d = new Date(target)
       return (
         <span className="sched-micro-badge is-active" data-testid="schedule-micro-badge">
-          ⏰ {formatClockHHMM(d.getHours(), d.getMinutes())}
+          <Clock size={10} style={{ display: 'inline', verticalAlign: '-1px', marginRight: 2 }} aria-hidden="true" />
+          {formatClockHHMM(d.getHours(), d.getMinutes())}
         </span>
       )
     }
@@ -1172,7 +1173,8 @@ export function ScheduleMicroBadge({
     const d = new Date(task.reminderAt)
     return (
       <span className="sched-micro-badge" data-testid="schedule-micro-badge">
-        ⏰ {formatClockHHMM(d.getHours(), d.getMinutes())}
+        <Clock size={10} style={{ display: 'inline', verticalAlign: '-1px', marginRight: 2 }} aria-hidden="true" />
+        {formatClockHHMM(d.getHours(), d.getMinutes())}
       </span>
     )
   }

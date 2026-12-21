@@ -221,6 +221,7 @@ describe('Review shortcuts (A/F/S/D), input guards, quick Worktree Diff, and pag
       expect(resolveReviewShortcut('f')).toBe('toggle_focus')
       expect(resolveReviewShortcut('s')).toBe('snooze')
       expect(resolveReviewShortcut('d')).toBe('dispatch')
+      expect(resolveReviewShortcut('z')).toBe('undo')
       expect(resolveReviewShortcut('x')).toBeNull()
     } finally {
       host.remove()
@@ -295,11 +296,18 @@ describe('Review shortcuts (A/F/S/D), input guards, quick Worktree Diff, and pag
 
     render(<App initialSnapshot={snap} />)
 
+    // Shortcut hints live only in topbar ? popover, never as persistent <kbd> bars
+    expect(screen.queryByTestId('detail-shortcut-hints')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('shortcut-help-btn'))
+    expect(screen.getByTestId('shortcut-help-popover')).toHaveTextContent(/Z \/ ⌘Z/)
+    fireEvent.click(screen.getByTestId('shortcut-help-btn'))
+
     // Open Draft task from FocusView
     fireEvent.click(screen.getByText('AI Draft Shortcut Task'))
 
     const drawer = await screen.findByTestId('task-detail-drawer')
-    expect(within(drawer).getByTestId('detail-shortcut-hints')).toBeInTheDocument()
+    expect(within(drawer).queryByTestId('detail-shortcut-hints')).not.toBeInTheDocument()
+    expect(drawer.querySelector('kbd.shortcut-kbd')).toBeNull()
 
     // 1. Input & modifier guards inside drawer: typing in title input / notes textarea / select / contenteditable / Ctrl+A must NOT trigger shortcuts
     const titleInput = within(drawer).getByLabelText(/Title|标题/i)
@@ -307,6 +315,8 @@ describe('Review shortcuts (A/F/S/D), input guards, quick Worktree Diff, and pag
     fireEvent.keyDown(titleInput, { key: 'a' })
     fireEvent.keyDown(window, { key: 'f' }) // document.activeElement is titleInput!
 
+    const notesTrigger = within(drawer).getByTestId('human-notes-card').querySelector('button')
+    if (notesTrigger) fireEvent.click(notesTrigger)
     const notesInput = within(drawer).getByTestId('human-notes-input')
     notesInput.focus()
     fireEvent.keyDown(notesInput, { key: 's' })
@@ -336,12 +346,28 @@ describe('Review shortcuts (A/F/S/D), input guards, quick Worktree Diff, and pag
       ),
     ).toBe(false)
 
-    // 2. Press A -> approves Draft to Ready
+    // 2. Press A -> approves Draft to Ready, then press Z -> reverts back to AI Draft via undo stack
     fireEvent.keyDown(window, { key: 'a' })
     await waitFor(() => {
       expect(
         calls.some((c) => c.url.includes('/api/tasks/transition') && c.body?.taskId === 't-draft' && c.body?.subPhase === 'ready'),
       ).toBe(true)
+      expect(within(drawer).queryByTestId('draft-banner')).not.toBeInTheDocument()
+      expect(within(drawer).getByTestId('return-to-draft-btn')).toBeInTheDocument()
+    })
+
+    expect(screen.getByTestId('toast-undo-btn')).toBeInTheDocument()
+    fireEvent.keyDown(window, { key: 'z' })
+    await waitFor(() => {
+      expect(
+        calls.filter((c) => c.url.includes('/api/tasks/transition') && c.body?.taskId === 't-draft' && c.body?.subPhase === 'draft'),
+      ).toHaveLength(1)
+      expect(within(drawer).getByTestId('draft-banner')).toBeInTheDocument()
+    })
+
+    // Re-approve with A so subsequent F/S/D checks run on Ready state
+    fireEvent.keyDown(window, { key: 'a' })
+    await waitFor(() => {
       expect(within(drawer).queryByTestId('draft-banner')).not.toBeInTheDocument()
     })
 
@@ -499,10 +525,11 @@ describe('Review shortcuts (A/F/S/D), input guards, quick Worktree Diff, and pag
 
     render(<App initialSnapshot={snap} />)
 
-    // Switch to ListView and verify shortcut hint bar
+    // Switch to ListView and verify zero persistent shortcut <kbd> bars
     fireEvent.click(screen.getByRole('button', { name: /List|列表/i }))
     const listView = screen.getByTestId('list-view')
-    expect(within(listView).getByTestId('list-shortcut-hints')).toBeInTheDocument()
+    expect(within(listView).queryByTestId('list-shortcut-hints')).not.toBeInTheDocument()
+    expect(listView.querySelector('kbd.shortcut-kbd')).toBeNull()
 
     // Select first task via ArrowDown in Master Pane -> press F to pin
     const masterPane = within(listView).getByTestId('list-master-pane')
@@ -531,7 +558,9 @@ describe('Review shortcuts (A/F/S/D), input guards, quick Worktree Diff, and pag
     await waitFor(() => {
       expect(calls.some((c) => c.url.includes('/api/conversations') && c.url.includes('limit=200'))).toBe(true)
     })
-    expect(within(listView).getByText(/Older Page 2 Chat/)).toBeInTheDocument()
+    fireEvent.click(within(listView).getAllByLabelText(/Bind existing conversation|关联已有 Antigravity 会话/i)[0])
+    expect(screen.getByText(/Older Page 2 Chat/)).toBeInTheDocument()
+    fireEvent.keyDown(window, { key: 'Escape' })
 
     const convSearchInput = within(listView).getByTestId('conv-search-input')
     fireEvent.change(convSearchInput, { target: { value: 'legacy' } })
@@ -539,7 +568,10 @@ describe('Review shortcuts (A/F/S/D), input guards, quick Worktree Diff, and pag
       expect(calls.some((c) => c.url.includes('/api/conversations') && c.url.includes('query=legacy'))).toBe(true)
     })
     await waitFor(() => {
-      expect(within(listView).getByText(/Legacy Auth Migration/)).toBeInTheDocument()
+      expect(within(listView).getAllByLabelText(/Bind existing conversation|关联已有 Antigravity 会话/i).length).toBeGreaterThan(0)
     })
+    fireEvent.click(within(listView).getAllByLabelText(/Bind existing conversation|关联已有 Antigravity 会话/i)[0])
+    expect(screen.getByText(/Legacy Auth Migration/)).toBeInTheDocument()
+    fireEvent.keyDown(window, { key: 'Escape' })
   })
 })

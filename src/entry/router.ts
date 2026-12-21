@@ -5,7 +5,7 @@
  * All API routes use exact pathnames (no `:id` path parameters) because
  * Antigravity's `sidecar_sdk` dispatches APIs via exact `Map.get(url.pathname)`.
  */
-import { DomainError, readHostThemeMode, type BoardService } from '../host/index.ts'
+import { DomainError, readHostThemeMode, readHostThemeSnapshot, type BoardService } from '../host/index.ts'
 import type {
   BatchTaskAction,
   ConversationRole,
@@ -46,7 +46,11 @@ function asNumber(value: unknown): number | undefined {
   return undefined
 }
 
-export function buildBoardApiRoutes(service: BoardService): RouteDef[] {
+export interface BoardApiRouterOptions {
+  getStandaloneUrl?: () => string | undefined
+}
+
+export function buildBoardApiRoutes(service: BoardService, options: BoardApiRouterOptions = {}): RouteDef[] {
   return [
     {
       method: 'GET',
@@ -64,6 +68,8 @@ export function buildBoardApiRoutes(service: BoardService): RouteDef[] {
         revision: service.db.getRevision(),
         serverTime: Date.now(),
         hostTheme: readHostThemeMode(service.paths.geminiConfigDir),
+        hostThemeSnapshot: readHostThemeSnapshot(service.paths.geminiConfigDir),
+        ...(options.getStandaloneUrl?.() ? { standaloneUrl: options.getStandaloneUrl() } : {}),
         focus: service.getFocusRequest(),
       }),
     },
@@ -76,7 +82,10 @@ export function buildBoardApiRoutes(service: BoardService): RouteDef[] {
           ? activeRaw.split('|').map((s) => s.trim()).filter(Boolean)
           : []
         const includeArchived = asBoolean(data.includeArchived) ?? true
-        return service.getSnapshot({ includeArchived, activeWorkspacePaths })
+        const conversationId = asString(data.conversationId)?.trim() || undefined
+        const snap = service.getSnapshot({ includeArchived, activeWorkspacePaths, conversationId })
+        const standaloneUrl = options.getStandaloneUrl?.()
+        return standaloneUrl ? { ...snap, standaloneUrl } : snap
       },
     },
     {
@@ -197,7 +206,8 @@ export function buildBoardApiRoutes(service: BoardService): RouteDef[] {
       handler: (data) => {
         const taskId = String(data.taskId ?? '').trim()
         if (!taskId) throw new DomainError('task-not-found', 'taskId is required.')
-        const focus = service.requestFocusTask(taskId)
+        const conversationId = asString(data.conversationId)?.trim() || undefined
+        const focus = service.requestFocusTask(taskId, conversationId ? { conversationId } : {})
         return { ok: true, focus, revision: service.db.getRevision() }
       },
     },
@@ -261,6 +271,7 @@ export function buildBoardApiRoutes(service: BoardService): RouteDef[] {
           subPhase: data.subPhase as TaskSubPhase | undefined,
           blockedReason: data.blockedReason as string | null | undefined,
           nextAction: data.nextAction as string | null | undefined,
+          summary: asString(data.summary),
           force: asBoolean(data.force),
           sortOrder: asNumber(data.sortOrder),
           source: 'ui',
@@ -376,14 +387,31 @@ export function buildBoardApiRoutes(service: BoardService): RouteDef[] {
     {
       method: 'POST',
       path: '/api/tasks/subgoal/update',
-      handler: (data) => {
-        const task = service.updateSubgoal(
+      handler: async (data) => {
+        const res = await service.updateSubgoalAndHandoff(
           String(data.taskId ?? ''),
           String(data.subgoalId ?? ''),
           (data.patch ?? data) as never,
           'ui',
         )
-        return { ok: true, task, revision: service.db.getRevision() }
+        return {
+          ok: true,
+          task: res.task,
+          ...(res.dispatchedConversationId ? { dispatchedConversationId: res.dispatchedConversationId } : {}),
+          revision: service.db.getRevision(),
+        }
+      },
+    },
+    {
+      method: 'POST',
+      path: '/api/tasks/prep-dispatch',
+      handler: async (data) => {
+        const res = await service.dispatchPrepConversation(String(data.taskId ?? ''), {
+          prompt: String(data.prompt ?? ''),
+          subgoalId: asString(data.subgoalId),
+          source: 'ui',
+        })
+        return { ok: true, ...res, revision: service.db.getRevision() }
       },
     },
     {
@@ -523,6 +551,19 @@ export function buildBoardApiRoutes(service: BoardService): RouteDef[] {
           source: 'ui',
         })
         return { ok: true, ...res, revision: service.db.getRevision() }
+      },
+    },
+    {
+      method: 'POST',
+      path: '/api/tasks/review/dispatch',
+      handler: async (data) => {
+        const res = await service.dispatchAdversarialReview(String(data.taskId ?? ''), {
+          model: asString(data.model),
+          reasoningEffort: asString(data.reasoningEffort),
+          extraInstruction: asString(data.extraInstruction),
+          source: 'ui',
+        })
+        return { ...res, revision: service.db.getRevision() }
       },
     },
     {

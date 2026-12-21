@@ -182,7 +182,7 @@ export class BoardScheduler {
 
   constructor(
     private readonly service: BoardService,
-    private readonly intervalMs = 15_000,
+    private readonly intervalMs = 60_000,
     options: { ttlMs?: number; now?: () => number; ownerId?: string } = {},
   ) {
     this.owner = new SidecarOwner(service.db.dbPath, {

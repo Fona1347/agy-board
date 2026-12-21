@@ -1,11 +1,36 @@
 import type { CSSProperties } from 'react'
 import { useSortable } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
-import { Check, CheckCircle2, ChevronUp, ChevronsUp, Columns2, ExternalLink, GitBranch, ShieldAlert, Timer } from 'lucide-react'
+import {
+  Bot,
+  Check,
+  CheckCircle2,
+  ChevronUp,
+  ChevronsUp,
+  Clock,
+  Columns2,
+  ExternalLink,
+  FileText,
+  GitBranch,
+  ShieldAlert,
+  Timer,
+} from 'lucide-react'
 import { requiresPermissionConfirmation } from '../../core/handover.ts'
+import {
+  formatObjectiveReceipt,
+  isSystemReviewBoilerplate,
+  resolveReviewReceipt,
+} from '../../core/review-receipt.ts'
 import { hasOpenExecution, type TaskPermission, type TaskRecord } from '../../core/types.ts'
 import { formatPhaseSubPhaseLabel, tr, type Locale } from '../i18n.ts'
-import { formatCreatedStamp, formatRelativeAge, formatShortDue, formatWorkspaceBadge, latestPrimaryConversation } from '../utils.ts'
+import {
+  firstLinePreview,
+  formatCreatedStamp,
+  formatRelativeAge,
+  formatShortDue,
+  formatWorkspaceBadge,
+  latestPrimaryConversation,
+} from '../utils.ts'
 import { isRecurringActiveSchedule, ScheduleMicroBadge } from './ScheduleComposer.tsx'
 import { formatElapsedTimer } from '../viewFilters.ts'
 import { StatusGlyph } from './StatusGlyph.tsx'
@@ -14,6 +39,7 @@ export function resolveTaskTintClass(task: TaskRecord, needsPerm: boolean): stri
   if (task.phase === 'needs_you') {
     if (needsPerm || task.subPhase === 'needs_input' || task.subPhase === 'reminder_due') return 'tint-warn'
     if (task.subPhase === 'blocked') return 'tint-danger'
+    if (task.subPhase === 'human_turn') return 'tint-human'
     return 'tint-ok'
   }
   if (task.phase === 'active') return 'tint-active'
@@ -24,7 +50,13 @@ export function resolveTaskTintClass(task: TaskRecord, needsPerm: boolean): stri
 export function resolveNeedsYouBadgeClass(task: TaskRecord, needsPerm: boolean): string {
   if (needsPerm || task.subPhase === 'needs_input' || task.subPhase === 'reminder_due') return 'badge-warn'
   if (task.subPhase === 'blocked') return 'badge-danger'
+  if (task.subPhase === 'human_turn') return 'badge-human'
   return 'badge-ok'
+}
+
+function formatReminderClock(epoch: number): string {
+  const d = new Date(epoch)
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
 }
 
 export interface TaskCardProps {
@@ -33,12 +65,16 @@ export interface TaskCardProps {
   sessionDefaultPermission: TaskPermission
   now: number
   compact?: boolean
+  minimalKanban?: boolean
+  selected?: boolean
   showWorkspaceTag?: boolean
   interactiveWrapper?: boolean
+  isCurrentConversation?: boolean
   onOpen: (taskId: string) => void
   onFilterWorkspace: (workspaceKey: string) => void
   onToggleManualComplete?: (task: TaskRecord) => void
   onJump?: (conversationId: string, options?: { split?: 'right' }) => void
+  onJumpTask?: (taskId: string, conversationId: string, options?: { split?: 'right' }) => void
   onConfirmPermission?: (taskId: string) => void
   onApproveAndClose?: (taskId: string) => void
   onApproveDraft?: (task: TaskRecord) => void
@@ -51,17 +87,22 @@ export function TaskCard({
   sessionDefaultPermission,
   now,
   compact = false,
+  minimalKanban: _minimalKanban = false,
+  selected = false,
   showWorkspaceTag = true,
   interactiveWrapper = true,
+  isCurrentConversation = false,
   onOpen,
   onFilterWorkspace,
   onToggleManualComplete,
   onJump,
+  onJumpTask,
   onConfirmPermission,
   onApproveAndClose,
   onApproveDraft,
   onAcceptScheduleCycle,
 }: TaskCardProps) {
+  const taskKind = task.taskKind ?? 'agent'
   const needsPerm = requiresPermissionConfirmation(task, sessionDefaultPermission)
   const openExecution = hasOpenExecution(task)
   const primaryConv = latestPrimaryConversation(task)
@@ -97,13 +138,39 @@ export function TaskCard({
     : {}
 
   const tintClass = resolveTaskTintClass(task, needsPerm)
+  const receipt = resolveReviewReceipt(task)
+  const fileCount = receipt ? receipt.fileRefCount : task.refs.filter((r) => r.kind === 'file').length
+  const activeSubgoal = task.subgoals.find((s) => s.status === 'in_progress') ?? task.subgoals.find((s) => s.status === 'open')
+  const sandboxLabel = task.worktreeBranch || activeSubgoal?.sandboxDir || ''
+  const reminderClock = task.reminderAt !== undefined && task.phase !== 'closed' ? formatReminderClock(task.reminderAt) : ''
+  const safeBlocked =
+    task.blockedReason && !isSystemReviewBoilerplate(task.blockedReason) ? task.blockedReason : ''
+  const safeNext =
+    task.nextAction && !isSystemReviewBoilerplate(task.nextAction) ? task.nextAction : ''
+  const safeDesc = firstLinePreview(task.description)
+  const preferOpenSession = Boolean(receipt?.hasCodeChanges && primaryConv)
+  const canJump = Boolean(onJumpTask || onJump)
+  const triggerJump = (conversationId: string, opts?: { split?: 'right' }) => {
+    if (onJumpTask) {
+      onJumpTask(task.id, conversationId, opts)
+    } else if (onJump) {
+      if (opts) onJump(conversationId, opts)
+      else onJump(conversationId)
+    }
+  }
 
   // Hóng InboxCard: ONLY needs_you cards expose compact action buttons
   if (task.phase === 'needs_you' && !compact) {
     const statusLabel = formatPhaseSubPhaseLabel(task.phase, task.subPhase, locale)
+    const receiptLineText = receipt
+      ? (receipt.source === 'objective'
+          ? (safeBlocked || safeNext || formatObjectiveReceipt(receipt, locale))
+          : receipt.summary)
+      : (safeBlocked || safeNext || safeDesc)
+
     return (
       <div
-        className={`task-card is-inbox${tintClass ? ` ${tintClass}` : ''}${isIgnored ? ' is-ignored' : ''}`}
+        className={`task-card is-inbox${tintClass ? ` ${tintClass}` : ''}${isIgnored ? ' is-ignored' : ''}${isCurrentConversation ? ' is-current-session' : ''}${selected ? ' is-selected' : ''}`}
         onClick={() => onOpen(task.id)}
         {...interactiveProps}
         data-testid={`task-card-${task.id}`}
@@ -116,12 +183,16 @@ export function TaskCard({
             <div className="card-title">{task.title}</div>
           </div>
           <div className="card-right-tags">
-            {isIgnored && <span className="badge">{tr(locale, 'ignoredPill')}</span>}
+            {isCurrentConversation && (
+              <span className="current-session-pill" data-testid={`current-session-pill-${task.id}`}>
+                {tr(locale, 'currentSessionBadge')}
+              </span>
+            )}
             <span className={`badge ${resolveNeedsYouBadgeClass(task, needsPerm)}`}>{statusLabel}</span>
           </div>
         </div>
 
-        {(task.blockedReason || task.nextAction || dueInfo || task.schedule || task.reminderAt !== undefined || (showWorkspaceTag && !wsBadge.isUnbound) || rollup.total > 0) && (
+        {(rollup.total > 0 || fileCount > 0 || sandboxLabel || task.timeSlot || reminderClock || dueInfo || task.schedule || (showWorkspaceTag && !wsBadge.isUnbound)) && (
           <div className="card-footer-left">
             {rollup.total > 0 && (
               <span className="mini-progress-wrap">
@@ -134,6 +205,24 @@ export function TaskCard({
                 <span>
                   {rollup.done}/{rollup.total}
                 </span>
+              </span>
+            )}
+            {fileCount > 0 && (
+              <span className="receipt-obj-chip tabular-nums" data-testid={`card-file-count-${task.id}`}>
+                <FileText size={10} aria-hidden="true" />
+                <span>{fileCount} {locale === 'zh' ? '产出' : tr(locale, 'fileChangesCount')}</span>
+              </span>
+            )}
+            {sandboxLabel && (
+              <span className="badge card-worktree-badge" title={task.worktreePath || sandboxLabel}>
+                <GitBranch size={10} aria-hidden="true" />
+                <span>{sandboxLabel}</span>
+              </span>
+            )}
+            {task.timeSlot && (
+              <span className="badge tabular-nums">
+                <Clock size={10} aria-hidden="true" />
+                <span>{task.timeSlot}</span>
               </span>
             )}
             {dueInfo && (
@@ -156,11 +245,24 @@ export function TaskCard({
                 {wsBadge.label}
               </button>
             )}
-            {(task.blockedReason || task.nextAction) && (
-              <span className="card-subtext" title={task.blockedReason || task.nextAction}>
-                {task.blockedReason || task.nextAction}
-              </span>
+          </div>
+        )}
+
+        {receiptLineText && (
+          <div
+            className={`card-subtext${receipt ? ' is-receipt' : ''}`}
+            title={receiptLineText}
+            data-testid={`card-receipt-${task.id}`}
+          >
+            {receipt?.source === 'ai' && (
+              <>
+                <Bot size={11} className="receipt-bot-icon" aria-hidden="true" />
+                <span className="receipt-tag">{tr(locale, 'aiReceiptTag')}</span>
+              </>
             )}
+            <span className={`receipt-line-text${receipt?.source === 'error' ? ' receipt-err-text' : ''}`}>
+              {receiptLineText}
+            </span>
           </div>
         )}
 
@@ -182,12 +284,12 @@ export function TaskCard({
               </button>
             )}
 
-            {primaryConv && onJump && (
-              <>
+            {primaryConv && canJump && (
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3, flexWrap: 'nowrap' }}>
                 <button
                   type="button"
-                  className="btn btn-xs"
-                  onClick={() => onJump(primaryConv.conversationId)}
+                  className={`btn btn-xs${preferOpenSession ? ' btn-primary' : ''}`}
+                  onClick={() => triggerJump(primaryConv.conversationId)}
                   title={primaryConv.title || primaryConv.conversationId}
                 >
                   <ExternalLink size={11} />
@@ -196,20 +298,20 @@ export function TaskCard({
                 <button
                   type="button"
                   className="btn btn-xs btn-ghost"
-                  onClick={() => onJump(primaryConv.conversationId, { split: 'right' })}
+                  onClick={() => triggerJump(primaryConv.conversationId, { split: 'right' })}
                   aria-label={tr(locale, 'splitRight')}
-                  title={tr(locale, 'splitRight')}
+                  title={`${tr(locale, 'splitRight')} · ${locale === 'zh' ? '右侧分屏对照查看此对话' : 'Compare conversation side-by-side'}`}
                 >
                   <Columns2 size={11} />
                 </button>
-              </>
+              </span>
             )}
 
             {!needsPerm && !openExecution && rollup.requiredRemaining === 0 && (
               isRecurringActiveSchedule(task) && (onAcceptScheduleCycle || onApproveAndClose) ? (
                 <button
                   type="button"
-                  className="btn btn-xs btn-primary"
+                  className="btn btn-xs btn-ok"
                   onClick={() => (onAcceptScheduleCycle ?? onApproveAndClose)!(task.id)}
                 >
                   <CheckCircle2 size={11} />
@@ -218,7 +320,7 @@ export function TaskCard({
               ) : onApproveAndClose ? (
                 <button
                   type="button"
-                  className="btn btn-xs btn-primary"
+                  className="btn btn-xs btn-ok"
                   onClick={() => onApproveAndClose(task.id)}
                 >
                   <CheckCircle2 size={11} />
@@ -249,7 +351,7 @@ export function TaskCard({
 
   return (
     <div
-      className={`task-card${tintClass ? ` ${tintClass}` : ''}${isIgnored ? ' is-ignored' : ''}`}
+      className={`task-card${tintClass ? ` ${tintClass}` : ''}${isIgnored ? ' is-ignored' : ''}${isCurrentConversation ? ' is-current-session' : ''}${selected ? ' is-selected' : ''}`}
       onClick={() => onOpen(task.id)}
       {...interactiveProps}
       data-testid={`task-card-${task.id}`}
@@ -271,36 +373,68 @@ export function TaskCard({
         </div>
 
         <div className="card-right-tags">
+          {isCurrentConversation && (
+            <span className="current-session-pill" data-testid={`current-session-pill-${task.id}`}>
+              {tr(locale, 'currentSessionBadge')}
+            </span>
+          )}
           {elapsedText && (
-            <span className="badge card-elapsed-pill tabular-nums" data-testid={`elapsed-${task.id}`}>
+            <span className="badge badge-active card-elapsed-pill tabular-nums" data-testid={`elapsed-${task.id}`}>
               <Timer size={10} aria-hidden="true" />
               <span>{elapsedText}</span>
             </span>
           )}
-          {task.priority === 'urgent' && (
+          {!elapsedText && task.phase === 'todo' && task.subPhase === 'draft' && (
+            <span className="badge badge-warn" title={tr(locale, 'draftBadge')}>
+              {tr(locale, 'draftBadge')}
+            </span>
+          )}
+          {!elapsedText && task.phase === 'on_hold' && <span className="badge badge-danger">{tr(locale, 'blockedPill')}</span>}
+          {!elapsedText && task.priority === 'urgent' && (
             <span className="prio-chip is-urgent" title={locale === 'zh' ? '紧急' : 'Urgent'}>
               <ChevronsUp size={13} aria-hidden="true" />
             </span>
           )}
-          {task.priority === 'high' && (
+          {!elapsedText && task.priority === 'high' && (
             <span className="prio-chip" title={locale === 'zh' ? '高优先级' : 'High priority'}>
               <ChevronUp size={13} aria-hidden="true" />
             </span>
           )}
-          {isIgnored && <span className="badge">{tr(locale, 'ignoredPill')}</span>}
-          {task.phase === 'todo' && task.subPhase === 'draft' && (
-            <span className="badge badge-warn" title={tr(locale, 'draftBanner')}>
-              {tr(locale, 'draftBadge')}
-            </span>
-          )}
-          {task.phase === 'on_hold' && <span className="badge badge-danger">{tr(locale, 'blockedPill')}</span>}
         </div>
       </div>
 
-      {!compact && (task.blockedReason || task.nextAction) && (
-        <div className="card-subtext" title={task.blockedReason || task.nextAction}>
-          {task.blockedReason || task.nextAction}
-        </div>
+      {!compact && receipt ? (
+        (() => {
+          const receiptDisplayText =
+            receipt.summary || safeBlocked || safeNext || formatObjectiveReceipt(receipt, locale) || safeDesc
+          return (
+            <div
+              className="card-subtext is-receipt"
+              title={receiptDisplayText}
+              data-testid={`card-receipt-${task.id}`}
+            >
+              {receipt.source === 'ai' && (
+                <>
+                  <Bot size={11} className="receipt-bot-icon" aria-hidden="true" />
+                  <span className="receipt-tag">{tr(locale, 'aiReceiptTag')}</span>
+                </>
+              )}
+              <span className={`receipt-line-text${receipt.source === 'error' ? ' receipt-err-text' : ''}`}>
+                {receiptDisplayText}
+              </span>
+            </div>
+          )
+        })()
+      ) : (
+        !compact && (safeBlocked || safeNext || safeDesc) && (
+          <div
+            className="card-subtext"
+            title={safeBlocked || safeNext || safeDesc}
+            data-testid={`card-subtext-${task.id}`}
+          >
+            {safeBlocked || safeNext || safeDesc}
+          </div>
+        )
       )}
 
       {nextOpenSubgoal && (
@@ -321,10 +455,16 @@ export function TaskCard({
               </span>
             </span>
           )}
-          {isActivePhase && task.worktreeBranch && (
-            <span className="badge card-worktree-badge" title={task.worktreePath || task.worktreeBranch}>
+          {!compact && fileCount > 0 && (
+            <span className="receipt-obj-chip tabular-nums" data-testid={`card-file-count-${task.id}`}>
+              <FileText size={10} aria-hidden="true" />
+              <span>{fileCount} {locale === 'zh' ? '产出' : tr(locale, 'fileChangesCount')}</span>
+            </span>
+          )}
+          {sandboxLabel && (isActivePhase || !compact) && (
+            <span className="badge card-worktree-badge" title={task.worktreePath || sandboxLabel}>
               <GitBranch size={10} aria-hidden="true" />
-              <span>{task.worktreeBranch}</span>
+              <span>{sandboxLabel}</span>
             </span>
           )}
           {dueInfo ? (
@@ -333,6 +473,13 @@ export function TaskCard({
               style={{ fontSize: 11 }}
             >
               {dueInfo.text}
+            </span>
+          ) : reminderClock &&
+            taskKind === 'human' &&
+            !(!task.schedule && task.reminderAt !== undefined && (task.remindedAt === undefined || task.remindedAt < task.reminderAt)) ? (
+            <span className="text-muted tabular-nums" style={{ fontSize: 11 }}>
+              <Clock size={10} style={{ display: 'inline', verticalAlign: '-1px', marginRight: 3 }} />
+              {reminderClock}
             </span>
           ) : (
             task.phase !== 'closed' && (() => {
@@ -382,7 +529,7 @@ export function TaskCard({
               <span>{locale === 'zh' ? '通过' : 'Approve'}</span>
             </button>
           )}
-          {isActivePhase && !compact && primaryConv && onJump && (
+          {isActivePhase && !compact && primaryConv && canJump && (
             <button
               type="button"
               className="btn btn-xs btn-ghost card-active-jump-btn"
@@ -391,7 +538,7 @@ export function TaskCard({
               onPointerDown={(e) => e.stopPropagation()}
               onClick={(e) => {
                 e.stopPropagation()
-                onJump(primaryConv.conversationId)
+                triggerJump(primaryConv.conversationId)
               }}
             >
               ↗

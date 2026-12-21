@@ -1,13 +1,28 @@
 ---
 name: agy-board
 description: >-
-  Manage workspace-bound Todo/Kanban cards, subgoals, reminders, schedules,
-  freeze handovers, and cross-workspace session dispatch on Agy Board.
+  Manage workspace-bound Todo/Kanban cards, subgoals, deliverables, reminders,
+  schedules, freeze handovers, and cross-workspace session dispatch on Agy Board.
   Use whenever the user says "记个待办", "加到看板", "记个 todo", "建张卡",
-  "先记下来", "回头再做", "记个想法", "看看看板", "有哪些待办", "优先级最高",
-  "下一步做什么", "提醒我", "定个定时", "派发任务", "冻结交接", "关闭/归档任务",
-  or asks to add, inspect, schedule, or dispatch multi-session tasks on Agy Board.
-  Don't use for trivial one-turn edits, pure Q&A, or Google Calendar events.
+  "记一下", "先记下来", "回头再做", "后续跟进", "看板灵感", "看板想法",
+  "看板直觉", "看板判断", "科研灵感", "科研想法", "记个灵感", "记个直觉",
+  "临时判断", "记个想法", "放进想法池", "看板有啥", "看板待办", "看板清单",
+  "哪些需要我处理", "查任务进度", "下阶段任务", "优先级最高", "下一步做什么",
+  "拆解子目标", "同步计划到看板", "登记产出", "提醒我", "定个定时", "周期巡检",
+  "派发任务", "开跑", "打回返工", "冻结交接", "先挂起", "验收看板任务",
+  "关闭/归档任务", or in English "add a todo", "add to board", "create a card",
+  "stage a draft", "save for later", "park this", "put in backlog",
+  "follow up later", "research idea", "log an intuition", "capture a hunch",
+  "park an idea", "save to idea pool", "check board", "show my board",
+  "what's on my board", "what's running", "needs attention", "what's next",
+  "highest priority", "next ready task", "break down into subgoals",
+  "plan to board", "register deliverable", "remind me", "set a reminder",
+  "schedule task", "run daily/weekly", "dispatch task", "resume/rework task",
+  "freeze handover", "put on hold", "close/archive task", or asks to track,
+  inspect, break down, schedule, hand off, or dispatch multi-session tasks on
+  Agy Board.
+  Don't use for trivial one-turn edits, inline code TODO comments, pure Q&A,
+  or external Google Calendar events.
 ---
 
 # Agy Board Workflow
@@ -16,31 +31,40 @@ Use `agy-board` MCP tools (`board_*`) whenever the user wants to track multi-ses
 
 ## Intent Routing (Quick Reference)
 
-| User Intent (ZH / EN) | Primary MCP Tool |
-| :--- | :--- |
-| 记个待办 / 加到看板 / 建张卡 / 先记下来 / 回头再做 / add to board | `board_create` (lands in `todo/draft`) |
-| 看看看板 / 有哪些待办 / 查任务进度 / check board | `board_list` / `board_get` / `board_card` |
-| 下一步做什么 / 优先级最高 / next ready task | `next_ready_task` / `board_list` |
-| 提醒我 / 定个定时 / 每天或每周跑一次 / schedule task | `board_schedule` or `board_update` (`reminderAt`) |
-| 开跑 / 派发任务 / 冻结交接 / 结单归档 / dispatch or close | `board_dispatch` / `board_update` (`freeze`) / `board_transition` |
+| User Intent (ZH) | User Intent (EN) | Primary MCP Tool |
+| :--- | :--- | :--- |
+| 记个待办 / 加到看板 / 记个 todo / 建张卡 / 记一下 / 先记下来 / 回头再做 / 后续跟进 | add a todo / add to board / create a card / stage a draft / save for later / park this / follow up later | `board_create` (lands in `todo/draft`) |
+| 看板灵感 / 看板想法 / 看板直觉 / 看板判断 / 科研灵感 / 科研想法 / 记个灵感 / 记个直觉 / 临时判断 / 记个想法 / 放进想法池 | research idea / log an intuition / capture a hunch / park an idea / save to idea pool / put in backlog | `board_create` (`phase: 'todo', subPhase: 'backlog'`, tag `idea`) |
+| 看板有啥 / 看板待办 / 看板清单 / 哪些需要我处理 / 正在跑什么 / 查任务进度 / 查下工作区 | check board / show my board / list tasks / what's on my board / what's running / needs attention / list workspaces | `board_list` / `board_get` / `board_card` / `board_workspaces` |
+| 下阶段任务 / 优先级最高 / 下一步做什么 | next ready task / what's next / what should I work on next / highest priority | `next_ready_task` / `board_list` |
+| 拆解子目标 / 同步计划到看板 / 加或完成子目标 / 登记产出或交付物 / 补条进度备注 | break down into subgoals / plan to board / update or complete subgoal / register deliverable or ref / add progress note | `board_plan_breakdown` / `plan_to_board` / `board_subgoal_update` / `board_ref_add` / `board_comment_add` |
+| 提醒我 / 设个提醒 / 定个定时 / 周期巡检 / 每天或每周自动跑 | remind me / set a reminder / schedule task / run daily or weekly / recurring cron | `board_schedule` (`action: 'remind'` vs `'dispatch'`) or `board_update` (`reminderAt`) |
+| 开跑 / 启动任务 / 派发任务 / 恢复或返工 / 先挂起 / 冻结交接 / 验收任务 / 标记完成 / 关闭或归档 | start or dispatch task / resume or rework / put on hold / freeze handover / review or accept / close or archive | `board_dispatch` / `board_update` (`freeze`) / `board_transition` |
 
 ## Key Practices
 
-1. **Stage Drafts with Clean 3-Layer Separation (Brief / Human Notes / Contract)**:
+1. **Stage Drafts with Clean 3-Layer Separation & 3-Second Cold-Start Clarity**:
    - `board_create` from an agent lands in `todo/draft` (AI 草稿 · 待审); it cannot be dispatched until the human clicks `审校通过 → Ready`.
-   - **`description` (Task Brief)**: Keep strictly to **1–3 concise human-readable sentences (≤150 chars)**. Never dump multi-paragraph plans, checklists, or code blocks into `description`.
+   - **`title` (Short Self-Explanatory Headline)**: Keep scannable (**target ~15 chars, ≤25 chars**). Must carry **Object/Project + Purpose/Action** (`对象/项目 + 目的/动作`) so a reader understands it 3 days later without reopening the original chat. **Strictly forbid** subjectless jargon and **forbid** manual `[Reminder]` / `[TODO]` prefixes (use `taskKind` / `humanSubKind` / `tags` instead).
+   - **`description` (Task Brief — 3 Elements)**: Keep strictly to **1–3 concise human-readable sentences (≤200 chars, target 180–200)** that explicitly cover **Why (context/origin) → What (core action) → Done / Follow-up** (`为什么 → 做什么 → 怎么算完/后续动作`). Never dump multi-paragraph plans/code blocks here, and never offload core context solely to `originSummary` or bury it in Tab 2 `prompt`.
+   - **`nextAction` (Card Cover Action)**: Fill in a 1-sentence immediate action summary at creation time (especially for `human` reminder/schedule cards) so the card cover is immediately readable in Focus/List/Kanban views without opening the drawer.
    - **`prompt` + `subgoals` + `refs` (Agent Execution Contract)**: Put the complete implementation plan, constraints, acceptance subgoals (1–3 items), and key deliverable/reference pointers here.
    - **`userNotes` (Human-Exclusive Notes & Alignment Overrides)**: 100% human-owned, never locked, and strictly forbidden for agents/MCP to overwrite. Always read `userNotes` as the **highest-priority alignment override** when present, and use `board_comment_add` to append agent progress updates instead.
    - **Dispatch Snapshot Model**: Editing a task's title, brief, human notes, or contract is never blocking-frozen (even during active execution); each dispatch captures an immutable `contractSnapshot` on `task_executions` and increments `planRevision`, so edits made mid-run apply cleanly on the next dispatch or rework.
    - Record provenance: `discoveredFromTaskId` when the card came from another task, `originSummary` ("while checking X I noticed Y"), and `parentConversationId` for an untransferred `/btw` side chat so the link points to the mainline conversation.
 
-2. **Bind Every Task to a Workspace**:
-   - Call `board_workspaces` to look up Antigravity registered projects (`~/.gemini/config/projects/*.json`) or custom workspace paths.
-   - Always pass `workspaceId` or `workspacePath` to `board_create` so the board can filter by workspace and launch sessions into the right project via `ANTIGRAVITY_PROJECT_ID`.
+2. **Explicit `taskKind` / `humanSubKind` & Separate Human-Led Reminders from Agent Tasks**:
+   - Always pass `taskKind` (`'agent'` | `'human'` | `'relay'`) explicitly on `board_create` so non-agent cards never fall back to `'agent'` by accident:
+     - **`taskKind: 'agent'` (Default AI Task)**: Call `board_workspaces` to look up Antigravity registered projects or custom workspace paths, pass `workspaceId` or `workspacePath` to `board_create`, write a full `prompt` + `subgoals` + `refs`, and use `board_dispatch` (or `schedule.action: 'dispatch'`).
+     - **`taskKind: 'human'` + `humanSubKind` (`'reminder'` | `'schedule'`)**: When the user wants a personal reminder (`humanSubKind: 'reminder'`) or human-executed scheduled work (`humanSubKind: 'schedule'`), pass `taskKind: 'human'`, `humanSubKind`, `description` (with full Why/What/Done context), and `nextAction` (1-sentence cover summary). Keep `prompt`/`subgoals` minimal or use `subgoals` for human steps (do not hide critical human instructions solely inside `prompt`); do not force workspace binding if none applies, and use `reminderAt` or `board_schedule` with `action: 'remind'` (which surfaces in `needs_you/reminder_due` without launching an AI session). Route calendar-bound time-block events to Google Calendar (`gcalendar`) instead of Agy Board unless the user explicitly asks to track them on the board.
+     - **`taskKind: 'relay'` (Human ↔ AI Baton Handoff)**: Use for multi-step workflows alternating between `assignee: 'agent'` and `assignee: 'human'` subgoals.
+   - **Research ideas, intuitions & interim judgments (`todo/backlog`)**: When capturing fleeting research ideas, hunches, or judgments, call `board_create` with `phase: 'todo', subPhase: 'backlog'` and `tags: [{ name: 'idea' }]` so they land in the Backlog pool without cluttering `todo/draft` review or Kanban. Keep `description` to 1–2 concise sentences of the core insight, skip heavy `prompt`/`subgoals`, and record `originSummary` / `refs` (binding the active workspace when contextually relevant, or leaving unbound for cross-project thoughts).
+   - **Tag Hygiene (Curated + Reuse-Only; Never Auto-Create)**: Keep tags small and memorable so users actually recognize and reuse them. Default to omitting `tags` or picking **at most 1 tag** from the curated 6-tag vocabulary (`idea`, `research`, `dev`, `reminder`, `ops`, `docs`) or an already-active board tag (inspect `availableTags` returned by `board_list`). **Never invent per-card keyword tags** (do not copy title words, paper topics, or version numbers into `tags`). MCP enforces this gate automatically: unapproved tag names are omitted and returned as `recommendedTags` so you can suggest them to the human in chat instead of creating clutter.
 
 3. **Plan Breakdown with Lightweight Subgoals**:
    - Use `board_plan_breakdown` to decompose work into `required` (gate completion) vs `optional` subgoals with dependencies.
    - Update progress via `board_subgoal_update`. Once all `required` subgoals are `done`, an active task automatically moves to `needs_you` (`review`).
+   - When completing the final required subgoal with `board_subgoal_update` (or moving a no-subgoal task to `needs_you/review` via `board_transition`), pass a concise 1-sentence factual `summary` (**target ≤40 Chinese chars**, max 240 chars): what was done + verification status + any unverified risks (plain text, no code blocks/tables/filler).
 
 4. **TaskSpace Deliverable Pointers**:
    - Register produced files, URLs, commands, or artifacts via `board_ref_add`. Only registered pointers can be previewed in the Aux Pane.

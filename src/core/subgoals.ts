@@ -1,7 +1,47 @@
 /**
  * Lightweight subgoal rollup, dependency cycle validation, and close-gating.
  */
-import type { SubgoalRecord, SubgoalRollup } from './types.ts'
+import type { StepAssignee, SubgoalRecord, SubgoalRollup } from './types.ts'
+
+export interface ParsedSubgoalLine {
+  title: string
+  assignee: StepAssignee
+  required: boolean
+}
+
+export function parseSubgoalLines(
+  rawText: string,
+  defaultAssignee: StepAssignee = 'agent',
+): ParsedSubgoalLine[] {
+  const lines = rawText
+    .split(/\r?\n/)
+    .map((l) => l.replace(/^\s*(?:[-*•]|\d+[.)、])\s*/, '').trim())
+    .filter(Boolean)
+  const out: ParsedSubgoalLine[] = []
+  for (const rawLine of lines) {
+    let text = rawLine
+    let assignee: StepAssignee = defaultAssignee
+    let required = true
+    for (let pass = 0; pass < 2; pass++) {
+      if (/^\[(我|人工|human)\]/i.test(text)) {
+        assignee = 'human'
+        text = text.replace(/^\[(我|人工|human)\]\s*/i, '').trim()
+      } else if (/^\[(AI|agent)\]/i.test(text)) {
+        assignee = 'agent'
+        text = text.replace(/^\[(AI|agent)\]\s*/i, '').trim()
+      } else if (/^\[(可选|optional)\]/i.test(text)) {
+        required = false
+        text = text.replace(/^\[(可选|optional)\]\s*/i, '').trim()
+      } else if (/^\[(必达|required)\]/i.test(text)) {
+        required = true
+        text = text.replace(/^\[(必达|required)\]\s*/i, '').trim()
+      }
+    }
+    if (!text) continue
+    out.push({ title: text, assignee, required })
+  }
+  return out
+}
 
 export function computeSubgoalRollup(subgoals: readonly SubgoalRecord[]): SubgoalRollup {
   let done = 0

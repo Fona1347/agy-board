@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { TaskRecord } from '../src/core/types.ts'
-import { formatCreatedStamp, sortTasksByDeadline } from '../src/client/utils.ts'
+import { formatCreatedStamp, latestPrimaryConversation, sortTasksByDeadline } from '../src/client/utils.ts'
 import {
   classifyScheduleBucket,
   classifyStatusBucket,
@@ -266,7 +266,7 @@ describe('Three-view pure filtering, grouping & sorting logic', () => {
     expect(classifyScheduleBucket(a)).toBe('unscheduled')
   })
 
-  it('orders overdue -> earliest DDL -> undated newest-created-first across Focus, Kanban, and List (due) and formats createdAt stamp', () => {
+  it('orders overdue -> earliest DDL -> undated most-recently-updated-first across Focus, Kanban, and List (due) and formats createdAt stamp', () => {
     const now = new Date(2026, 10, 25, 18, 0, 0).getTime()
     const overdueOld = mkTask({
       id: 't-overdue-old',
@@ -291,15 +291,31 @@ describe('Three-view pure filtering, grouping & sorting logic', () => {
       title: 'Undated Old',
       priority: 'high',
       createdAt: now - 9 * 86_400_000,
+      updatedAt: now - 9 * 86_400_000,
     })
     const undatedNew = mkTask({
       id: 't-undated-new',
       title: 'Undated New',
       priority: 'low',
       createdAt: now - 30 * 60_000,
+      updatedAt: now - 30 * 60_000,
     })
-    const mixed = [undatedOld, dueSoon, overdueRecent, undatedNew, overdueOld]
-    const expectedOrder = ['t-overdue-old', 't-overdue-recent', 't-due-soon', 't-undated-new', 't-undated-old']
+    const undatedRecentlyEdited = mkTask({
+      id: 't-undated-edited',
+      title: 'Undated Recently Edited',
+      priority: 'normal',
+      createdAt: now - 3 * 86_400_000,
+      updatedAt: now - 5_000,
+    })
+    const mixed = [undatedOld, dueSoon, overdueRecent, undatedNew, undatedRecentlyEdited, overdueOld]
+    const expectedOrder = [
+      't-overdue-old',
+      't-overdue-recent',
+      't-due-soon',
+      't-undated-edited',
+      't-undated-new',
+      't-undated-old',
+    ]
 
     expect(sortTasksByDeadline(mixed).map((t) => t.id)).toEqual(expectedOrder)
     expect(sortListTasks(mixed, 'due').map((t) => t.id)).toEqual(expectedOrder)
@@ -307,7 +323,7 @@ describe('Three-view pure filtering, grouping & sorting logic', () => {
 
     const part = partitionFocusTasks(mixed, now)
     expect(part.todayTodos.map((t) => t.id)).toEqual(['t-overdue-old', 't-overdue-recent', 't-due-soon'])
-    expect(part.quietPool.map((t) => t.id)).toEqual(['t-undated-new', 't-undated-old'])
+    expect(part.quietPool.map((t) => t.id)).toEqual(['t-undated-edited', 't-undated-new', 't-undated-old'])
 
     const todayStamp = formatCreatedStamp(now - 30 * 60_000, now, 'zh')
     expect(todayStamp.label).toContain('今天')
@@ -316,5 +332,37 @@ describe('Three-view pure filtering, grouping & sorting logic', () => {
     const staleStamp = formatCreatedStamp(now - 9 * 86_400_000, now, 'zh')
     expect(staleStamp.label).toContain('9天')
     expect(staleStamp.isStale).toBe(true)
+  })
+
+  it('excludes origin and reference conversations from latestPrimaryConversation so Ready cards keep Start Session CTA', () => {
+    const withOriginOnly = mkTask({
+      id: 't-origin-only',
+      title: 'AI Created Card',
+      conversations: [
+        { taskId: 't-origin-only', conversationId: 'conv-origin', role: 'origin', linkedAt: 1000 },
+        { taskId: 't-origin-only', conversationId: 'conv-ref', role: 'reference', linkedAt: 2000 },
+      ],
+    })
+    expect(latestPrimaryConversation(withOriginOnly)).toBeUndefined()
+
+    const withWorker = mkTask({
+      id: 't-worker',
+      title: 'Worker Card',
+      conversations: [
+        { taskId: 't-worker', conversationId: 'conv-origin', role: 'origin', linkedAt: 1000 },
+        { taskId: 't-worker', conversationId: 'conv-worker', role: 'worker', linkedAt: 2000 },
+      ],
+    })
+    expect(latestPrimaryConversation(withWorker)?.conversationId).toBe('conv-worker')
+
+    const withPrimary = mkTask({
+      id: 't-primary',
+      title: 'Primary Card',
+      conversations: [
+        { taskId: 't-primary', conversationId: 'conv-primary', role: 'primary', linkedAt: 1000 },
+        { taskId: 't-primary', conversationId: 'conv-origin', role: 'origin', linkedAt: 2000 },
+      ],
+    })
+    expect(latestPrimaryConversation(withPrimary)?.conversationId).toBe('conv-primary')
   })
 })
