@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import {
   computeSubgoalRollup, nextExecutableStep, reconcilePhaseStatus, redactSensitive, sanitizeFreezeSnapshot,
-  stepInstruction, unblockedSubgoals, type ExecutionOutcome, type SubgoalRecord, type TaskFreeze, type TaskPhase, type TaskSubPhase,
+  availableSteps, isStepComplete, parseRunScope, runBoundary, selectedSteps, stepInstruction, type RunnerMode, type ExecutionOutcome, type SubgoalRecord, type TaskFreeze, type TaskPhase, type TaskSubPhase,
 } from '../core/index.ts'
 import type { BoardDatabase } from './db.ts'
 
@@ -10,7 +10,7 @@ export const HOST_LIMITS = new Set(['MAX_TOKEN_BUDGET_EXCEEDED', 'MAX_INVOCATION
 export type HookDecision = { decision: 'allow' } | { decision: 'continue'; reason: string }
 
 type StopExecution = {
-  task_id: string; title: string; phase: TaskPhase; sub_phase: TaskSubPhase; runner_mode: string
+  task_id: string; title: string; phase: TaskPhase; sub_phase: TaskSubPhase; runner_mode: RunnerMode; run_scope: string | null; execution_scope: string | null
   archived_at: number | null; approved_at: number | null; write_gate: string; task_kind: string
   blocked_reason: string | null; ignored_at: number | null; snoozed_until: number | null
   id: string; subgoal_id: string | null; requested_model: string | null; continuation_count: number
@@ -85,7 +85,7 @@ export function planStop(db: BoardDatabase, input: Record<string, unknown>, now:
     transcriptPath: typeof input.transcriptPath === 'string' ? input.transcriptPath : undefined,
   }
   if (!conversationId || input.fullyIdle === false) return plan
-  const run = db.db.prepare(`SELECT t.id AS task_id, t.title, t.phase, t.sub_phase, t.runner_mode, t.task_kind,
+  const run = db.db.prepare(`SELECT t.id AS task_id, t.title, t.phase, t.sub_phase, t.runner_mode, t.task_kind, t.run_scope, e.run_scope AS execution_scope,
       t.approved_at, t.archived_at, t.write_gate, t.blocked_reason, m.ignored_at, m.snoozed_until,
       e.id, e.subgoal_id, e.requested_model, e.continuation_count, e.stalled_count, e.last_progress_fingerprint,
       EXISTS (SELECT 1 FROM task_executions x WHERE x.task_id=t.id AND x.id<>e.id AND x.ended_at IS NULL) AS has_other
@@ -116,18 +116,23 @@ export function planStop(db: BoardDatabase, input: Record<string, unknown>, now:
   }
   if (run.phase !== 'active') return plan
   const steps = stepsForStop(db, run.task_id)
-  const next = run.subgoal_id ? unblockedSubgoals(steps).find((s) => s.id === run.subgoal_id) : nextExecutableStep({ subgoals: steps })
+  const runScope = parseRunScope(run.run_scope)
+  const task = { subgoals: steps, runScope, runnerMode: run.runner_mode }
+  if (run.run_scope !== run.execution_scope || runScope?.finishedAt !== undefined) return plan
+  const next = run.subgoal_id ? availableSteps(task).find((s) => s.id === run.subgoal_id) : nextExecutableStep(task)
+  const selection = selectedSteps(task)
   const rollup = computeSubgoalRollup(steps)
+  const workRemaining = runScope ? selection.some((sg) => !isStepComplete(sg)) : rollup.requiredRemaining > 0
   const auto = (run.runner_mode === 'goal_continuous' || run.runner_mode === 'parallel') && run.task_kind !== 'human' &&
     run.ignored_at === null && (run.snoozed_until ?? 0) <= now && run.write_gate !== 'locked'
-  if (next && (next.assignee === 'human' || next.gateMode === 'manual') && rollup.requiredRemaining > 0) {
+  if (next && (next.assignee === 'human' || next.gateMode === 'manual') && workRemaining) {
     plan.target = reconcilePhaseStatus('needs_you', 'human_turn')
     return plan
   }
-  if (auto && next && rollup.requiredRemaining > 0) {
+  if (auto && next && workRemaining) {
     if (limited) {
       if (run.continuation_count < 2) {
-        plan.freeze = compactFreeze(run, steps, next, now)
+        plan.freeze = compactFreeze(run, selection, next, now)
         plan.target = run.runner_mode === 'parallel'
           ? reconcilePhaseStatus('active', 'running') : reconcilePhaseStatus('todo', 'ready')
       } else {
@@ -137,14 +142,14 @@ export function planStop(db: BoardDatabase, input: Record<string, unknown>, now:
       return plan
     }
     if (reason === 'NO_TOOL_CALL' || reason === 'COMPLETED' || reason === 'STOP') {
-      plan.fingerprint = progressFingerprint(db, run.task_id, steps, run.subgoal_id)
+      plan.fingerprint = progressFingerprint(db, run.task_id, selection, run.subgoal_id)
       plan.stalled = plan.fingerprint === run.last_progress_fingerprint ? run.stalled_count + 1 : 0
       if (plan.stalled >= 2) {
         plan.target = reconcilePhaseStatus('needs_you', 'blocked')
         plan.result = 'failed'
         plan.blockedReason = 'Two rounds without changes to steps or deliverables. Check ' + next.title
       } else {
-        plan.decision = { decision: 'continue', reason: stepInstruction(next) }
+        plan.decision = { decision: 'continue', reason: (runScope ? runBoundary(runScope) + '\n' : '') + stepInstruction(next) }
         plan.result = undefined
       }
       return plan

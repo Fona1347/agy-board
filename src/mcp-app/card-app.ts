@@ -28,7 +28,7 @@ async function bootMcpAppCard(): Promise<void> {
   if (!root) return
 
   const app = new App(
-    { name: 'agy-board-card', version: '0.2.0' },
+    { name: 'agy-board-card', version: '0.3.0' },
     {},
     { autoResize: true },
   )

@@ -78,7 +78,7 @@ describe('MCP App interactive card, board_create UI attachment, and cross-proces
         const vis = (t._meta as { ui?: { visibility?: string[] } } | undefined)?.ui?.visibility
         return Array.isArray(vis) && vis.length === 1 && vis[0] === 'app'
       })
-      expect(modelVisible).toHaveLength(16)
+      expect(modelVisible).toHaveLength(17)
       expect(appOnly).toHaveLength(5)
 
       for (const name of ['board_create', 'board_get', 'board_card', 'board_list']) {
@@ -187,7 +187,7 @@ describe('MCP App interactive card, board_create UI attachment, and cross-proces
       const maxMig = db.db
         .prepare('SELECT MAX(version) as v FROM schema_migrations')
         .get() as { v: number }
-      expect(maxMig.v).toBe(7)
+      expect(maxMig.v).toBe(8)
 
       // Verify visibility:["app"] direct card actions: userNotes save, approve_draft, approve_and_dispatch, confirm_permission
       const notesRes = await client.callTool({

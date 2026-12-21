@@ -63,7 +63,10 @@ Use `agy-board` MCP tools (`board_*`) whenever the user wants to track multi-ses
 
 3. **Plan Breakdown with Lightweight Subgoals**:
    - Use `board_plan_breakdown` to decompose work into `required` (gate completion) vs `optional` subgoals with dependencies.
-   - Update progress via `board_subgoal_update`. Once all `required` subgoals are `done`, an active task automatically moves to `needs_you` (`review`).
+   - As a read-only planner, inspect the task and publish a draft with `plan_to_board`. Include the object and purpose in a short title, why/what/done in the description, a concrete `nextAction`, file or command checks and a final independent review. Leave approval to the owner.
+   - As a worker, stay in the assigned directory. Respect dependencies and the inclusive end of `runScope`. Submit `status: 'done'` via `board_subgoal_update` for verification. Use the returned `nextStep` and `instruction` when provided. Stop on `stop: true`, pending review or a human checkpoint. Report failed checks and address the specific defect. Changing a verification command requires fresh human approval.
+   - As an assigned read-only reviewer, inspect the submitted evidence. For figures, fetch every image by index with `board_review_image` and supply `visualChecks` for each. Return `board_subgoal_verdict` with concrete issues or evidence, including `resolutions` for every open review issue. Reject unavailable evidence. Do not change files or run commands.
+   - For research steps, use the one-page brief and referenced files. Keep the original inputs read-only. If inputs change, point the owner to **Check inputs** in the board. Reruns require human confirmation.
    - When completing the final required subgoal with `board_subgoal_update` (or moving a no-subgoal task to `needs_you/review` via `board_transition`), pass a concise 1-sentence factual `summary` (**target ≤40 Chinese chars**, max 240 chars): what was done + verification status + any unverified risks (plain text, no code blocks/tables/filler).
 
 4. **TaskSpace Deliverable Pointers**:

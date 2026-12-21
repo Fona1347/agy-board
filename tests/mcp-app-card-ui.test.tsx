@@ -304,6 +304,22 @@ describe('MCP App interactive card UI (card-ui.ts)', () => {
     root.remove()
   })
 
+  it('sends changed inputs to the board for inspection instead of offering acceptance or dispatch', () => {
+    const root = document.createElement('div')
+    const controller = createCardAppController({ root, callTool: vi.fn(), locale: 'en' })
+    const task = makeCardTask({
+      taskKind: 'relay', phase: 'needs_you', subPhase: 'review',
+      subgoals: [{ id: 'plot', title: 'Check plot', status: 'done', staleInputs: [{ path: 'trial.csv', reason: 'changed' }] }],
+      subgoalRollup: { total: 1, requiredDone: 1, done: 1, requiredTotal: 1 },
+    })
+    for (const card of [task, { ...task, phase: 'todo', subPhase: 'ready' },
+      { ...task, taskKind: 'human', subgoals: [], researchBranches: [{ stale: true }] }]) {
+      controller.handleToolResult({ structuredContent: { ok: true, task: card } })
+      expect(root.querySelector('[data-action="inspect-inputs"]')).toHaveTextContent('Check inputs')
+      expect(root.querySelector('[data-action="approve-close"], [data-action="complete-human"], [data-action="dispatch"]')).toBeNull()
+    }
+  })
+
   it('hides Dispatch & Contract for taskKind=human and shows complete-human CTA', async () => {
     const root = document.createElement('div')
     document.body.appendChild(root)

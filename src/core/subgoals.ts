@@ -1,7 +1,7 @@
 /**
  * Lightweight subgoal rollup, dependency cycle validation, and close-gating.
  */
-import type { StepAssignee, SubgoalRecord, SubgoalRollup, TaskRecord } from './types.ts'
+import type { RunScope, StepAssignee, SubgoalRecord, SubgoalRollup, TaskRecord } from './types.ts'
 
 export interface ParsedSubgoalLine {
   title: string
@@ -145,15 +145,97 @@ export function unblockedSubgoals(subgoals: readonly SubgoalRecord[]): SubgoalRe
   ).sort((a, b) => a.sortOrder - b.sortOrder)
 }
 
+type StepPlan = Pick<TaskRecord, 'subgoals' | 'runScope' | 'runnerMode'>
+
+/** A damaged boundary must never be interpreted as approval to run the whole task. */
+export function parseRunScope(raw: unknown): RunScope | undefined {
+  if (raw == null) return undefined
+  try {
+    const value = JSON.parse(String(raw)) as RunScope
+    if (typeof value.id === 'string' && value.id && Array.isArray(value.subgoalIds) &&
+        value.subgoalIds.length && value.subgoalIds.every((id) => typeof id === 'string' && id) &&
+        new Set(value.subgoalIds).size === value.subgoalIds.length &&
+        value.subgoalIds[0] === value.startSubgoalId && value.subgoalIds.at(-1) === value.endSubgoalId &&
+        Number.isFinite(value.startedAt) && (value.finishedAt === undefined || Number.isFinite(value.finishedAt))) return value
+  } catch { /* park for explicit human release */ }
+  return { id: '', startSubgoalId: '', endSubgoalId: '', subgoalIds: [], startedAt: 0, finishedAt: 0 }
+}
+
+export function isStepComplete(sg: SubgoalRecord): boolean {
+  return sg.status === 'done' || (!sg.required && sg.status === 'skipped')
+}
+
+export function selectedSteps(task: StepPlan): SubgoalRecord[] {
+  if (!task.runScope) return task.subgoals
+  const byId = new Map(task.subgoals.map((s) => [s.id, s]))
+  return task.runScope.subgoalIds.flatMap((id) => byId.get(id) ?? [])
+}
+
+/** Evaluate dependencies against the full graph, then restrict the runnable set.
+ * In a parallel range the explicit end is a barrier, even for independent steps. */
+export function availableSteps(task: StepPlan): SubgoalRecord[] {
+  const scope = task.runScope
+  const ready = unblockedSubgoals(task.subgoals)
+  if (!scope) return ready
+  const selected = selectedSteps(task)
+  if (scope.finishedAt !== undefined || selected.length !== scope.subgoalIds.length) return []
+  const pending = selected.filter((sg) => !isStepComplete(sg))
+  if (task.runnerMode !== 'parallel' || pending.length < 2) return ready.filter((sg) => sg.id === pending[0]?.id)
+  return ready.filter((sg) => scope.subgoalIds.includes(sg.id) && sg.id !== scope.endSubgoalId)
+}
+
+export function runBoundary(scope: RunScope): string {
+  return 'Selected steps only: ' + scope.subgoalIds.join(' → ') + '. Stop after ' + scope.endSubgoalId +
+    '. Do not start, change or submit any step outside this selection.'
+}
+
+export function hasStaleInputs(step: SubgoalRecord): boolean {
+  return step.status === 'done' && Boolean(step.staleInputs?.length)
+}
+
+export function researchNeedsCheck(task: Pick<TaskRecord, 'subgoals' | 'researchBranches'>): boolean {
+  return task.subgoals.some(hasStaleInputs) || Boolean(task.researchBranches?.some((b) => b.stale))
+}
+
+/** Include indirect prerequisites, even when a human checkpoint sits between two AI steps. */
+export function inputSteps(steps: SubgoalRecord[], selected: SubgoalRecord[]): SubgoalRecord[] {
+  const byId = new Map(steps.map((s) => [s.id, s]))
+  const seen = new Set<string>()
+  function visit(step: SubgoalRecord) {
+    for (const id of step.dependencies) {
+      const source = byId.get(id)
+      if (source && !seen.has(id)) {
+        seen.add(id)
+        visit(source)
+      }
+    }
+  }
+  selected.forEach(visit)
+  return steps.filter((s) => seen.has(s.id))
+}
+
+/** An unrelated stale branch must not prevent a human from rerunning a separate range. */
+export function blockedByStaleInputs(task: StepPlan): boolean {
+  if (!task.subgoals.some(hasStaleInputs)) return false
+  if (!task.runScope) return true
+  const steps = selectedSteps(task)
+  return steps.some(hasStaleInputs) || inputSteps(task.subgoals, steps).some(hasStaleInputs)
+}
+
+/** Bind a rerun click to the steps, files and warnings the owner actually saw. */
+export function rerunSelection(steps: SubgoalRecord[]): string {
+  return JSON.stringify(steps.map((s) => [s.id, s.title, s.status, s.assignee, s.sandboxDir, s.expectedRefs, s.staleInputs]))
+}
+
 /** Automatic entry points also respect the user's quiet and review states. */
 export function allowsAutomaticWork(task: TaskRecord, now: number): boolean {
-  return task.approvedAt !== undefined && task.archivedAt === undefined &&
+  return !blockedByStaleInputs(task) && task.runScope?.finishedAt === undefined && task.approvedAt !== undefined && task.archivedAt === undefined &&
     task.taskKind !== 'human' && task.userMarks?.ignoredAt === undefined &&
     (task.userMarks?.snoozedUntil ?? 0) <= now &&
     (task.phase === 'active' || (task.phase === 'todo' && task.subPhase === 'ready'))
 }
 
-export function nextExecutableStep(task: Pick<TaskRecord, 'subgoals'>): SubgoalRecord | undefined {
-  const ready = unblockedSubgoals(task.subgoals)
+export function nextExecutableStep(task: StepPlan): SubgoalRecord | undefined {
+  const ready = availableSteps(task)
   return ready.find((sg) => sg.status === 'in_progress') ?? ready[0]
 }

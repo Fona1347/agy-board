@@ -44,14 +44,17 @@ export function createRunnerFixture(options: { gateTimeoutMs?: number; defaultMo
   const asCaller = (id?: string) => { conversationId = id }
   const client = new Client({ name: 'board-runner-test', version: '1.0' })
   let connected = false
-  async function call(name: string, args: Record<string, unknown> = {}) {
+  async function tool(name: string, args: Record<string, unknown> = {}) {
     if (!connected) {
       const [c, s] = InMemoryTransport.createLinkedPair()
       await server.connect(s)
       await client.connect(c)
       connected = true
     }
-    const response = await client.callTool({ name, arguments: args })
+    return client.callTool({ name, arguments: args })
+  }
+  async function call(name: string, args: Record<string, unknown> = {}) {
+    const response = await tool(name, args)
     return JSON.parse((response.content as Array<{ text: string }>)[0].text)
   }
   async function cleanup() {
@@ -60,5 +63,5 @@ export function createRunnerFixture(options: { gateTimeoutMs?: number; defaultMo
     db.close()
     rmSync(root, { recursive: true, force: true, maxRetries: 3 })
   }
-  return { root, workspace, paths, db, service, bridge, launches, get, stop, call, asCaller, cleanup }
+  return { root, workspace, paths, db, service, bridge, launches, get, stop, call, tool, asCaller, cleanup }
 }

@@ -164,6 +164,18 @@ export function buildBoardApiRoutes(service: BoardService, options: BoardApiRout
     },
     {
       method: 'GET',
+      path: '/api/notifications',
+      handler: () => ({ ok: true, notifications: service.getNotifications() }),
+    },
+    {
+      method: 'POST',
+      path: '/api/notifications/update',
+      handler: (data) => ({
+        ok: true, notifications: service.updateNotifications(data), revision: service.db.getRevision(),
+      }),
+    },
+    {
+      method: 'GET',
       path: '/api/conversations/governance',
       handler: () => ({
         ok: true,
@@ -224,6 +236,34 @@ export function buildBoardApiRoutes(service: BoardService, options: BoardApiRout
         const taskId = String(data.taskId ?? '')
         return { events: service.listTaskEvents(taskId, asNumber(data.limit) ?? 80) }
       },
+    },
+    {
+      method: 'POST',
+      path: '/api/research/templates',
+      handler: (data) => service.getResearchTemplates(data.locale === 'zh' ? 'zh' : 'en'),
+    },
+    {
+      method: 'POST',
+      path: '/api/research/template/save',
+      handler: (data) => ({ template: service.saveTemplate(data.template) }),
+    },
+    {
+      method: 'POST',
+      path: '/api/research/template/change',
+      handler: (data) => {
+        service.changeTemplate(data)
+        return { ok: true }
+      },
+    },
+    {
+      method: 'POST',
+      path: '/api/research/template/reuse',
+      handler: (data) => ({ template: service.saveTaskAsTemplate(String(data.taskId ?? ''), data.locale === 'zh' ? 'zh' : 'en') }),
+    },
+    {
+      method: 'POST',
+      path: '/api/research/instantiate',
+      handler: (data) => ({ task: service.instantiateResearch(data), revision: service.db.getRevision() }),
     },
     {
       method: 'POST',
@@ -551,6 +591,29 @@ export function buildBoardApiRoutes(service: BoardService, options: BoardApiRout
     },
     {
       method: 'POST',
+      path: '/api/tasks/run-scope',
+      handler: async (data) => {
+        const task = await service.startRunScope(String(data.taskId ?? ''), {
+          startSubgoalId: asString(data.startSubgoalId) ?? '',
+          endSubgoalId: asString(data.endSubgoalId) ?? '',
+          expectedStepIds: Array.isArray(data.expectedStepIds) ? data.expectedStepIds : [],
+          expectedRerun: typeof data.expectedRerun === 'string' ? data.expectedRerun : undefined,
+          rerun: data.rerun === true,
+          approvalDigest: asString(data.approvalDigest) ?? null,
+        })
+        return { task, revision: service.db.getRevision() }
+      },
+    },
+    {
+      method: 'POST',
+      path: '/api/tasks/run-scope/release',
+      handler: (data) => ({
+        task: service.releaseRunScope(String(data.taskId ?? ''), asString(data.scopeId) ?? ''),
+        revision: service.db.getRevision(),
+      }),
+    },
+    {
+      method: 'POST',
       path: '/api/tasks/dispatch',
       handler: async (data) => {
         const res = await service.dispatchTask(String(data.taskId ?? ''), {
@@ -577,9 +640,9 @@ export function buildBoardApiRoutes(service: BoardService, options: BoardApiRout
     {
       method: 'POST',
       path: '/api/tasks/review/confirm',
-      handler: (data) => {
+      handler: async (data) => {
         if (typeof data.pass !== 'boolean') throw new DomainError('invalid-verdict', 'A human decision is required.')
-        return { task: service.confirmStepReview(String(data.taskId ?? ''), String(data.subgoalId ?? ''), {
+        return { task: await service.confirmStepReview(String(data.taskId ?? ''), String(data.subgoalId ?? ''), {
           pass: data.pass, summary: asString(data.summary),
         }) }
       },

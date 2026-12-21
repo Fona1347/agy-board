@@ -227,6 +227,10 @@ export interface GateSpec {
 }
 
 export interface GateReceipt {
+  submittedFiles?: import('./research.ts').EvidenceFile[]
+  figures?: import('./research.ts').SubmittedFigure[]
+  visualChecks?: import('./research.ts').VisualChecks[]
+  reviewHint?: string
   passed: boolean
   checkedAt: number
   attempt: number
@@ -247,6 +251,10 @@ export type SubgoalKind = 'acceptance' | 'implementation' | 'review' | 'custom'
 export type SubgoalStatus = 'open' | 'in_progress' | 'verifying' | 'done' | 'skipped'
 
 export interface SubgoalRecord extends GateSpec {
+  research?: import('./research.ts').StepEvidence
+  reviewLedger?: import('./research.ts').ReviewLedger
+  inputFingerprints?: import('./research.ts').StepInput[]
+  staleInputs?: import('./research.ts').StaleInput[]
   attemptCount?: number
   lastGateReceipt?: GateReceipt
   commandApproved?: boolean
@@ -319,7 +327,29 @@ export interface ConversationLink {
 
 export type ExecutionOutcome = 'succeeded' | 'failed' | 'cancelled'
 
+export interface RunScopeRequest {
+  startSubgoalId: string
+  endSubgoalId: string
+  /** Only a human may explicitly reopen the selected completed steps. */
+  rerun?: boolean
+  expectedStepIds?: string[]
+  expectedRerun?: string
+  approvalDigest?: string | null
+}
+
+export interface RunScope {
+  id: string
+  startSubgoalId: string
+  endSubgoalId: string
+  subgoalIds: string[]
+  startedAt: number
+  /** A completed range is parked until the human releases it or selects another range. */
+  finishedAt?: number
+}
+
 export interface ExecutionContractSnapshot {
+  inputFingerprints?: import('./research.ts').StepInput[]
+  runScope?: RunScope
   planRevision: number
   capturedAt: number
   title: string
@@ -363,6 +393,7 @@ export interface ExecutionIsolation {
 }
 
 export interface ExecutionRecord {
+  runScope?: RunScope
   isolation?: ExecutionIsolation
   id: string
   taskId: string
@@ -464,6 +495,9 @@ export interface SubgoalRollup {
 }
 
 export interface TaskRecord {
+  research?: import('./research.ts').ResearchBrief
+  researchBranches?: import('./research.ts').ResearchBranch[]
+  runScope?: RunScope
   runnerMode?: RunnerMode
   defaultGateMode?: GateMode
   maxSubgoalAttempts?: number
@@ -547,6 +581,7 @@ export interface ConversationTaskContext {
 }
 
 export interface BoardSnapshot {
+  notifications?: import('./notifications.ts').NotificationState
   revision: number
   serverTime: number
   timeZone: string

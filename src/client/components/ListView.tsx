@@ -42,6 +42,8 @@ import {
   type StatusBucketKey,
 } from '../viewFilters.ts'
 import { StatusGlyph } from './StatusGlyph.tsx'
+import { researchNeedsCheck } from '../../core/subgoals.ts'
+import { SaveAsTemplate } from './ResearchBrief.tsx'
 import { PopoverMenu } from './PopoverMenu.tsx'
 import { TaskDetailView } from './TaskDetailDrawer.tsx'
 
@@ -554,12 +556,16 @@ export function ListView({
     const isPinned = Boolean(task.userMarks?.pinnedAt)
     const isCurrentChat = Boolean(currentConversationTaskIds?.has(task.id))
     const needsPerm = requiresPermissionConfirmation(task, sessionDefaultPermission)
-    const canToggle = !needsPerm && !hasOpenExecution(task) && task.phase !== 'active'
+    const staleInputs = researchNeedsCheck(task)
+    const canToggle = (!staleInputs || task.phase === 'closed') && !needsPerm && !hasOpenExecution(task) && task.phase !== 'active'
     const dueInfo = task.dueAt !== undefined && task.phase !== 'closed' ? formatShortDue(task.dueAt, now, locale) : null
     const createdStamp = !dueInfo && task.phase !== 'closed' ? formatCreatedStamp(task.createdAt, now, locale) : null
     const wsBadge = formatWorkspaceBadge(task, '')
     const schedMeta = groupBy === 'schedule' ? formatScheduleMeta(task, locale) : ''
     const subtitleParts: string[] = []
+    if (task.research?.group) subtitleParts.push((locale === 'zh' ? '主线' : 'Main task') + ' · ' +
+      (task.researchBranches?.filter((b) => b.subPhase === 'done').length ?? 0) + '/' + (task.researchBranches?.length ?? 0))
+    if (task.parentTaskId) subtitleParts.push(locale === 'zh' ? '支线' : 'Branch')
     if (schedMeta) subtitleParts.push(schedMeta)
     if (dueInfo) subtitleParts.push(dueInfo.text)
     if (createdStamp) subtitleParts.push(createdStamp.label)
@@ -608,6 +614,7 @@ export function ListView({
           <div className="list-row-text">
             <div className="list-row-title row-wrap" style={{ gap: 6 }}>
               <span>{task.title}</span>
+              {staleInputs && <span className="input-warning-pill">{locale === 'zh' ? '输入已变化' : 'Inputs changed'}</span>}
               {isCurrentChat && (
                 <span className="current-session-pill" data-testid={`current-session-pill-${task.id}`}>
                   {tr(locale, 'currentSessionBadge')}
@@ -696,6 +703,7 @@ export function ListView({
                     : 'Ready'}
             </button>
           )}
+          <SaveAsTemplate task={task} locale={locale} onToast={onToast} compact />
           {onTogglePin && (
             <button
               type="button"

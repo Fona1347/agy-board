@@ -3,6 +3,10 @@ import {
   nextRunAtMs,
   resolveHostTimeZone,
 } from '../core/schedule.ts'
+import type { ResearchTemplate } from '../core/research.ts'
+import { compileResearchTask } from '../core/research-plan.ts'
+import { builtinTemplates, historyTemplate } from '../core/research-templates.ts'
+import { DEFAULT_NOTIFICATIONS, patchNotifications } from '../core/notifications.ts'
 import { computeSubgoalRollup, parseSubgoalLines } from '../core/subgoals.ts'
 import {
   reconcilePhaseStatus,
@@ -1080,6 +1084,7 @@ function buildInitialData(now: number, locale: Locale): {
 
   return {
     snapshot: {
+      notifications: { preferences: { ...DEFAULT_NOTIFICATIONS, locale }, recent: [] },
       revision: 1,
       serverTime: now,
       timeZone,
@@ -1109,6 +1114,7 @@ export interface DemoSandboxController {
 export function createDemoSandboxController(options: DemoSandboxOptions = {}): DemoSandboxController {
   let locale: Locale = options.locale ?? 'zh'
   let state = buildInitialData(options.now ?? Date.now(), locale)
+  const templates = new Map<string, ResearchTemplate | null>()
   let seq = 1
 
   const nextId = (prefix: string) => `${prefix}-${Date.now().toString(36)}-${seq++}`
@@ -1331,6 +1337,48 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
       return { ok: true as const }
     },
 
+    async researchTemplates(lang) {
+      const defs = new Map(builtinTemplates(lang).map((t) => [t.id, t]))
+      const deleted: string[] = []
+      for (const [id, t] of templates) {
+        if (t) defs.set(id, t)
+        else { defs.delete(id); deleted.push(id) }
+      }
+      return { items: [...defs.values()], deleted }
+    },
+    async saveTemplate(input) {
+      const template = { ...input, revision: input.revision + 1 }
+      templates.set(template.id, template)
+      return { template }
+    },
+    async changeTemplate(id, _revision, restore) {
+      if (restore || !builtinTemplates(locale).some((t) => t.id === id)) templates.delete(id)
+      else templates.set(id, null)
+      return { ok: true }
+    },
+    async saveTaskAsTemplate(id, lang) {
+      const task = state.snapshot.tasks[findTaskIndex(id)]
+      const sample = task.research?.group ? state.snapshot.tasks.find((t) => t.parentTaskId === id) ?? task : task
+      return api.saveTemplate(historyTemplate(sample, lang, nextId('demo-template')))
+    },
+    async instantiateResearch(input) {
+      const insert = async (workspaceId?: string, parentTaskId?: string) => {
+        const plan = compileResearchTask(input, nextId('demo-run'), workspaceId)
+        const { task } = await api.createTask(plan)
+        return updateTaskInPlace(task.id, (current) => ({
+          ...current, parentTaskId, research: plan.research, reuseSession: false,
+          subgoals: current.subgoals.map((sg, i) => ({ ...sg, ...plan.subgoals[i] })),
+        }))
+      }
+      const parent = input.group ? await insert() : undefined
+      const branches = await Promise.all(input.workspaceIds.map((ws) => insert(ws, parent?.id)))
+      const task = parent ? updateTaskInPlace(parent.id, (current) => ({
+        ...current, researchBranches: branches.map((b) => ({ id: b.id, title: b.title, workspace: b.workspaceLabel,
+          phase: b.phase, subPhase: b.subPhase, refs: b.refs })),
+      })) : branches[0]
+      notify('task.create')
+      return { task, revision: state.snapshot.revision }
+    },
     async createTask(input) {
       const now = Date.now()
       const taskId = nextId('demo-task')
@@ -1480,6 +1528,35 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
       return { task: updated }
     },
 
+    // The in-memory sample simulates completed AI steps only. It never consults the scheduler or host.
+    async startRunScope(taskId, request) {
+      const task = updateTaskInPlace(taskId, (cur) => {
+        const from = cur.subgoals.findIndex((s) => s.id === request.startSubgoalId)
+        const to = cur.subgoals.findIndex((s) => s.id === request.endSubgoalId)
+        if (from < 0 || to < from) throw new Error('Invalid step selection')
+        const subgoalIds = cur.subgoals.slice(from, to + 1).map((s) => s.id)
+        if (cur.subgoals.slice(from, to + 1).some((s) => s.assignee === 'human' || s.gateMode === 'manual')) {
+          throw new Error(locale === 'zh' ? '演示模式仅模拟 AI 步骤' : 'The demo only simulates AI steps')
+        }
+        const subgoals = cur.subgoals.map((s) => subgoalIds.includes(s.id) ? { ...s, status: 'done' as const } : s)
+        const now = Date.now()
+        const subgoalRollup = cloneSubgoalRollup(subgoals)
+        return { ...cur, ...reconcilePhaseStatus('needs_you', subgoalRollup.readyForReview ? 'review' : 'needs_input'),
+          subgoals, subgoalRollup, completedAt: undefined, updatedAt: now,
+          runScope: { id: nextId('demo-selection'), startSubgoalId: request.startSubgoalId, endSubgoalId: request.endSubgoalId,
+            subgoalIds, startedAt: now, finishedAt: now } }
+      })
+      notify('selection.start')
+      return { task, revision: state.snapshot.revision }
+    },
+    async releaseRunScope(taskId, scopeId) {
+      const task = updateTaskInPlace(taskId, (cur) => {
+        if (cur.runScope?.id !== scopeId) throw new Error('Selection changed')
+        return { ...cur, runScope: undefined }
+      })
+      notify('selection.release')
+      return { task, revision: state.snapshot.revision }
+    },
     async planIdea(taskId) {
       const { task } = await api.transitionTask(taskId, 'todo', { subPhase: 'draft' })
       return { task, conversationId: nextId('demo-plan') }
@@ -2353,6 +2430,16 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
       }
     },
 
+    async updateNotifications(patch) {
+      const preferences = patchNotifications(state.snapshot.notifications!.preferences, patch)
+      if (!preferences) throw new Error('Invalid notification settings')
+      const notifications = { preferences, recent: [] }
+      state.snapshot.notifications = notifications
+      bumpRevision()
+      notify('notifications.update')
+      return { ok: true as const, notifications, revision: state.snapshot.revision }
+    },
+
     async getConversationGovernance() {
       return { ok: true as const, config: { ...governanceConfig } }
     },
@@ -2426,6 +2513,7 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
     reset: (now = Date.now(), nextLocale = locale) => {
       locale = nextLocale
       state = buildInitialData(now, locale)
+      templates.clear()
       governanceConfig = {
         autoRename: true,
         titlePrefix: '[Board]',

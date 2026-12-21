@@ -22,6 +22,7 @@ import {
   latestReviewState,
   resolveReviewReceipt,
 } from '../../core/review-receipt.ts'
+import { nextExecutableStep, researchNeedsCheck } from '../../core/subgoals.ts'
 import { modelLabel } from '../runner-display.ts'
 import { hasOpenExecution, type TaskPermission, type TaskRecord } from '../../core/types.ts'
 import { formatPhaseSubPhaseLabel, tr, type Locale } from '../i18n.ts'
@@ -115,8 +116,9 @@ export function TaskCard({
     task.dueAt !== undefined && task.phase !== 'closed' ? formatShortDue(task.dueAt, now, locale) : null
   const ageText = formatRelativeAge(task.updatedAt || task.createdAt, now, locale)
 
+  const staleInputs = researchNeedsCheck(task)
   const canManualToggle = Boolean(
-    onToggleManualComplete && !needsPerm && !openExecution && task.phase !== 'active',
+    (!staleInputs || task.phase === 'closed') && onToggleManualComplete && !needsPerm && !openExecution && task.phase !== 'active',
   )
 
   const handleToggleCircle = (e: React.MouseEvent) => {
@@ -144,7 +146,7 @@ export function TaskCard({
   const review = latestReviewState(task)
   const model = modelLabel(task.executions.at(-1), locale === 'zh')
   const fileCount = receipt ? receipt.fileRefCount : task.refs.filter((r) => r.kind === 'file').length
-  const activeSubgoal = task.subgoals.find((s) => s.status === 'in_progress') ?? task.subgoals.find((s) => s.status === 'open')
+  const activeSubgoal = nextExecutableStep(task)
   const sandboxLabel = task.worktreeBranch || activeSubgoal?.sandboxDir || ''
   const reminderClock = task.reminderAt !== undefined && task.phase !== 'closed' ? formatReminderClock(task.reminderAt) : ''
   const safeBlocked =
@@ -184,7 +186,7 @@ export function TaskCard({
             <span style={{ marginTop: 2 }}>
               <StatusGlyph phase={task.phase} subPhase={task.subPhase} size={15} />
             </span>
-            <div className="card-title">{task.title}</div>
+            <div className="card-title">{staleInputs && <span className="input-warning-pill">{locale === 'zh' ? '输入已变化' : 'Inputs changed'}</span>} {task.title}</div>
           </div>
           <div className="card-right-tags">
             {isCurrentConversation && (
@@ -312,7 +314,7 @@ export function TaskCard({
               </span>
             )}
 
-            {!needsPerm && !openExecution && (!review?.current || review.passed) && rollup.requiredRemaining === 0 && (
+            {!staleInputs && !needsPerm && !openExecution && (!review?.current || review.passed) && rollup.requiredRemaining === 0 && (
               isRecurringActiveSchedule(task) && (onAcceptScheduleCycle || onApproveAndClose) ? (
                 <button
                   type="button"
@@ -351,7 +353,7 @@ export function TaskCard({
       : null
   const nextOpenSubgoal =
     isActivePhase && !compact
-      ? task.subgoals.find((sg) => sg.status === 'in_progress') ?? task.subgoals.find((sg) => sg.status === 'open')
+      ? nextExecutableStep(task)
       : undefined
 
   return (
@@ -374,7 +376,7 @@ export function TaskCard({
           >
             <StatusGlyph phase={task.phase} subPhase={task.subPhase} size={15} />
           </button>
-          <div className="card-title">{task.title}</div>
+          <div className="card-title">{staleInputs && <span className="input-warning-pill">{locale === 'zh' ? '输入已变化' : 'Inputs changed'}</span>} {task.title}</div>
         </div>
 
         <div className="card-right-tags">

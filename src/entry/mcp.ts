@@ -13,7 +13,7 @@ import {
   GATE_MODES,
   RUNNER_MODES,
   hasOpenExecution,
-  nextExecutableStep,
+  nextExecutableStep, blockedByStaleInputs,
   nextStepInstruction,
   TASK_PHASES,
   TASK_PRIORITIES,
@@ -23,7 +23,8 @@ import {
   matchProjectIdForWorkspace,
   pathComparisonKey,
   requiresPermissionConfirmation,
-  unblockedSubgoals,
+  availableSteps,
+  selectedSteps,
   type TaskPhase,
   type TaskPriority,
   type TaskRecord,
@@ -110,6 +111,7 @@ function summarizeTask(task: TaskRecord): Record<string, unknown> {
     dueAt: task.dueAt,
     writeGate: task.writeGate,
     runnerMode: task.runnerMode,
+    runScope: task.runScope,
     mode: task.mode,
     model: task.model,
     reasoningEffort: task.reasoningEffort,
@@ -251,7 +253,7 @@ export function createBoardMcpServer(
   const server = new McpServer(
     {
       name: 'agy-board',
-      version: '0.2.0',
+      version: '0.3.0',
     },
     {
       capabilities: {
@@ -1016,7 +1018,7 @@ export function createBoardMcpServer(
         const active = task.executions.find((e) => !e.endedAt)
         const instruction = completed && task.runnerMode !== 'parallel' ? nextStepInstruction(task, active?.subgoalId) : undefined
         const result = {
-          ok: true, phase: task.phase, subPhase: task.subPhase, rollup: task.subgoalRollup, subgoals: task.subgoals,
+          ok: true, phase: task.phase, subPhase: task.subPhase, rollup: task.subgoalRollup, subgoals: selectedSteps(task),
           ...(instruction ? { nextStep: nextExecutableStep(task), instruction } : {}),
           ...(completed && !instruction ? { stop: true } : {}),
         }
@@ -1028,16 +1030,39 @@ export function createBoardMcpServer(
   )
 
   server.tool(
+    'board_review_image',
+    'View one submitted PNG for your assigned, pending figure review. Use its zero-based index from the review prompt.',
+    { taskId: z.string().min(1), subgoalId: z.string().min(1), index: z.number().int().min(0).max(63) },
+    async (args) => {
+      try {
+        authorize('board_review_image', args)
+        const { data, ...info } = service.fetchReviewImage(args.taskId, args.subgoalId, args.index, callerId() ?? '')
+        return { content: [
+          { type: 'text' as const, text: JSON.stringify({ ok: true, index: args.index, ...info }) },
+          { type: 'image' as const, data: data.toString('base64'), mimeType: 'image/png' },
+        ] }
+      } catch (err) { return errResult(err) }
+    },
+  )
+
+  server.tool(
     'board_subgoal_verdict',
     'Only the independent reviewer assigned to this step may submit one verdict. Include actionable issues on rejection.',
     {
       taskId: z.string().min(1), subgoalId: z.string().min(1), pass: z.boolean(),
       summary: z.string().max(600).optional(), issues: z.array(z.string().min(1).max(600)).max(16).optional(),
+      visualChecks: z.array(z.object({
+        index: z.number().int().min(0).max(63), occlusion: z.string().max(400), typeSize: z.string().max(400),
+        units: z.string().max(400), legend: z.string().max(400), consistency: z.string().max(400),
+      })).max(64).optional(),
+      resolutions: z.array(z.object({
+        id: z.string().max(48), resolved: z.boolean(), evidence: z.string().max(400),
+      })).max(256).optional(),
     },
     async (args) => {
       try {
         authorize('board_subgoal_verdict', args)
-        const task = service.submitSubgoalVerdict(args.taskId, args.subgoalId, args, callerId() ?? '')
+        const task = await service.submitSubgoalVerdict(args.taskId, args.subgoalId, args, callerId() ?? '')
         const step = task.subgoals.find((s) => s.id === args.subgoalId)
         return textResult({ ok: true, phase: task.phase, subPhase: task.subPhase, step, stop: true }, { ok: true, task })
       } catch (err) {
@@ -1223,7 +1248,7 @@ export function createBoardMcpServer(
 
         const candidates = snap.tasks.filter((t) => {
           if (t.archivedAt !== undefined || !allowedPhases.has(t.phase)) return false
-          if (t.approvedAt === undefined || t.taskKind === 'human' || hasOpenExecution(t) ||
+          if (t.runScope || blockedByStaleInputs(t) || t.approvedAt === undefined || t.taskKind === 'human' || hasOpenExecution(t) ||
               t.userMarks?.ignoredAt !== undefined || (t.userMarks?.snoozedUntil ?? 0) > Date.now() ||
               (t.phase === 'todo' && t.subPhase !== 'ready') ||
               ['permission_pending', 'blocked', 'human_turn', 'review', 'reminder_due'].includes(t.subPhase)) return false
@@ -1270,7 +1295,7 @@ export function createBoardMcpServer(
         return textResult({
           ok: true,
           task: summarizeTask(best),
-          nextSubgoals: unblockedSubgoals(best.subgoals),
+          nextSubgoals: availableSteps(best),
           candidatesCount: candidates.length,
         })
       } catch (err) {

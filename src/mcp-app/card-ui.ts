@@ -3,6 +3,7 @@ import { RUNNER_MODES, type ConversationReview, type GateReceipt, type GateSpec,
 import { commandDetails, gateLabel, modelLabel, runnerLabel } from '../client/runner-display.ts'
 
 export interface CardSubgoal extends GateSpec {
+  staleInputs?: import('../core/research.ts').StaleInput[]
   lastGateReceipt?: GateReceipt
   dependencies?: string[]
   id: string
@@ -76,10 +77,12 @@ export interface CardTask {
   originSummary?: string
   tags?: CardTag[]
   subgoals?: CardSubgoal[]
+  researchBranches?: Array<{ stale?: boolean }>
   subgoalRollup?: CardSubgoalRollup
   refs?: CardRef[]
   freeze?: CardFreeze
   runnerMode?: RunnerMode
+  runScope?: { subgoalIds: string[]; endSubgoalId: string; finishedAt?: number }
   approvalDigest?: string
   useWorktree?: boolean
   executions?: Array<{ startedAt?: number; modelDowngraded?: boolean; requestedModel?: string; actualModel?: string }>
@@ -1227,6 +1230,7 @@ export function createCardAppController(options: CardControllerOptions): CardApp
 
     // Subgoals Section (Strict Left Checkbox vs Row-Body Step Inspector anti-misfire split)
     const subgoals = Array.isArray(task.subgoals) ? task.subgoals : []
+    const staleInputs = subgoals.some((s) => s.status === 'done' && s.staleInputs?.length) || task.researchBranches?.some((b) => b.stale)
     const rollup = task.subgoalRollup ?? {
       total: subgoals.length,
       done: subgoals.filter((s) => s.status === 'done').length,
@@ -1243,6 +1247,7 @@ export function createCardAppController(options: CardControllerOptions): CardApp
         )
       }
       sgSec.appendChild(sgHdr)
+      if (staleInputs) sgSec.appendChild(el('span', 'pill pill-warn', zh ? '上游数据有变化' : 'Input data changed'))
 
       if (rollup.total > 0) {
         const barWrap = el('div', 'bar-wrap')
@@ -1262,7 +1267,8 @@ export function createCardAppController(options: CardControllerOptions): CardApp
           const check = el('input', 'sg-check')
           check.type = 'checkbox'
           check.checked = sg.status === 'done'
-          check.disabled = !interactive || Boolean(busyAction) || sg.status === 'verifying'
+          check.disabled = !interactive || Boolean(staleInputs || busyAction) || sg.status === 'verifying' ||
+            Boolean(task.runScope && (task.runScope.finishedAt !== undefined || !task.runScope.subgoalIds.includes(sg.id)))
           check.setAttribute('aria-label', sg.title)
           check.addEventListener('change', () => {
             void handleToggleSubgoalStatus(sg)
@@ -1279,7 +1285,8 @@ export function createCardAppController(options: CardControllerOptions): CardApp
             expandedSubgoalId = expandedSubgoalId === sg.id ? null : sg.id
             render()
           })
-          const gate = gateLabel(sg, zh)
+          const gate = sg.status === 'done' && sg.staleInputs?.length
+            ? (zh ? '输入已变化' : 'Inputs changed') : gateLabel(sg, zh)
           if (gate) titleBtn.appendChild(el('span', 'gate-tag', gate))
           row.appendChild(titleBtn)
 
@@ -1496,12 +1503,23 @@ export function createCardAppController(options: CardControllerOptions): CardApp
     if (interactive) {
       const openHumanBaton =
         taskKind === 'relay'
-          ? subgoals.find((sg) => (sg.assignee === 'human' || sg.gateMode === 'manual') &&
+          ? subgoals.find((sg) => (!task.runScope || task.runScope.subgoalIds.includes(sg.id)) && (sg.assignee === 'human' || sg.gateMode === 'manual') &&
               (sg.status === 'open' || sg.status === 'in_progress') && (sg.dependencies ?? []).every((id) =>
                 subgoals.some((s) => s.id === id && (s.status === 'done' || (s.required === false && s.status === 'skipped')))))
           : undefined
 
-      if (held || task.subPhase === 'idea' || (task.subPhase === 'review' && review?.current && !review.passed)) {
+      if (staleInputs) {
+        const inspect = el('button', 'btn btn-sm', zh ? '查看数据变化' : 'Check inputs')
+        inspect.type = 'button'
+        inspect.dataset.action = 'inspect-inputs'
+        inspect.addEventListener('click', () => void handleFocusInBoard(task.id))
+        rightBtns.appendChild(inspect)
+      } else if (task.runScope?.finishedAt !== undefined && task.phase !== 'closed' && task.subPhase !== 'review') {
+        const inspect = el('button', 'btn btn-sm', zh ? '检查本次选步' : 'Inspect selection')
+        inspect.type = 'button'
+        inspect.addEventListener('click', () => void handleFocusInBoard(task.id))
+        rightBtns.appendChild(inspect)
+      } else if (held || task.subPhase === 'idea' || (task.subPhase === 'review' && review?.current && !review.passed)) {
         const label = task.subPhase === 'idea' ? (zh ? '在看板拆计划' : 'Plan in board') : (zh ? '查看复核' : 'Inspect review')
         const inspect = el('button', 'btn btn-sm', label)
         inspect.type = 'button'

@@ -68,7 +68,7 @@ describe('compiled MCP server (dist/mcp.mjs) & Hook handler (dist/hook.mjs)', ()
     rmSync(tmpRoot, { recursive: true, force: true })
   })
 
-  it('serves all 16 MCP tools and ui://agy-board/card.html MCP App resource over stdio and omits confirm_permission', async () => {
+  it('serves all 17 MCP tools and ui://agy-board/card.html MCP App resource over stdio and omits confirm_permission', async () => {
     const transport = new StdioClientTransport({
       command: process.execPath,
       args: [MCP_BUNDLE],
@@ -95,6 +95,7 @@ describe('compiled MCP server (dist/mcp.mjs) & Hook handler (dist/hook.mjs)', ()
         'board_list',
         'board_plan_breakdown',
         'board_ref_add',
+        'board_review_image',
         'board_schedule',
         'board_subgoal_update',
         'board_subgoal_verdict',

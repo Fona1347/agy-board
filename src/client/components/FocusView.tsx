@@ -24,6 +24,7 @@ import {
   ShieldAlert,
   Star,
 } from 'lucide-react'
+import { researchNeedsCheck } from '../../core/subgoals.ts'
 import { requiresPermissionConfirmation } from '../../core/handover.ts'
 import {
   formatObjectiveReceipt,
@@ -253,7 +254,8 @@ export function FocusView({
     const openExecution = hasOpenExecution(task)
     const primaryConv = latestPrimaryConversation(task)
     const preferOpenSession = Boolean(receipt?.hasCodeChanges && primaryConv)
-    const canToggle = !needsPerm && !openExecution && task.phase !== 'active' && task.phase !== 'needs_you'
+    const staleInputs = researchNeedsCheck(task)
+    const canToggle = !staleInputs && !needsPerm && !openExecution && task.phase !== 'active' && task.phase !== 'needs_you'
     const statusLabel = formatPhaseSubPhaseLabel(task.phase, task.subPhase, locale)
     const tintClass = isElevatedCard ? resolveTaskTintClass(task, needsPerm) : ''
     const isInbox = task.phase === 'needs_you'
@@ -322,6 +324,7 @@ export function FocusView({
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div className="focus-row-title-line">
                   <span className="focus-row-title">{task.title}</span>
+                  {staleInputs && <span className="input-warning-pill">{locale === 'zh' ? '输入已变化' : 'Inputs changed'}</span>}
                   {isCurrentChat && (
                     <span className="current-session-pill" data-testid={`current-session-pill-${task.id}`}>
                       {tr(locale, 'currentSessionBadge')}
@@ -533,7 +536,7 @@ export function FocusView({
                     </button>
                   </>
                 )}
-                {!needsPerm && !openExecution && (!review?.current || review.passed) && task.subgoalRollup.requiredRemaining === 0 && (
+                {!staleInputs && !needsPerm && !openExecution && (!review?.current || review.passed) && task.subgoalRollup.requiredRemaining === 0 && (
                   isRecurringActiveSchedule(task) ? (
                     <button
                       type="button"

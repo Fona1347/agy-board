@@ -493,6 +493,7 @@ export function StepInspector({
                 type="text"
                 data-role="step-sandbox-input"
                 className="step-input mono"
+                readOnly={Boolean(subgoal.research)}
                 value={sandboxDraft}
                 onChange={(e) => setSandboxDraft(e.target.value)}
                 onBlur={() => {

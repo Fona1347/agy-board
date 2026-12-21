@@ -3,7 +3,7 @@
  * "One Solid CTA per Screen" guardrail across `agent`, `human`, and `relay` tasks.
  */
 import { requiresPermissionConfirmation } from '../core/handover.ts'
-import { nextExecutableStep } from '../core/subgoals.ts'
+import { nextExecutableStep, researchNeedsCheck } from '../core/subgoals.ts'
 import { latestReviewState, resolveReviewReceipt } from '../core/review-receipt.ts'
 import type { TaskPermission, TaskRecord } from '../core/types.ts'
 
@@ -11,6 +11,8 @@ export type TaskCtaAction =
   | 'completed'
   | 'plan_idea'
   | 'inspect_gate'
+  | 'inspect_scope'
+  | 'inspect_inputs'
   | 'approve_draft'
   | 'confirm_permission'
   | 'complete_human'
@@ -48,6 +50,9 @@ export function resolveTaskCta(
     | 'phase'
     | 'subPhase'
     | 'taskKind'
+    | 'researchBranches'
+    | 'runScope'
+    | 'runnerMode'
     | 'permission'
     | 'handover'
     | 'permissionConfirmedAt'
@@ -65,6 +70,11 @@ export function resolveTaskCta(
 ): TaskCtaDescriptor {
   const kind = task.taskKind ?? 'agent'
 
+  if (researchNeedsCheck(task) && task.subPhase !== 'cancelled' && task.subPhase !== 'draft' &&
+      task.subPhase !== 'permission_pending' && !task.subgoals.some((s) => s.status === 'verifying') &&
+      (task.phase === 'closed' || !requiresPermissionConfirmation(task, options.sessionDefaultPermission ?? 'read-only'))) {
+    return { action: 'inspect_inputs', labelZh: '查看数据变化', labelEn: 'Check inputs', icon: 'shield', disabled: false }
+  }
   if (task.phase === 'closed') {
     return {
       action: 'completed',
@@ -113,6 +123,11 @@ export function resolveTaskCta(
     }
   }
 
+  if (task.researchBranches) {
+    const ready = task.researchBranches.length > 0 && task.researchBranches.every((b) => b.subPhase === 'done')
+    return { action: 'complete_human', labelZh: ready ? '验收主线' : '等待支线验收',
+      labelEn: ready ? 'Accept main task' : 'Waiting for branches', icon: 'check', disabled: !ready }
+  }
   if (kind === 'human') {
     return {
       action: 'complete_human',
@@ -123,6 +138,9 @@ export function resolveTaskCta(
     }
   }
 
+  if (task.runScope?.finishedAt !== undefined && task.subPhase !== 'review') {
+    return { action: 'inspect_scope', labelZh: '检查本次选步', labelEn: 'Inspect selection', icon: 'check', disabled: false }
+  }
   if (task.phase !== 'active' && nextExecutableStep(task)?.gateMode === 'manual') {
     return { action: 'complete_human_baton', labelZh: '确认本步完成', labelEn: 'Confirm step', icon: 'check', disabled: false }
   }
@@ -153,8 +171,8 @@ export function resolveTaskCta(
     ) {
       return {
         action: 'complete_human_baton',
-        labelZh: '完成本棒，交 AI',
-        labelEn: 'Finish Baton → AI',
+        labelZh: task.runScope && task.runScope.endSubgoalId === nextOpen?.id ? '完成本步并停下' : '完成本棒，交 AI',
+        labelEn: task.runScope && task.runScope.endSubgoalId === nextOpen?.id ? 'Finish and stop' : 'Finish Baton → AI',
         icon: 'check',
         disabled: false,
       }

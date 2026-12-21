@@ -38,7 +38,7 @@ export function checkReadOnlySession(
   if (readTools.has(tool)) return
   if (caller === session.conversationId && (!args.taskId || args.taskId === session.taskId)) {
     if (session.role === 'planner' && tool === 'plan_to_board') return
-    if (session.role === 'reviewer' && tool === 'board_subgoal_verdict' &&
+    if (session.role === 'reviewer' && (tool === 'board_subgoal_verdict' || tool === 'board_review_image') &&
         session.subgoalId && session.subgoalId === args.subgoalId) return
   }
   throw new DomainError('read-only-session', 'Read-only ' + session.role + ' session: use inspection tools and submit only the assigned result.')

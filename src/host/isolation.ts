@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { lstatSync, mkdirSync, realpathSync, statSync } from 'node:fs'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { type ExecutionIsolation, type SubgoalRecord, type TaskRecord } from '../core/index.ts'
+import { parseRunScope, type ExecutionIsolation, type SubgoalRecord, type TaskRecord } from '../core/index.ts'
 import type { BoardDatabase } from './db.ts'
 import { localToolName, readTools } from './session-policy.ts'
 import { DomainError } from './domain-error.ts'
@@ -41,7 +41,7 @@ export function insideWritableDirectory(root: string, candidate: string): boolea
   } catch { return false }
 }
 
-function prepareFolder(root: string, relativePath: string): string {
+export function prepareFolder(root: string, relativePath: string): string {
   const dir = resolve(root, validateGatePath(relativePath))
   if (!insideWritableDirectory(root, dir)) throw new DomainError('unsafe-sandbox', 'Choose an isolated folder inside the project.')
   mkdirSync(dir, { recursive: true })
@@ -125,20 +125,29 @@ export function checkIsolatedTool(
 export function checkExecutionScope(
   db: BoardDatabase, id: string, name: string, args: Record<string, unknown>, cwd?: string,
 ): void {
-  const run = db.db.prepare(`SELECT e.task_id, e.subgoal_id, e.isolation_json, e.ended_at, t.archived_at, t.phase, t.approved_at
+  const run = db.db.prepare(`SELECT e.task_id, e.subgoal_id, e.isolation_json, e.run_scope, e.ended_at, t.archived_at, t.phase, t.approved_at, t.run_scope AS active_scope
     FROM task_executions e JOIN tasks t ON e.task_id=t.id WHERE e.conversation_id=?
     ORDER BY e.started_at DESC, e.rowid DESC LIMIT 1`).get(id)
-  if (!run?.isolation_json) return
-  const root = isolationRoot(JSON.parse(String(run.isolation_json)) as ExecutionIsolation)
+  if (!run || (!run.isolation_json && !run.run_scope)) return
   const tool = localToolName(name)
   if (readTools.has(tool)) return
-  if (!root || run.ended_at !== null || run.archived_at !== null || run.phase === 'closed' ||
-      run.phase === 'on_hold' || run.approved_at === null) {
-    throw new DomainError('inactive-execution', 'This isolated execution is no longer active.')
+  if (run.ended_at !== null || run.archived_at !== null || run.phase === 'closed' ||
+      run.phase === 'on_hold' || run.approved_at === null || run.run_scope !== run.active_scope) {
+    throw new DomainError('inactive-execution', 'This assigned execution is no longer active.')
   }
-  const reason = checkIsolatedTool(root, name, args, cwd)
-  if (reason) throw new DomainError('outside-execution', reason)
+  if (run.run_scope && tool.startsWith('board_') &&
+      !['board_subgoal_update', 'board_ref_add', 'board_comment_add'].includes(tool)) {
+    throw new DomainError('outside-run-scope', 'Only work on the selected steps.')
+  }
+  if (run.isolation_json) {
+    const root = isolationRoot(JSON.parse(String(run.isolation_json)) as ExecutionIsolation)
+    if (!root) throw new DomainError('inactive-execution', 'Missing execution directory.')
+    const reason = checkIsolatedTool(root, name, args, cwd)
+    if (reason) throw new DomainError('outside-execution', reason)
+  }
+  const selection = parseRunScope(run.run_scope)
   if (tool.startsWith('board_') && (args.taskId !== run.task_id ||
+      (selection && args.subgoalId && !selection.subgoalIds.includes(String(args.subgoalId))) ||
       (run.subgoal_id && (tool === 'board_subgoal_update' || args.subgoalId) && args.subgoalId !== run.subgoal_id))) {
     throw new DomainError('wrong-step', 'Only the assigned running step may be updated.')
   }

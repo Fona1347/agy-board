@@ -1,25 +1,20 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { realpathSync, statSync } from 'node:fs'
-import { isAbsolute, relative, resolve, sep } from 'node:path'
+import { statSync } from 'node:fs'
+import { containedRealPath, executionDirectory, validateGatePath } from './gate-paths.ts'
+export { executionDirectory, validateGatePath } from './gate-paths.ts'
 import {
-  GATE_MODES, redactSensitive, type GateMode, type GateReceipt, type GateSpec,
+  GATE_MODES, availableSteps, redactSensitive, type GateMode, type GateReceipt, type GateSpec,
   type SubgoalKind, type SubgoalRecord, type TaskRecord,
 } from '../core/index.ts'
 import type { BoardDatabase } from './db.ts'
+import type { StepInput } from '../core/research.ts'
+import { captureInputs, checkInputSnapshot, sealFiles, tracksInputs } from './research-evidence.ts'
+import { checkFigures } from './research-images.ts'
 import { DomainError } from './domain-error.ts'
 
 const DEFAULT_TIMEOUT_MS = 120_000
 const MAX_OUTPUT_CHARS = 32_768
-
-export function validateGatePath(value: string): string {
-  if (typeof value !== 'string' || !value.trim() || value.length > 1024 ||
-      /[\0\r\n:]/.test(value) || /^[\\/]/.test(value.trim()) ||
-      value.trim().split(/[\\/]/).includes('..')) {
-    throw new DomainError('invalid-gate-path', 'Use a relative path inside the execution workspace.')
-  }
-  return value.trim()
-}
 
 export function normalizeGate(input: GateSpec, kind: SubgoalKind, tail: boolean, fallback: GateMode = 'auto'): Required<GateSpec> {
   const gateMode = input.gateMode ?? (kind === 'review' || (tail && kind === 'acceptance') ? 'review' : fallback)
@@ -38,7 +33,8 @@ export function normalizeGate(input: GateSpec, kind: SubgoalKind, tail: boolean,
 export function storeGate(db: BoardDatabase, taskId: string, id: string, gate: Required<GateSpec>): void {
   db.db.prepare(
     'UPDATE task_subgoals SET gate_mode=?, verify_cmd=?, expected_refs_json=?, approved_command_hash=NULL, ' +
-    'attempt_count=0, last_gate_receipt_json=NULL, gate_lease=NULL, gate_started_at=NULL WHERE task_id=? AND id=?',
+    'attempt_count=0, last_gate_receipt_json=NULL, input_fingerprints_json=NULL, stale_inputs_json=NULL, ' +
+    'gate_lease=NULL, gate_started_at=NULL WHERE task_id=? AND id=?',
   ).run(gate.gateMode, gate.verifyCmd || null, JSON.stringify(gate.expectedRefs), taskId, id)
 }
 
@@ -85,41 +81,6 @@ export function revokeGates(db: BoardDatabase, taskId: string, now: number, retu
     .run(taskId)
   db.db.prepare("UPDATE task_baton_queue SET state='cancelled', finished_at=? WHERE task_id=? AND state IN ('pending','claimed')")
     .run(now, taskId)
-}
-
-function containedRealPath(root: string, child: string): string {
-  const path = realpathSync(resolve(root, validateGatePath(child)))
-  const diff = relative(root, path)
-  if (isAbsolute(diff) || diff === '..' || diff.startsWith('..' + sep)) {
-    throw new DomainError('gate-outside-workspace', 'Expected files and verification must stay inside the execution workspace.')
-  }
-  return path
-}
-
-export function executionDirectory(task: TaskRecord, sg: SubgoalRecord): string {
-  const latest = [...task.executions].reverse().find((e) => e.subgoalId === sg.id || !e.subgoalId)
-  const scoped = latest?.isolation
-  if (scoped?.workspacePath && (task.workspacePath !== scoped.workspacePath || task.runnerMode !== scoped.runnerMode ||
-      (latest?.subgoalId && scoped.stepDir !== sg.sandboxDir))) {
-    throw new DomainError('gate-outside-workspace', 'Start a new execution in the approved directory before verification.')
-  }
-  const branch = scoped?.sandboxDir || scoped?.worktreePath
-  const base = branch || task.worktreePath || task.workspacePath
-  if (!base || !isAbsolute(base) || (task.useWorktree && !task.worktreePath && !branch) ||
-      (task.runnerMode === 'parallel' && !branch)) {
-    throw new DomainError('gate-workspace-required', 'Bind a workspace and prepare the execution directory before verification.')
-  }
-  const root = realpathSync(base)
-  if (branch && task.workspacePath) {
-    const approvedRoot = scoped?.worktreePath ? resolve(scoped.worktreePath, '..') : realpathSync(task.workspacePath)
-    const rel = relative(approvedRoot, root)
-    if (relative(resolve(base), root) || isAbsolute(rel) || rel === '..' || rel.startsWith('..' + sep)) {
-      throw new DomainError('gate-outside-workspace', 'The assigned directory was redirected.')
-    }
-  }
-  const cwd = sg.sandboxDir && !scoped?.sandboxDir ? containedRealPath(root, sg.sandboxDir) : root
-  if (!statSync(cwd).isDirectory()) throw new DomainError('gate-workspace-required', 'The execution directory is missing.')
-  return cwd
 }
 
 function missingFiles(root: string, refs: string[]): string[] {
@@ -194,6 +155,7 @@ function runApprovedCommand(cmd: string, cwd: string, timeoutMs: number): Promis
 }
 
 export interface GateClaim {
+  inputs?: StepInput[]
   lease: string
   receipt: GateReceipt
 }
@@ -210,6 +172,14 @@ export class SubgoalGateVerifier {
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
   }
 
+  /** Called while holding the scope change's write lock, including recovery after a lost verifier. */
+  hasLiveClaim(taskId: string): boolean {
+    this.db.db.prepare('UPDATE task_subgoals SET gate_lease=NULL, gate_started_at=NULL ' +
+      'WHERE task_id=? AND gate_lease IS NOT NULL AND (gate_started_at IS NULL OR gate_started_at < ?)')
+      .run(taskId, this.now() - this.timeoutMs - 30_000)
+    return !!this.db.db.prepare('SELECT 1 FROM task_subgoals WHERE task_id=? AND gate_lease IS NOT NULL').get(taskId)
+  }
+
   async verify(taskId: string, subgoalId: string): Promise<GateClaim> {
     const lease = randomUUID()
     const { task, sg } = this.db.inTransaction(() => {
@@ -218,6 +188,9 @@ export class SubgoalGateVerifier {
       if (!task || !sg) throw new DomainError('subgoal-not-found', 'No such subgoal.')
       if (task.phase === 'closed' || task.archivedAt !== undefined || sg.status === 'done') {
         throw new DomainError('gate-inactive', 'This step is no longer open.')
+      }
+      if (task.runScope && !availableSteps(task).some((s) => s.id === subgoalId)) {
+        throw new DomainError('outside-run-scope', 'This step is outside the current selection.')
       }
       const row = this.db.db.prepare('SELECT approved_command_hash FROM task_subgoals WHERE task_id=? AND id=?').get(taskId, subgoalId)
       if (sg.verifyCmd && (task.approvedAt === undefined || row?.approved_command_hash !== commandHash(task, sg))) {
@@ -235,18 +208,33 @@ export class SubgoalGateVerifier {
       return { task, sg }
     })
     const attempt = (sg.attemptCount ?? 0) + 1
+    let inputs: StepInput[] | undefined
     const result = (passed: boolean, summary: string, extra: Partial<GateReceipt> = {}): GateClaim => ({
-      lease, receipt: { passed, summary, attempt, checkedAt: this.now(), ...extra },
+      lease, inputs: passed ? inputs : undefined, receipt: { passed, summary, attempt, checkedAt: this.now(), ...extra },
     })
     try {
+      if (tracksInputs(task, sg)) {
+        inputs = await captureInputs(task, sg)
+        const run = task.executions.find((e) => e.subgoalId === sg.id && e.endedAt === undefined)
+        checkInputSnapshot(run?.contractSnapshot?.inputFingerprints, inputs)
+      }
       const refs = sg.expectedRefs ?? []
       if (!sg.verifyCmd && !refs.length) return result(true, 'No automated checks configured.')
       const cwd = executionDirectory(task, sg)
-      const command = sg.verifyCmd ? await runApprovedCommand(sg.verifyCmd, cwd, this.timeoutMs) : {}
+      const command: CommandResult & Pick<GateReceipt, 'submittedFiles'> = sg.verifyCmd ? await runApprovedCommand(sg.verifyCmd, cwd, this.timeoutMs) : {}
       if (command.timedOut) return result(false, 'Verification timed out.', command)
       if (sg.verifyCmd && command.exitCode !== 0) return result(false, 'Verification command failed.', command)
+      if (inputs && sg.verifyCmd) checkInputSnapshot(inputs, await captureInputs(task, sg))
       const missingRefs = missingFiles(cwd, refs)
       if (missingRefs.length) return result(false, 'Missing, empty or outside workspace: ' + missingRefs.join(', '), { ...command, missingRefs })
+      if (inputs && sg.gateMode === 'review') {
+        const other = refs.filter((ref) => sg.research?.role !== 'figure' || !ref.toLowerCase().endsWith('.png'))
+        if (other.length) command.submittedFiles = await sealFiles(cwd, other)
+      }
+      if (sg.research?.role === 'figure') {
+        const figures = await checkFigures(cwd, sg)
+        return result(true, 'Figure files and resolution verified.', { ...command, figures })
+      }
       return result(true, 'Verification passed.', command)
     } catch (error) {
       return result(false, error instanceof DomainError ? error.message : 'Cannot access the verification workspace or run the command.')
@@ -256,9 +244,11 @@ export class SubgoalGateVerifier {
   /** Call inside the state transition transaction. Ignore results for a superseded plan. */
   record(taskId: string, subgoalId: string, claim: GateClaim): void {
     const saved = this.db.db.prepare(
-      'UPDATE task_subgoals SET attempt_count=?, last_gate_receipt_json=?, gate_lease=NULL, gate_started_at=NULL ' +
+      'UPDATE task_subgoals SET attempt_count=?, last_gate_receipt_json=?, input_fingerprints_json=?, ' +
+      'stale_inputs_json=NULL, gate_lease=NULL, gate_started_at=NULL ' +
       'WHERE task_id=? AND id=? AND gate_lease=?',
-    ).run(claim.receipt.attempt, JSON.stringify(claim.receipt), taskId, subgoalId, claim.lease)
+    ).run(claim.receipt.attempt, JSON.stringify(claim.receipt), claim.inputs ? JSON.stringify(claim.inputs) : null,
+      taskId, subgoalId, claim.lease)
     if (!saved.changes) throw new DomainError('gate-changed', 'The verification contract changed. Review it before retrying.')
   }
 

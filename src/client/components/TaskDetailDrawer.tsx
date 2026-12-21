@@ -122,8 +122,10 @@ import { DateTimePopover, PopoverMenu } from './PopoverMenu.tsx'
 import { RefPreviewModal, type PreviewData } from './RefPreviewModal.tsx'
 import { isRecurringActiveSchedule, TaskScheduleBar } from './ScheduleComposer.tsx'
 import { StatusGlyph } from './StatusGlyph.tsx'
-import { nextExecutableStep, unblockedSubgoals } from '../../core/subgoals.ts'
+import { availableSteps, hasStaleInputs, nextExecutableStep, researchNeedsCheck } from '../../core/subgoals.ts'
 import { gateLabel, modelLabel } from '../runner-display.ts'
+import { ResearchBrief } from './ResearchBrief.tsx'
+import { RunScopeControl } from './RunScopeControl.tsx'
 import { RunnerSelect, type GateControlProps } from './RunnerControls.tsx'
 import { StepInspector } from './StepInspector.tsx'
 
@@ -180,6 +182,7 @@ interface SortableSubgoalItemProps extends GateControlProps {
   busy: boolean
   expanded: boolean
   disabledDispatch: boolean
+  selectionLocked?: boolean
   onToggleDone: (sg: SubgoalRecord, next: SubgoalStatus) => void
   onToggleExpand: (subgoalId: string) => void
   onUpdateSubgoal: (
@@ -211,6 +214,7 @@ function SortableSubgoalItem({
   busy,
   expanded,
   disabledDispatch,
+  selectionLocked,
   onToggleDone,
   onToggleExpand,
   onUpdateSubgoal,
@@ -223,7 +227,7 @@ function SortableSubgoalItem({
 }: SortableSubgoalItemProps) {
   const { attributes, listeners, setNodeRef, transform, transition } = useSortable({
     id: subgoal.id,
-    disabled: expanded,
+    disabled: expanded || selectionLocked,
   })
   const style: CSSProperties = { transform: CSS.Transform.toString(transform), transition }
   const isDone = subgoal.status === 'done'
@@ -284,6 +288,9 @@ function SortableSubgoalItem({
         >
           <span className={`sg-body-title${isDone ? ' is-done' : ''}`}>{subgoal.title}</span>
           <span className="sg-body-meta">
+            {hasStaleInputs(subgoal) && <span className="input-warning-pill">
+              {locale === 'zh' ? '输入已变化' : 'Inputs changed'}
+            </span>}
             {gateLabel(subgoal, locale === 'zh') && (
               <span className="pill gate-label" title={subgoal.lastGateReceipt?.summary}
                 data-attention={subgoal.lastGateReceipt?.passed === false || subgoal.lastGateReceipt?.modelDowngraded}>
@@ -1068,7 +1075,8 @@ export function TaskDetailView({
     </div>
   )
 
-  const canManualToggle = !needsPerm && !openExecution && task.phase !== 'active'
+  const staleInputs = researchNeedsCheck(task)
+  const canManualToggle = (!staleInputs || task.phase === 'closed') && !needsPerm && !openExecution && task.phase !== 'active'
   const wsShortName = task.workspaceLabel || pathBasename(task.workspacePath) || ''
   const isReminderDue = Boolean(
     task.phase !== 'closed' &&
@@ -1084,10 +1092,10 @@ export function TaskDetailView({
   const reviewReceipt = useMemo(() => resolveReviewReceipt(task), [task])
   const latestReviewerConv = latestReviewerConversation(task)
   const modelsChanged = [...new Set(task.executions.map((e) => modelLabel(e, locale === 'zh')).filter(Boolean))]
-  const mergeable = task.phase === 'closed' && task.subPhase === 'done' && task.subgoalRollup.allRequiredDone &&
+  const mergeable = !staleInputs && task.phase === 'closed' && task.subPhase === 'done' && task.subgoalRollup.allRequiredDone &&
     task.executions.some((e) => e.isolation?.worktreeBranch && !e.isolation.mergedAt && e.result === 'succeeded')
   const canApproveReview = Boolean(
-    task.phase === 'needs_you' && !needsPerm && !openExecution && task.subgoalRollup.requiredRemaining === 0,
+    !staleInputs && task.phase === 'needs_you' && !needsPerm && !openExecution && task.subgoalRollup.requiredRemaining === 0,
   )
   const isRecurringReview = canApproveReview && isRecurringActiveSchedule(task)
   const isDraft = task.phase === 'todo' && task.subPhase === 'draft'
@@ -1273,6 +1281,17 @@ export function TaskDetailView({
         }
         return
       }
+      case 'inspect_inputs': {
+        setActiveTab('human')
+        requestAnimationFrame(() => document.querySelector('[data-testid="stale-inputs"], .research-branches')?.scrollIntoView?.({ block: 'center' }))
+        return
+      }
+      case 'inspect_scope': {
+        setActiveTab('human')
+        setExpandedStepId(task.runScope?.endSubgoalId ?? null)
+        requestAnimationFrame(() => document.querySelector('[data-testid="scope-status"]')?.scrollIntoView?.({ block: 'nearest' }))
+        return
+      }
       case 'inspect_gate': {
         const step = task.subgoals.find((s) => s.status === 'verifying')
         if (step) {
@@ -1299,7 +1318,7 @@ export function TaskDetailView({
         )
         return
       case 'complete_human_baton': {
-        const currentHumanSg = unblockedSubgoals(task.subgoals).find((s) => s.assignee === 'human' || s.gateMode === 'manual')
+        const currentHumanSg = availableSteps(task).find((s) => s.assignee === 'human' || s.gateMode === 'manual')
         if (!currentHumanSg) {
           onToast(locale === 'zh' ? '请先完成前置步骤' : 'Complete prerequisites first')
           return
@@ -1707,7 +1726,7 @@ export function TaskDetailView({
             />
 
             {taskKind !== 'human' &&
-              !(task.phase === 'todo' && task.subPhase === 'backlog') &&
+              !isDraft && !(task.phase === 'todo' && task.subPhase === 'backlog') &&
               formatPhaseLabel(task.phase, locale) !== formatPhaseSubPhaseLabel(task.phase, task.subPhase, locale) && (
                 <PopoverMenu
                   compact
@@ -1755,6 +1774,7 @@ export function TaskDetailView({
               compact
               ariaLabel={locale === 'zh' ? '执行模式' : 'Task Mode'}
               value={taskKind}
+              disabled={Boolean(task.research || task.runScope)}
               options={[
                 { value: 'agent', label: locale === 'zh' ? 'AI 任务' : 'AI Task' },
                 { value: 'human', label: locale === 'zh' ? '本人事项' : 'Human' },
@@ -1802,6 +1822,7 @@ export function TaskDetailView({
             </span>
           </div>
 
+          <ResearchBrief task={task} locale={locale} onToast={onToast} onSelect={detailIsDirty ? undefined : onSelectTaskId} />
           {/* Bidirectional Lineage Strip (Predecessor <-> Follow-up Cards) */}
           {(task.discoveredFromTaskId || derivedTasks.length > 0) && (
             <div className="detail-lineage-strip" style={{ paddingLeft: 26 }} data-testid="detail-lineage-strip">
@@ -2584,12 +2605,13 @@ export function TaskDetailView({
                 </div>
 
                 <div className="row-wrap">
-                  {task.subgoalRollup.readyForReview && (
+                  {!staleInputs && task.phase !== 'closed' && task.subgoalRollup.readyForReview && (
                     <span className="badge badge-ok">{tr(locale, 'readyForReview')}</span>
                   )}
                   <button
                     type="button"
                     data-role="subgoal-bulk-btn"
+                    disabled={Boolean(task.runScope)}
                     className={`btn btn-xs btn-ghost${showBulkPlan ? ' is-active' : ''}`}
                     onClick={() => setShowBulkPlan((v) => !v)}
                   >
@@ -2599,11 +2621,23 @@ export function TaskDetailView({
                 </div>
               </div>
 
+              <RunScopeControl
+                key={task.id}
+                task={task}
+                locale={locale}
+                busy={busy || needsPerm}
+                onStart={(selection) => void runAction(() => boardApi.startRunScope(task.id, selection),
+                  locale === 'zh' ? '已设置本次执行范围' : 'Selection started')}
+                onRelease={(scopeId) => void runAction(() => boardApi.releaseRunScope(task.id, scopeId),
+                  locale === 'zh' ? '已解除范围，未启动后续步骤' : 'Selection released. No new steps started.')}
+              />
+
               {task.subgoalRollup.total > 0 && (
                 <div className="detail-progress-track">
                   <div
                     className="detail-progress-fill"
                     style={{
+                      background: staleInputs ? 'var(--agy-amber)' : undefined,
                       width: `${Math.round((task.subgoalRollup.done / task.subgoalRollup.total) * 100)}%`,
                     }}
                   />
@@ -2676,10 +2710,11 @@ export function TaskDetailView({
                           taskPrompt={task.prompt}
                           linkedConv={latestSubgoalConversation(task, sg)}
                           locale={locale}
-                          busy={busy}
+                          busy={busy || Boolean(task.runScope && (task.runScope.finishedAt !== undefined || !task.runScope.subgoalIds.includes(sg.id)))}
+                          selectionLocked={Boolean(task.runScope)}
                           expanded={expandedStepId === sg.id}
                           disabledDispatch={needsPerm || openExecution || isDraft || task.phase === 'closed' ||
-                            task.subPhase === 'idea' || !unblockedSubgoals(task.subgoals).some((s) => s.id === sg.id)}
+                            task.subPhase === 'idea' || !availableSteps(task).some((s) => s.id === sg.id)}
                           onToggleDone={(item, next) =>
                             void runAction(
                               () => boardApi.updateSubgoal(task.id, item.id, { status: next }),
@@ -2741,37 +2776,64 @@ export function TaskDetailView({
               )}
 
               {/* ALWAYS-VISIBLE BOTTOM INLINE ADD COMPOSER */}
-              <div className="subgoal-add-bar" data-role="subgoal-add-bar">
-                <Plus size={13} style={{ color: 'var(--fg-subtle)', flexShrink: 0 }} />
-                <button
-                  type="button"
-                  data-role="new-subgoal-assignee"
-                  className={`choice-chip${newSgAssignee === 'human' ? ' is-on' : ''}`}
-                  title={locale === 'zh' ? '切换步骤执行方（AI / 我执行）' : 'Toggle assignee'}
-                  onClick={() => setNewSgAssignee((cur) => (cur === 'human' ? 'agent' : 'human'))}
-                >
-                  {newSgAssignee === 'human' ? (
-                    <>
-                      <User size={10} />
-                      <span>{locale === 'zh' ? '我执行' : 'Human'}</span>
-                    </>
-                  ) : (
-                    <>
-                      <Bot size={10} />
-                      <span>{locale === 'zh' ? 'AI 步' : 'Agent'}</span>
-                    </>
-                  )}
-                </button>
-                <input
-                  data-role="new-subgoal-input"
-                  className="subgoal-add-input"
-                  value={subgoalInput}
-                  onChange={(e) => setSubgoalInput(e.target.value)}
-                  placeholder={locale === 'zh' ? '添加步骤，回车确认…' : tr(locale, 'addSubgoal')}
-                  aria-label={tr(locale, 'addSubgoal')}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && subgoalInput.trim()) {
-                      e.preventDefault()
+              {!task.runScope && (
+                <div className="subgoal-add-bar" data-role="subgoal-add-bar">
+                  <Plus size={13} style={{ color: 'var(--fg-subtle)', flexShrink: 0 }} />
+                  <button
+                    type="button"
+                    data-role="new-subgoal-assignee"
+                    className={`choice-chip${newSgAssignee === 'human' ? ' is-on' : ''}`}
+                    title={locale === 'zh' ? '切换步骤执行方（AI / 我执行）' : 'Toggle assignee'}
+                    onClick={() => setNewSgAssignee((cur) => (cur === 'human' ? 'agent' : 'human'))}
+                  >
+                    {newSgAssignee === 'human' ? (
+                      <>
+                        <User size={10} />
+                        <span>{locale === 'zh' ? '我执行' : 'Human'}</span>
+                      </>
+                    ) : (
+                      <>
+                        <Bot size={10} />
+                        <span>{locale === 'zh' ? 'AI 步' : 'Agent'}</span>
+                      </>
+                    )}
+                  </button>
+                  <input
+                    data-role="new-subgoal-input"
+                    className="subgoal-add-input"
+                    value={subgoalInput}
+                    onChange={(e) => setSubgoalInput(e.target.value)}
+                    placeholder={locale === 'zh' ? '添加步骤，回车确认…' : tr(locale, 'addSubgoal')}
+                    aria-label={tr(locale, 'addSubgoal')}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && subgoalInput.trim()) {
+                        e.preventDefault()
+                        void runAction(async () => {
+                          await boardApi.addSubgoal(task.id, {
+                            title: subgoalInput.trim(),
+                            required: subgoalRequired,
+                            assignee: newSgAssignee,
+                          })
+                          setSubgoalInput('')
+                        })
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    data-role="new-subgoal-req"
+                    className={`choice-chip${subgoalRequired ? ' is-on' : ''}`}
+                    onClick={() => setSubgoalRequired((v) => !v)}
+                  >
+                    {subgoalRequired ? tr(locale, 'required') : tr(locale, 'optional')}
+                  </button>
+                  <button
+                    type="button"
+                    data-role="new-subgoal-submit"
+                    className="btn btn-xs"
+                    style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                    disabled={!subgoalInput.trim() || busy}
+                    onClick={() =>
                       void runAction(async () => {
                         await boardApi.addSubgoal(task.id, {
                           title: subgoalInput.trim(),
@@ -2781,36 +2843,11 @@ export function TaskDetailView({
                         setSubgoalInput('')
                       })
                     }
-                  }}
-                />
-                <button
-                  type="button"
-                  data-role="new-subgoal-req"
-                  className={`choice-chip${subgoalRequired ? ' is-on' : ''}`}
-                  onClick={() => setSubgoalRequired((v) => !v)}
-                >
-                  {subgoalRequired ? tr(locale, 'required') : tr(locale, 'optional')}
-                </button>
-                <button
-                  type="button"
-                  data-role="new-subgoal-submit"
-                  className="btn btn-xs"
-                  style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
-                  disabled={!subgoalInput.trim() || busy}
-                  onClick={() =>
-                    void runAction(async () => {
-                      await boardApi.addSubgoal(task.id, {
-                        title: subgoalInput.trim(),
-                        required: subgoalRequired,
-                        assignee: newSgAssignee,
-                      })
-                      setSubgoalInput('')
-                    })
-                  }
-                >
-                  {locale === 'zh' ? '添加' : 'Add'}
-                </button>
-              </div>
+                  >
+                    {locale === 'zh' ? '添加' : 'Add'}
+                  </button>
+                </div>
+              )}
             </section>
           </>
         ) : (
@@ -3723,7 +3760,7 @@ export function TaskDetailView({
       <footer className="detail-bottom-dock" data-role="detail-bottom-dock" data-testid="detail-sticky-footer">
         <div className="detail-dock-left">
           {taskKind !== 'human' && task.phase !== 'closed' && task.subPhase !== 'idea' && (
-            <RunnerSelect compact mode={task.runnerMode} locale={locale} disabled={busy || openExecution || task.subPhase === 'verifying'}
+            <RunnerSelect compact mode={task.runnerMode} locale={locale} disabled={busy || Boolean(task.runScope) || openExecution || task.subPhase === 'verifying'}
               onChange={(runnerMode) => void runAction(() => boardApi.updateTask(task.id, { runnerMode }), tr(locale, 'saveSuccess'))} />
           )}
           <button

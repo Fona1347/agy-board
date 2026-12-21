@@ -1,4 +1,6 @@
 export * from './types.ts'
+export * from './research.ts'
+export * from './notifications.ts'
 export * from './conversation-match.ts'
 export * from './freeze.ts'
 export * from './handover.ts'

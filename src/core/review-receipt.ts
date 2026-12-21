@@ -3,6 +3,7 @@
  * system boilerplate detection, and adversarial review prompt builder.
  * Zero Node/DOM dependencies.
  */
+import { researchHandoff } from './research.ts'
 import type { ExecutionOutcome, TaskRecord } from './types.ts'
 
 export function parseReviewVerdict(summary?: string): 'PASS' | 'CONCERNS' | 'BLOCKING' | undefined {
@@ -272,6 +273,12 @@ export function buildAdversarialReviewPrompt(
       '- Treat the previous agent’s self-reported summary as an unverified claim until you confirm it directly against code, diffs, and tests.',
     ].join('\n'),
   )
+
+  if (task.research) {
+    sections.push(researchHandoff(task))
+    sections.push(options.extraInstruction?.trim() || 'Inspect the referenced evidence. Report PASS, CONCERNS or BLOCKING with reasons.')
+    return sections.join('\n\n')
+  }
 
   if (task.userNotes?.trim()) {
     sections.push(`## Human Notes & Alignment Overrides (Highest Priority)\n${task.userNotes.trim()}`)

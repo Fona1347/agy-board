@@ -57,8 +57,6 @@ Requires **Node.js 22.13+** (uses built-in `node:sqlite`). The release zip is se
 2. Extract its contents into `~/.gemini/config/plugins/agy-board/` (Windows: `%USERPROFILE%\.gemini\config\plugins\agy-board\`).
 3. Open **Customizations → Plugins** in Antigravity to verify **Agy Board** is enabled, then open **Agy Board** from the left `Plugins` sidebar or the right Auxiliary Pane (`+`). Both entrypoints share the same board and remember your last view (defaults to **Focus**).
 
-> **Try without touching your real tasks**: Open **Filters & Settings → Demo Sandbox** inside Agy Board for a full-state in-memory showcase (zero database writes, instant reset).
-
 <details>
 <summary>What can I say to my Antigravity agent right after installing?</summary>
 
@@ -69,6 +67,69 @@ Agy Board bundles workspace rules (`rules/AGENTS.md`) and a built-in skill (`ski
 - `"Break down this feature into required subgoals on Agy Board and save a freeze snapshot before we switch tasks"`
 
 </details>
+
+---
+
+## Four ways to get started
+
+These examples use `v0.3.0` in this checkout. The public release may be older. For a five-second preview, open **Filters & Settings → Demo Sandbox**. You can reset the sample tasks at any time. Dispatches are simulated.
+
+### 1. Turn an idea into a plan you can check
+
+> Compare the totals in two monthly reports, flag mismatched rows and have a separate session review the result.
+
+Choose **+ → 💡 Capture idea**, select a workspace and give it a short title such as “Check report totals”. Put any extra requirements in the description. Save it and choose **Plan read-only** in the task details. The planner inspects the project and returns a draft. Expand each step to check prerequisites, required files and commands.
+
+- In **board details**, press `A` to review the draft. Check the workspace and commands before approving them. Press `D` to open the dispatch confirmation. Edited commands require fresh approval.
+- On an **inline chat card**, use the buttons. If commands are present, tick **I checked the commands and workspace**. Choose **Approve**, or **Approve & Run** if you have linked a workspace.
+
+### 2. Pause for an appointment and hand back to AI
+
+> Check the equipment booking today. Wait for me to upload tomorrow’s measurements, then list any missing entries.
+
+Create a **Human-AI Relay**. Paste these lines into the subgoals field.
+
+```text
+[AI] Check the booking
+[human] Attend the appointment and upload the measurements
+[AI] List missing entries
+```
+
+Click the text of step two to set a reminder. On step three, choose **Auto dispatch next**. The task pauses on your turn. Upload the file before ticking step two. You can edit **My Notes** during a run to record a change of date or a new constraint. The AI has read-only access to your notes.
+
+### 3. Run two branches, then compare the results
+
+> Run the baseline and the new algorithm independently. Compare both outputs and summarize the results, checks and any risk in one sentence (aim for 40 characters in Chinese).
+
+Choose **Isolated branches** at the bottom of task details. Leave the two runs independent. Select both as **Prerequisites** for the comparison and choose **Checks + independent review** on the last step. Each branch uses a separate Git worktree or a `runs/bc-*` folder outside Git. Enter required files relative to each execution directory. After checking the changes and closing the accepted task, choose **Merge accepted branches**. Confirming also commits outstanding branch changes locally.
+
+For sequential work, choose **⚡ Run continuously**. The same session moves through the steps until it needs human input or stops making progress. Address any issues the reviewer sends back. If the reviewer ran on a different model, check the verdict yourself when prompted.
+
+### 4. Schedule a check without writing cron
+
+> Every weekday at 9 am, check the last build. List new failures and wait for my review.
+
+Link the AI task to a workspace. For a new schedule, open **Agent Control → Add schedule…** in task details and select **Auto-dispatch AI**, **Weekdays** and the time. For a simple alert, select **Remind only**. After a missed run, choose **Catch Up Now** or **Skip** when prompted. Choose **Accept Round** to keep a recurring task scheduled. While the board is running, you can enable **Filters & Settings → Desktop notifications**, set the deadline warning and quiet hours, then choose **Save notification settings**.
+
+**Board shortcuts** work with task details open, focus outside input fields and no dialog in front.
+
+| Key | Action |
+| --- | --- |
+| `A` | Review a draft and move it to Ready |
+| `D` | Open dispatch confirmation. Approve drafts first |
+| `Z` | Undo the latest reversible action. With no undo history, return an idle AI-created Ready task to draft |
+| `F` | Pin or unpin |
+| `S` | Snooze for two hours or clear a snooze |
+
+---
+
+## Check figures and manuscripts with research templates
+
+Under **New task → Research templates**, choose a simulation comparison, a report from existing data or a literature review with an offline handoff. Enter the claim, baseline, relative input path and units, such as `data/counts.csv` and “items”. Choose **Create relay draft**, then review and approve it. For a group, supply the same relative input path in each workspace. The main task gathers references from the branches.
+
+- **Handoffs** use a one-page brief and separate output folders under `runs/<runId>/`. **Run selected steps** includes the last selected step and stops for inspection. **Save as research template** extracts reusable steps and checks while preserving the original notes.
+- **Review** starts with a PNG check. The default minimum is 1200 × 800. Each file must fit within 8 MiB, 64 megapixels and 256 MiB of decoded scanlines. The read-only reviewer must fetch the image and check overlap, type size, units, the legend and consistency with the text. A reviewer that cannot inspect images should reject the submission. Manuscript revisions must address open issues by ID. Two rounds without resolving issues trigger a suggestion to change approach. Three failed attempts return control to you by default.
+- **Changed inputs** turn affected steps amber. While running, the board periodically checks SHA-256 and modification times, including completed tasks that are still unarchived. Choose **Check inputs**, review the files and confirm the rerun. Unaffected steps and human checkpoints separate the ranges. Outputs stay intact until you confirm. For optional alerts, enable **Input data changed** in **Desktop notifications**.
 
 ---
 
@@ -95,16 +156,17 @@ Agy Board bundles workspace rules (`rules/AGENTS.md`) and a built-in skill (`ski
 
 ## MCP Tools, Hooks & Guardrails
 
-Agy Board exposes **15 stdio MCP tools**, an inline **MCP App card** (`ui://agy-board/card.html`), and **4 lifecycle hooks** to keep human review and workspace safety enforceable at runtime.
+Agy Board exposes **17 tools to the model** and **5 app-only actions**. Inline cards use `ui://agy-board/card.html`. Four lifecycle hooks handle context, write restrictions and progress.
 
 <details>
-<summary>15 MCP Tools & Inline MCP App Card</summary>
+<summary>MCP tools and inline card actions</summary>
 
 | Group | Tools | Notes |
 | :--- | :--- | :--- |
 | **Read & Inline UI** | `board_list`, `board_get`, `board_card`, `board_workspaces`, `next_ready_task` | `board_list`, `board_get`, and `board_card` attach `ui://agy-board/card.html` for inline task cards in chat. |
 | **Stage & Update** | `board_create`, `board_update`, `board_transition`, `board_comment_add`, `board_ref_add` | `board_create` lands in `todo/draft`; AI cannot bypass human approval or self-confirm elevated permissions (`confirm_permission` is intentionally omitted from MCP). |
-| **Plan & Dispatch** | `board_plan_breakdown`, `plan_to_board`, `board_subgoal_update`, `board_dispatch`, `board_schedule` | Supports required/optional subgoals, dependency cycle checks, worktree dispatch, and schedule management. |
+| **Plan & Dispatch** | `board_plan_breakdown`, `plan_to_board`, `board_subgoal_update`, `board_review_image`, `board_subgoal_verdict`, `board_dispatch`, `board_schedule` | Planners submit drafts. Workers submit steps. Only the assigned read-only reviewer can fetch a submitted image by index and give a verdict. |
+| **App only** | `board_app_approve_draft`, `board_app_approve_and_dispatch`, `board_app_confirm_permission`, `board_app_human_step`, `board_app_save_user_notes` | Review drafts, confirm permissions, complete human steps and edit personal notes. |
 
 </details>
 
@@ -113,7 +175,7 @@ Agy Board exposes **15 stdio MCP tools**, an inline **MCP App card** (`ui://agy-
 
 | Mechanism | Behavior |
 | :--- | :--- |
-| **Lifecycle Hooks (`hooks.json` → `dist/hook.mjs`)** | `SessionStart` injects task context; `PreToolUse` enforces Dual Write Gate and pauses on `ask_question`; `PostToolUse` registers created/edited deliverables and resumes after `ask_question`; `Stop` summarizes the final planner response and settles the active execution. Exits cleanly with `{"decision":"allow"}` without creating a phantom database if the board is uninitialized. |
+| **Lifecycle hooks (`hooks.json` → `dist/hook.mjs`)** | `SessionStart` supplies the current step. `PreToolUse` checks write boundaries. `PostToolUse` records outputs from the executing session. `Stop` decides whether to continue, pause or finish. Verification commands run when submitting the step. |
 | **Dual Write Gate** | Enforced in both `PreToolUse` and MCP handlers. When `writeGate` is `locked`, file/shell mutations and destructive task transitions are blocked until unlocked in the UI. Even when `unlocked`, Antigravity tool calls and shell commands targeting `board.db*`, `taskspace/`, or linked `handover.references` are blocked (and `on_hold`/`closed` tasks prompt for confirmation). |
 | **Freeze & Handover Hygiene** | `FreezeSnapshot` automatically redacts credentials (`sk-`, `Bearer`, `ghp_`, `gho_`, `github_pat_`, `glpat-`, `xox[bpars]-`, `AKIA`, `AIza`, PEM private keys), rejects `/command` lines, and caps each field at 8 KiB UTF-8. |
 
@@ -127,7 +189,8 @@ Requires **Node.js 22.13+** (tested on Node 24 with native `node:sqlite`).
 
 ```bash
 npm install
-npm run check                                           # typecheck + single-file UI + runtime bundles + Vitest
+npm run build                                           # typecheck and build UI and runtime bundles
+npx vitest run --maxWorkers=2                           # full suite
 npm run dev                                             # Vite dev server (:5179 proxying :17910)
 node dist/cli.mjs serve --port 17910 --db ./.data/dev.db # standalone browser preview (http://127.0.0.1:17910)
 ```
@@ -226,6 +289,9 @@ Additional UX inspiration comes from Linear, Things 3, Raycast, and Claude Cowor
 
 ### Unreleased (after `v0.1.0`)
 
+- **Research templates** add one-page briefs, selected runs, visual checks, review history and input change alerts.
+- **Step execution and review** now support read-only planning, approval, file and command checks, continuous runs, isolated parallel branches and independent review.
+- **Desktop notifications** are opt-in, with deadline warnings and quiet hours.
 - **3-Layer Task Model & Dispatch Snapshots**: Split Task Brief (`description`), human-exclusive never-locked notes (`userNotes`, injected at highest priority), and Agent Execution Contract (`prompt`) with per-round immutable snapshots instead of blocking freezes.
 - **Interactive MCP App Cards & Precision Board Focus**: Upgraded `ui://agy-board/card.html` (attached to `board_create`, `board_get`, `board_card`, `board_list`) to an editable Kanban-style card with one-click cross-process focus to the right-hand Agy Board drawer.
 - **Antigravity 2.35+ Sidebar Governance**: Added automatic `[Board]` title prefixing, `agy-board` tagging, sidebar grouping, auto-archiving on task close/archive, and one-click cleanup for finished chats.

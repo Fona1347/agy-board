@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { allowsAutomaticWork, hasOpenExecution, nextExecutableStep, unblockedSubgoals, type TaskRecord } from '../core/index.ts'
+import { allowsAutomaticWork, hasOpenExecution, nextExecutableStep, availableSteps, type TaskRecord } from '../core/index.ts'
 import type { BoardDatabase } from './db.ts'
 import { DomainError } from './domain-error.ts'
 
@@ -34,10 +34,11 @@ function eligible(task: TaskRecord, job: Baton, now: number): 'wait' | 'cancel' 
   if (task.archivedAt !== undefined || task.phase === 'closed' || task.approvedAt === undefined ||
       task.userMarks?.ignoredAt !== undefined || task.taskKind === 'human') return 'cancel'
   if ((task.userMarks?.snoozedUntil ?? 0) > now) return 'wait'
+  if (task.runScope && (task.runScope.finishedAt !== undefined || (job.subgoalId && !task.runScope.subgoalIds.includes(job.subgoalId)))) return 'cancel'
   const parallelResume = job.kind === 'overflow' && task.runnerMode === 'parallel'
   if (job.kind === 'parallel' || parallelResume) {
     if (task.runnerMode !== 'parallel' || !allowsAutomaticWork(task, now)) return 'cancel'
-    const step = unblockedSubgoals(task.subgoals).find((s) => s.id === job.subgoalId)
+    const step = availableSteps(task).find((s) => s.id === job.subgoalId)
     if (!step || (!parallelResume && step.status !== 'open') || step.assignee === 'human' || step.gateMode === 'manual') return 'cancel'
     return task.executions.some((e) => e.endedAt === undefined && (!e.subgoalId ||
       e.subgoalId === step.id || step.dependencies.includes(e.subgoalId))) ? 'wait' : 'launch'
@@ -52,7 +53,7 @@ function eligible(task: TaskRecord, job: Baton, now: number): 'wait' | 'cancel' 
   if (!task.workspaceId && !task.workspacePath) return 'wait'
   if (job.subgoalId) {
     const next = nextExecutableStep(task)
-    if (!unblockedSubgoals(task.subgoals).some((s) => s.id === job.subgoalId && s.assignee !== 'human')) return 'cancel'
+    if (!availableSteps(task).some((s) => s.id === job.subgoalId && s.assignee !== 'human')) return 'cancel'
     if (job.kind === 'relay' && (task.runnerMode === 'manual' || next?.gateMode === 'manual' ||
         next?.id !== job.subgoalId || next.handoffTrigger !== 'auto')) return 'cancel'
   }

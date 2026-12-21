@@ -48,6 +48,7 @@ import { matchTasksForConversation, shouldAutoOpenConversationMatch } from '../c
 import { requiresPermissionConfirmation } from '../core/handover.ts'
 import { resolveReviewReceipt } from '../core/review-receipt.ts'
 import { fileUriToPath, isPathEqualOrInside, matchWorkspaceForPath, normalizeFsPath, pathComparisonKey } from '../core/workspace.ts'
+import { NotificationSettings } from './components/NotificationSettings.tsx'
 import { boardApi, getSidecar, setBoardApiSandbox, type ConversationGovernanceConfig } from './api.ts'
 import { createDemoSandboxController, type DemoSandboxController } from './demoSandbox.ts'
 import { isUndoChord, resolveReviewShortcut, shouldIgnoreBoardShortcut, type UndoActionEntry } from './shortcuts.ts'
@@ -1828,6 +1829,10 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
       }
 
       if (action === 'dispatch') {
+        if (selectedTask.runScope?.finishedAt !== undefined) {
+          showToast(locale === 'zh' ? '选中步骤已完成，请先检查并解除范围' : 'Inspect and release the completed range first')
+          return
+        }
         if (selectedTask.archivedAt !== undefined || selectedTask.phase === 'closed') {
           showToast(
             locale === 'zh' ? '已收尾或归档任务无法直接派发' : 'Closed or archived tasks cannot be dispatched',
@@ -2690,6 +2695,23 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
               </div>
             </div>
 
+            <NotificationSettings
+              state={snapshot?.notifications}
+              tasks={allTasks}
+              locale={locale}
+              demo={demoMode}
+              detailDirty={detailDirty}
+              onFocus={(id) => { setShowFilterPopover(false); openTaskDetail(id) }}
+              onSave={async (patch) => {
+                const controller = demoControllerRef.current
+                const result = await boardApi.updateNotifications(patch)
+                if (controller !== demoControllerRef.current) return
+                setSnapshot((prev) => prev && prev.revision <= result.revision
+                  ? { ...prev, notifications: result.notifications } : prev)
+                showToast(locale === 'zh' ? '已保存通知设置' : 'Notification settings saved')
+              }}
+            />
+
             <div className="popover-section" style={{ paddingTop: 8 }}>
               <span className="popover-label">
                 {locale === 'zh' ? '会话侧栏治理 (agy 2.35+)' : 'Sidebar Governance (agy 2.35+)'}
@@ -3126,6 +3148,12 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
           defaultConversationId={newTaskDefaults.conversationId}
           defaultPinToFocus={viewMode === 'focus'}
           onClose={() => setShowNewModal(false)}
+          onResearchCreated={async (taskId) => {
+            setShowNewModal(false)
+            await fetchSnapshot()
+            openTaskDetail(taskId)
+            showToast(locale === 'zh' ? '已创建任务，先审校再执行' : 'Review the new drafts before starting.')
+          }}
           onCreate={async (input, linkConversationId) => {
             const { task } = await boardApi.createTask(input)
             if (linkConversationId) {

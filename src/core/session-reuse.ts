@@ -1,8 +1,9 @@
 /**
  * Session reuse resolution and sanitized dispatch/rework prompt assembly.
  */
+import { researchHandoff } from './research.ts'
 import { isSystemReviewBoilerplate, sanitizeExecutionSummary } from './review-receipt.ts'
-import { nextExecutableStep, unblockedSubgoals } from './subgoals.ts'
+import { availableSteps, nextExecutableStep, runBoundary, selectedSteps } from './subgoals.ts'
 import type { ExecutionRecord, SubgoalRecord, TaskRecord } from './types.ts'
 
 /**
@@ -74,8 +75,9 @@ export function stepInstruction(step: SubgoalRecord, alreadyShown?: string): str
 
 export function nextStepInstruction(task: TaskRecord, scopeId?: string): string | undefined {
   if (task.phase !== 'active' || task.subPhase === 'verifying' || task.approvedAt === undefined) return undefined
-  const step = scopeId ? unblockedSubgoals(task.subgoals).find((sg) => sg.id === scopeId) : nextExecutableStep(task)
-  return step ? stepInstruction(step) : undefined
+  const step = scopeId ? availableSteps(task).find((sg) => sg.id === scopeId) : nextExecutableStep(task)
+  if (!step) return undefined
+  return task.runScope ? runBoundary(task.runScope) + '\n' + stepInstruction(step) : stepInstruction(step)
 }
 
 export function buildDispatchPrompt(
@@ -93,6 +95,7 @@ export function buildDispatchPrompt(
   }
 
   const headerParts = [`# Task: ${task.title}`, `Task ID: ${task.id}`]
+  if (task.runScope) headerParts.push(runBoundary(task.runScope))
   if (task.workspacePath) headerParts.push(`Workspace: ${task.workspacePath}`)
   if (options.subgoal) {
     headerParts.push(`Scoped Subgoal (${options.subgoal.id}): ${options.subgoal.title}`)
@@ -101,6 +104,12 @@ export function buildDispatchPrompt(
     }
   }
   sections.push(headerParts.join('\n'))
+
+  if (task.research) {
+    const step = options.subgoal ?? nextExecutableStep(task)
+    return [headerParts.join('\n'), researchHandoff(task), step && stepInstruction(step),
+      options.extraInstruction?.trim()].filter(Boolean).join('\n\n')
+  }
 
   // 1. Human-exclusive alignment notes / override requirements (highest priority)
   const humanNotes = task.userNotes?.trim()
@@ -141,7 +150,7 @@ export function buildDispatchPrompt(
 
   // 4. Subgoals & Handoff Capsule
   if (task.subgoals.length > 0) {
-    const lines = task.subgoals.map((sg) => {
+    const lines = selectedSteps(task).map((sg) => {
       const mark =
         sg.status === 'done'
           ? 'x'

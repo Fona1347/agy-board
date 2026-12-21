@@ -85,7 +85,7 @@ describe('Wave 1: Migration v6, taskKind/relay, step reminder sync, prep isolati
     expect(updated.subgoals[2].sandboxDir).toBe('runs/bto-pe')
 
     const maxMig = db.db.prepare('SELECT MAX(version) as v FROM schema_migrations').get() as { v: number }
-    expect(maxMig.v).toBe(7)
+    expect(maxMig.v).toBe(8)
     db.close()
   })
 

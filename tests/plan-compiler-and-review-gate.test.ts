@@ -157,7 +157,7 @@ describe('Wave 3 · read-only planner and independent review', () => {
       reviewState: 'needs_human', modelDowngraded: true, actualModel: 'light', requestedModel: 'review-pro',
     })
     expect((await call('board_subgoal_verdict', verdict)).ok).toBe(false)
-    const checked = service.confirmStepReview(taskId, 'review', { pass: true, summary: 'Manually checked' })
+    const checked = await service.confirmStepReview(taskId, 'review', { pass: true, summary: 'Manually checked' })
     expect(checked.subgoals[0].status).toBe('done')
     expect(checked.subPhase).toBe('review')
     expect(latestReviewState(checked)?.passed).toBe(true)

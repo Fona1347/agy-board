@@ -6,6 +6,7 @@
 import { existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { parseRunScope } from '../core/subgoals.ts'
 import { approvalDigest } from './subgoal-gate-verifier.ts'
 import {
   computeSubgoalRollup,
@@ -343,6 +344,19 @@ const MIGRATIONS: readonly Migration[] = [
       CREATE UNIQUE INDEX IF NOT EXISTS baton_pending_idx ON task_baton_queue(task_id, subgoal_id, kind)
         WHERE state IN ('pending', 'claimed');
       CREATE INDEX IF NOT EXISTS baton_ready_idx ON task_baton_queue(state, created_at);
+    `,
+  },
+  {
+    version: 8,
+    name: '0008_scoped_runs_and_research_evidence',
+    sql: `
+      ALTER TABLE tasks ADD COLUMN run_scope TEXT;
+      ALTER TABLE task_executions ADD COLUMN run_scope TEXT;
+      ALTER TABLE tasks ADD COLUMN research_brief_json TEXT;
+      ALTER TABLE task_subgoals ADD COLUMN research_json TEXT;
+      ALTER TABLE task_subgoals ADD COLUMN review_ledger_json TEXT;
+      ALTER TABLE task_subgoals ADD COLUMN input_fingerprints_json TEXT;
+      ALTER TABLE task_subgoals ADD COLUMN stale_inputs_json TEXT;
     `,
   },
 ]
@@ -712,6 +726,23 @@ export class BoardDatabase {
   }
 
   // --- Tasks hydration ---
+  /** Relative targets keep references useful across workspaces without copying any file data. */
+  private researchBranches(id: string): NonNullable<TaskRecord['researchBranches']> {
+    const branches = new Map<string, NonNullable<TaskRecord['researchBranches']>[number]>()
+    for (const row of this.db.prepare(`SELECT t.id, t.title, t.phase, t.sub_phase, t.workspace_label, t.workspace_id, r.target, r.label,
+        EXISTS(SELECT 1 FROM task_subgoals s WHERE s.task_id=t.id AND s.status='done' AND s.stale_inputs_json IS NOT NULL) AS stale
+        FROM tasks t LEFT JOIN task_refs r ON r.task_id=t.id AND r.kind<>'command'
+        WHERE t.parent_task_id=? AND t.research_brief_json IS NOT NULL ORDER BY t.rowid, r.created_at, r.rowid`).all(id)) {
+      const key = String(row.id)
+      if (!branches.has(key)) branches.set(key, {
+        id: key, title: String(row.title), phase: String(row.phase) as TaskPhase, subPhase: String(row.sub_phase) as TaskSubPhase,
+        workspace: String(row.workspace_label || row.workspace_id || ''), refs: [], ...(row.stale ? { stale: true } : {}),
+      })
+      if (row.target) branches.get(key)!.refs.push({ target: String(row.target), label: row.label ? String(row.label) : undefined })
+    }
+    return [...branches.values()]
+  }
+
   listTasks(options: { includeArchived?: boolean } = {}): TaskRecord[] {
     const whereClause = options.includeArchived === true ? '' : 'WHERE archived_at IS NULL'
     const taskRows = this.db
@@ -833,6 +864,10 @@ export class BoardDatabase {
       const id = String(r.id)
       const taskId = String(r.task_id)
       const sg: SubgoalRecord = {
+        research: parseJsonSafe<SubgoalRecord['research']>(r.research_json as string, undefined),
+        inputFingerprints: parseJsonSafe<SubgoalRecord['inputFingerprints']>(r.input_fingerprints_json as string, undefined),
+        staleInputs: parseJsonSafe<SubgoalRecord['staleInputs']>(r.stale_inputs_json as string, undefined),
+        reviewLedger: parseJsonSafe<SubgoalRecord['reviewLedger']>(r.review_ledger_json as string, undefined),
         id,
         taskId,
         title: String(r.title),
@@ -903,6 +938,7 @@ export class BoardDatabase {
         reworkInstructions: r.rework_instructions ? String(r.rework_instructions) : undefined,
         frozenAt: typeof r.frozen_at === 'number' ? r.frozen_at : undefined,
         planRevision: typeof r.plan_revision === 'number' ? r.plan_revision : undefined,
+        runScope: parseRunScope(r.run_scope),
         isolation: parseJsonSafe<ExecutionRecord['isolation']>(r.isolation_json as string, undefined),
         requestedModel: r.requested_model ? String(r.requested_model) : undefined,
         actualModel: r.actual_model ? String(r.actual_model) : undefined,
@@ -954,7 +990,10 @@ export class BoardDatabase {
       const phase = String(row.phase) as TaskPhase
       const subPhase = String(row.sub_phase) as TaskSubPhase
       const reconciled = reconcilePhaseStatus(phase, subPhase)
+      const research = parseJsonSafe<TaskRecord['research']>(row.research_brief_json as string, undefined)
       const task: TaskRecord = {
+        research,
+        ...(research?.group ? { researchBranches: this.researchBranches(id) } : {}),
         id,
         title: String(row.title),
         description: String(row.description ?? ''),
@@ -984,6 +1023,7 @@ export class BoardDatabase {
         runnerMode: String(row.runner_mode) as RunnerMode,
         defaultGateMode: String(row.default_gate_mode) as GateMode,
         maxSubgoalAttempts: Number(row.max_subgoal_attempts ?? 3),
+        runScope: parseRunScope(row.run_scope),
         parentTaskId: row.parent_task_id ? String(row.parent_task_id) : undefined,
         approvedAt: typeof row.approved_at === 'number' ? row.approved_at : undefined,
         createdBy: row.created_by === 'ai' ? 'ai' : 'user',

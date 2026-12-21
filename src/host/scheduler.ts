@@ -17,6 +17,8 @@ import {
 } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { BoardService } from './board-service.ts'
+import { notifyDesktop, type DesktopNotifier } from './desktop-notifier.ts'
+import { recordDelivery } from './notifications.ts'
 
 export interface SchedulerOwnerRecord {
   wakePort?: number
@@ -187,12 +189,16 @@ export class BoardScheduler {
   private ticking = false
   private waking = false
   private pendingWake = false
+  private readonly notify: DesktopNotifier
+  private readonly clock?: () => number
 
   constructor(
     private readonly service: BoardService,
     private readonly intervalMs = 15_000,
-    options: { ttlMs?: number; now?: () => number; ownerId?: string } = {},
+    options: { ttlMs?: number; now?: () => number; ownerId?: string; notify?: DesktopNotifier } = {},
   ) {
+    this.notify = options.notify ?? notifyDesktop
+    this.clock = options.now
     this.owner = new SidecarOwner(service.db.dbPath, {
       ttlMs: options.ttlMs ?? Math.max(intervalMs * 3, 45_000),
       now: options.now,
@@ -244,7 +250,18 @@ export class BoardScheduler {
     }
     this.ticking = true
     try {
-      return await this.service.runSchedulerTick()
+      const fired = await this.service.runSchedulerTick(this.clock?.())
+      // Launches can outlast a lease. Check ownership again before reserving notifications.
+      if (this.owner.isOwner()) {
+        try {
+          const batch = this.service.claimDesktopNotifications(this.owner.wakePort, this.clock?.())
+          if (batch) {
+            const results = await Promise.allSettled(batch.messages.map(async (message) => this.notify(message)))
+            recordDelivery(this.service.db, batch, results.some((result) => result.status === 'rejected'))
+          }
+        } catch { /* A desktop or database shutdown must not undo a successful scheduler tick. */ }
+      }
+      return fired
     } finally {
       this.ticking = false
     }

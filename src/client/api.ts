@@ -1,8 +1,11 @@
+import type { ResearchLocale, ResearchRequest, ResearchTemplate, TemplateCatalog } from '../core/research.ts'
+import type { NotificationPreferences, NotificationState } from '../core/notifications.ts'
 import { reviewCommands } from './command-review.ts'
 import type {
   BatchTaskAction,
   GateSpec,
   RunnerMode,
+  RunScopeRequest,
   BoardFocusRequest,
   BoardSnapshot,
   ConversationRole,
@@ -256,6 +259,21 @@ const realBoardApi = {
       body: JSON.stringify({ workspaceId }),
     })
   },
+  researchTemplates(locale: ResearchLocale): Promise<TemplateCatalog> {
+    return requestJson('/api/research/templates', { method: 'POST', body: JSON.stringify({ locale }) })
+  },
+  saveTemplate(template: ResearchTemplate): Promise<{ template: ResearchTemplate }> {
+    return requestJson('/api/research/template/save', { method: 'POST', body: JSON.stringify({ template }) })
+  },
+  changeTemplate(id: string, revision: number, restore: boolean): Promise<{ ok: true }> {
+    return requestJson('/api/research/template/change', { method: 'POST', body: JSON.stringify({ id, revision, restore }) })
+  },
+  saveTaskAsTemplate(taskId: string, locale: ResearchLocale): Promise<{ template: ResearchTemplate }> {
+    return requestJson('/api/research/template/reuse', { method: 'POST', body: JSON.stringify({ taskId, locale }) })
+  },
+  instantiateResearch(input: ResearchRequest): Promise<{ task: TaskRecord; revision: number }> {
+    return requestJson('/api/research/instantiate', { method: 'POST', body: JSON.stringify(input) })
+  },
   createTask(input: {
     title: string
     description?: string
@@ -450,6 +468,12 @@ const realBoardApi = {
       method: 'POST',
       body: JSON.stringify({ taskId, subgoalId, patch }),
     })
+  },
+  startRunScope(taskId: string, request: RunScopeRequest): Promise<{ task: TaskRecord; revision: number }> {
+    return requestJson('/api/tasks/run-scope', { method: 'POST', body: JSON.stringify({ taskId, ...request }) })
+  },
+  releaseRunScope(taskId: string, scopeId: string): Promise<{ task: TaskRecord; revision: number }> {
+    return requestJson('/api/tasks/run-scope/release', { method: 'POST', body: JSON.stringify({ taskId, scopeId }) })
   },
   planIdea(taskId: string): Promise<{ task: TaskRecord; conversationId: string }> {
     return requestJson('/api/tasks/plan-idea', { method: 'POST', body: JSON.stringify({ taskId }) })
@@ -700,6 +724,11 @@ const realBoardApi = {
       ok: res.ok,
       message: res.ok ? `Jumped via CDP to ${conversationId.slice(0, 8)}` : res.reason ?? 'Could not jump via CDP.',
     }
+  },
+  updateNotifications(
+    patch: Partial<NotificationPreferences>,
+  ): Promise<{ ok: true; notifications: NotificationState; revision: number }> {
+    return requestJson('/api/notifications/update', { method: 'POST', body: JSON.stringify(patch) })
   },
   getConversationGovernance(): Promise<{ ok: true; config: ConversationGovernanceConfig }> {
     return requestJson('/api/conversations/governance')

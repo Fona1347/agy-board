@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { RUNNER_MODES, type GateMode, type GateSpec, type RunnerMode, type SubgoalRecord } from '../../core/types.ts'
+import { ResearchEvidence } from './ResearchEvidence.tsx'
 import { gateLabel, modelLabel, runnerLabel } from '../runner-display.ts'
 import type { Locale } from '../i18n.ts'
 
@@ -44,6 +45,7 @@ export function GateControls({ step, steps, locale, busy, maxAttempts = 3, save,
   const [reason, setReason] = useState('')
   const receipt = step.lastGateReceipt
   const pending = step.status === 'verifying'
+  const researchReview = step.research?.role === 'figure' || step.research?.role === 'writing'
   const held = receipt?.reviewState === 'needs_human'
   const refs = (step.expectedRefs ?? []).join('\n')
   const model = modelLabel(receipt, zh)
@@ -54,7 +56,7 @@ export function GateControls({ step, steps, locale, busy, maxAttempts = 3, save,
           <strong>{gateLabel(step, zh)} · {receipt.attempt}/{maxAttempts}</strong>
           {model && <div>{model}</div>}
           <div>{receipt.summary}</div>
-          {receipt.issues?.map((issue, i) => <div key={i}>• {issue}</div>)}
+          {!step.reviewLedger?.items.length && receipt.issues?.map((issue, i) => <div key={i}>• {issue}</div>)}
           {receipt.outputTail && (
             <details><summary>{zh ? '验证日志' : 'Check output'}</summary><pre>{receipt.outputTail}</pre></details>
           )}
@@ -77,6 +79,7 @@ export function GateControls({ step, steps, locale, busy, maxAttempts = 3, save,
           )}
         </div>
       )}
+      <ResearchEvidence step={step} locale={locale} />
       <label className="step-field-group">
         <span className="step-field-label">{zh ? '完成要求' : 'Requirements'}</span>
         <textarea className="step-textarea" rows={2} key={step.detail} defaultValue={step.detail || ''} disabled={pending}
@@ -86,8 +89,10 @@ export function GateControls({ step, steps, locale, busy, maxAttempts = 3, save,
           }} />
       </label>
       <label className="step-field-group">
-        <span className="step-field-label">{zh ? '验收关卡' : 'Verification'}</span>
-        <select className="step-input" data-role="gate-mode" disabled={busy || pending} value={step.gateMode ?? 'auto'}
+        <span className="step-field-label">{zh ? '验收关卡' : 'Verification'}
+          {step.research?.role === 'figure' && ' · PNG ≥ ' + step.research.minWidth + ' × ' + step.research.minHeight + ' px'}
+        </span>
+        <select className="step-input" data-role="gate-mode" disabled={busy || pending || researchReview} value={step.gateMode ?? 'auto'}
           onChange={(e) => void save({ gateMode: e.target.value as GateMode })}>
           <option value="auto">{zh ? '自动检查文件和命令' : 'Check files and command'}</option>
           <option value="review">{zh ? '检查后独立 AI 复核' : 'Checks + independent review'}</option>

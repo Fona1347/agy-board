@@ -16,6 +16,7 @@ import {
   type WriteGateMode,
 } from '../../core/types.ts'
 import { isPathEqualOrInside, matchWorkspaceForPath, pathComparisonKey } from '../../core/workspace.ts'
+import { ResearchTemplates } from './ResearchTemplates.tsx'
 import { RunnerSelect } from './RunnerControls.tsx'
 import type { ScheduleMutationPatch } from '../api.ts'
 import { formatPriorityLabel, tr, type Locale } from '../i18n.ts'
@@ -75,6 +76,7 @@ interface NewTaskModalProps {
   defaultConversationId?: string
   defaultPinToFocus?: boolean
   onClose: () => void
+  onResearchCreated?: (taskId: string) => Promise<void>
   onCreate: (input: NewTaskPayload, linkConversationId?: string) => Promise<void>
 }
 
@@ -94,6 +96,7 @@ export function NewTaskModal({
   defaultConversationId,
   defaultPinToFocus = false,
   onClose,
+  onResearchCreated,
   onCreate,
 }: NewTaskModalProps) {
   const folderChoices = useMemo(() => buildWorkspaceFolderChoices(workspaces), [workspaces])
@@ -141,6 +144,7 @@ export function NewTaskModal({
 
   const [title, setTitle] = useState(defaultTitle ?? '')
   const [taskKind, setTaskKind] = useState<TaskKind>('agent')
+  const [research, setResearch] = useState(false)
   const [idea, setIdea] = useState(false)
   const [runnerMode, setRunnerMode] = useState<RunnerMode>('goal_continuous')
   const [timeSlot, setTimeSlot] = useState('')
@@ -287,7 +291,10 @@ export function NewTaskModal({
           </button>
         </div>
 
-        <form className="modal-body" onSubmit={handleSubmit}>
+        {research && onResearchCreated ? (
+          <ResearchTemplates locale={locale} workspaces={workspaces} defaultWorkspaceId={workspaceId}
+            defaultTitle={title} onBack={() => setResearch(false)} onCreated={onResearchCreated} />
+        ) : <form className="modal-body" onSubmit={handleSubmit}>
           {error && <div className="badge badge-danger">{error}</div>}
           {defaultDiscoveredFromTaskId && (
             <div className="detail-lineage-strip" data-testid="new-task-lineage-banner">
@@ -331,6 +338,8 @@ export function NewTaskModal({
                 onClick={() => { setIdea(!idea); setTaskKind('agent') }}>
                 {locale === 'zh' ? '💡 记个想法' : '💡 Capture idea'}
               </button>
+              {onResearchCreated && <button type="button" className="choice-chip" data-testid="research-open"
+                onClick={() => setResearch(true)}>{locale === 'zh' ? '科研活模板' : 'Research templates'}</button>}
               {taskKind !== 'human' && <RunnerSelect mode={runnerMode} locale={locale} onChange={setRunnerMode} />}
             </div>
             {idea && <span className="step-hint-subtle">
@@ -816,7 +825,7 @@ export function NewTaskModal({
               {idea ? (locale === 'zh' ? '保存想法' : 'Save idea') : tr(locale, 'save')}
             </button>
           </div>
-        </form>
+        </form>}
       </div>
     </div>
   )

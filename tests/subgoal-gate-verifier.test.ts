@@ -16,7 +16,7 @@ describe('Wave 1 · approved gates, execution ownership and durable relay', () =
     ] })
     expect(task).toMatchObject({ runnerMode: 'goal_continuous', defaultGateMode: 'auto', maxSubgoalAttempts: 3 })
     expect(task.subgoals.map((s) => s.gateMode)).toEqual(['auto', 'review'])
-    expect(db.db.prepare('SELECT max(version) AS version FROM schema_migrations').get()?.version).toBe(7)
+    expect(db.db.prepare('SELECT max(version) AS version FROM schema_migrations').get()?.version).toBe(8)
     const peer = new BoardDatabase(paths.dbPath, { recoverOrphans: false })
     try {
       expect(peer.getTask(task.id)?.approvedAt).toBe(task.approvedAt)
