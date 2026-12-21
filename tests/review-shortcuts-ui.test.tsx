@@ -23,6 +23,12 @@ afterEach(() => {
   }
 })
 
+function focusCardDetail() {
+  const detail = screen.getByTestId('task-detail-drawer')
+  detail.focus()
+  return detail
+}
+
 function buildShortcutSnapshot(): BoardSnapshot {
   const now = Date.now()
   return {
@@ -257,6 +263,41 @@ describe('Review shortcuts (A/F/S/D), input guards, quick Worktree Diff, and pag
     } finally { window.history.replaceState(null, '', previous) }
   }
 
+  it('returns focus to the opened card and never routes review keys from the host, search or another card', async () => {
+    const snap = buildShortcutSnapshot()
+    const writes: string[] = []
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === 'POST') writes.push(String(input))
+      if (String(input).includes('/api/tasks/get')) return Response.json({ task: snap.tasks[0], events: [] })
+      return Response.json(snap)
+    }) as typeof fetch
+    render(<App initialSnapshot={snap} />)
+    const card = screen.getByText('AI Draft Shortcut Task').closest<HTMLElement>('[data-organize-id]')!
+    card.focus()
+    fireEvent.keyDown(card, { key: 'Enter' })
+    const detail = await screen.findByTestId('task-detail-drawer')
+    expect(detail).toHaveFocus()
+    const outside = document.createElement('button')
+    document.body.appendChild(outside)
+    try {
+      const search = document.querySelector<HTMLInputElement>('.header-search-input')!
+      const another = [...document.querySelectorAll<HTMLElement>('[data-organize-id]')].find(t => t !== card)!
+      for (const el of [outside, search, another]) {
+        el.focus()
+        for (const key of ['a', 's', 'd', 'f', 'z']) {
+          fireEvent.keyDown(el, { key })
+          fireEvent.keyDown(detail, { key })
+        }
+      }
+      detail.focus()
+      for (const key of ['e', 'l', 'a', 'd']) fireEvent.keyDown(detail, { key, repeat: true })
+      fireEvent.keyDown(detail, { key: 'Escape' })
+      expect(screen.queryByTestId('task-detail-drawer')).toBeNull()
+      expect(card).toHaveFocus()
+      expect(writes.filter(url => url.includes('/api/tasks/'))).toEqual([])
+    } finally { outside.remove() }
+  })
+
   it.each(['primary', 'checkbox', 'end'])('keeps personal round and end-series actions distinct on %s', async action => {
     const { primary, sent } = await openForShortcut({
       taskKind: 'human', scheduleReceipt: 'visible-round',
@@ -301,8 +342,11 @@ describe('Review shortcuts (A/F/S/D), input guards, quick Worktree Diff, and pag
     fireEvent.blur(fieldInput)
     await waitFor(() => expect(primary).toBeDisabled())
     expect(within(drawer).getByTestId('draft-banner').querySelector('.btn-ok')).toBeDisabled()
-    fireEvent.keyDown(window, { key: 'a' })
-    fireEvent.keyDown(window, { key: 'd' })
+    fireEvent.keyDown(focusCardDetail(), { key: 'a' })
+    fireEvent.keyDown(focusCardDetail(), { key: 'd' })
+    fireEvent.keyDown(focusCardDetail(), { key: 'e' })
+    fireEvent.keyDown(focusCardDetail(), { key: 'l' })
+    expect(sent('tasks/batch')).toEqual([])
     expect(screen.queryByTestId('dispatch-confirm-dialog')).not.toBeInTheDocument()
     if (field === 'list') {
       fireEvent.click(screen.getByTestId('toggle-subphase-' + task.id))
@@ -342,7 +386,7 @@ describe('Review shortcuts (A/F/S/D), input guards, quick Worktree Diff, and pag
     expect(field).toHaveValue('Only this month')
     expect(primary).toBeDisabled()
     expect(drawer.querySelector('[data-role="subgoal-checkbox"]')).toBeDisabled()
-    fireEvent.keyDown(window, { key: 'a' })
+    fireEvent.keyDown(focusCardDetail(), { key: 'a' })
     expect(sent('tasks/transition')).toEqual([])
     fireEvent.change(field, { target: { value: '' } })
     await waitFor(() => expect(primary).toBeEnabled())
@@ -372,13 +416,34 @@ describe('Review shortcuts (A/F/S/D), input guards, quick Worktree Diff, and pag
     fireEvent.change(field, { target: { value: 'Unsaved title' } })
     fireEvent.blur(field)
     expect(primary).toBeDisabled()
-    fireEvent.keyDown(window, { key: 'd' })
+    fireEvent.keyDown(focusCardDetail(), { key: 'd' })
     expect(screen.queryByTestId('dispatch-confirm-dialog')).not.toBeInTheDocument()
     expect(sent('tasks/dispatch')).toEqual([])
     fireEvent.click(screen.getByTestId('cancel-title-btn'))
     await waitFor(() => expect(primary).toBeEnabled())
-    fireEvent.keyDown(window, { key: 'd' })
+    fireEvent.keyDown(focusCardDetail(), { key: 'd' })
     expect(await screen.findByTestId('dispatch-confirm-dialog')).toBeInTheDocument()
+  })
+
+  it('keeps Esc available when a manual checkpoint disables its own action button', async () => {
+    const { primary, sent } = await openForShortcut({
+      taskKind: 'relay', phase: 'todo', subPhase: 'ready', runnerMode: 'manual',
+      subgoals: [{ id: 'confirm', taskId: 't-ready', title: 'Check input', kind: 'acceptance', required: true,
+        detail: '', assignee: 'agent', gateMode: 'manual', status: 'open', sortOrder: 0, dependencies: [], addedBy: 'ui', createdAt: 1 }],
+      subgoalRollup: { total: 1, done: 0, inProgress: 0, open: 1, skipped: 0, requiredTotal: 1,
+        requiredDone: 0, requiredRemaining: 1, allRequiredDone: false, readyForReview: false },
+    })
+    const panel = screen.getByTestId('task-detail-drawer')
+    expect(primary).toHaveTextContent(/确认本步完成|Confirm step/)
+    primary.focus()
+    fireEvent.click(primary)
+    expect(panel).toHaveFocus()
+    await waitFor(() => expect(sent('tasks/subgoal/update')[0]?.body?.subgoalId).toBe('confirm'))
+    await waitFor(() => expect(primary).toBeEnabled())
+    expect(panel).toHaveFocus()
+    fireEvent.keyDown(panel, { key: 'Escape' })
+    expect(screen.queryByTestId('task-detail-drawer')).toBeNull()
+    expect(sent('tasks/dispatch')).toEqual([])
   })
 
   it('advances just one personal checklist item without closing the recurring task', async () => {
@@ -445,7 +510,7 @@ describe('Review shortcuts (A/F/S/D), input guards, quick Worktree Diff, and pag
         endedAt: running ? undefined : now - 15 }],
     })
     expect(primary).toHaveAttribute('title', '(D)')
-    fireEvent.keyDown(window, { key: 'd' })
+    fireEvent.keyDown(focusCardDetail(), { key: 'd' })
     expect(screen.queryByTestId('dispatch-confirm-dialog')).toBeNull()
     await waitFor(() => expect(sent('conversations/jump')[0]?.body?.conversationId).toBe(running ? 'worker' : 'reviewer'))
     expect(sent('tasks/dispatch')).toHaveLength(0)
@@ -458,8 +523,8 @@ describe('Review shortcuts (A/F/S/D), input guards, quick Worktree Diff, and pag
       conversations: [{ taskId: 't-ready', conversationId: 'reviewer', role: 'reviewer', linkedAt: 2, summary: 'PASS' }],
     })
     expect(primary).not.toHaveAttribute('title', '(A)')
-    fireEvent.keyDown(window, { key: 'a' })
-    fireEvent.keyDown(window, { key: 'd' })
+    fireEvent.keyDown(focusCardDetail(), { key: 'a' })
+    fireEvent.keyDown(focusCardDetail(), { key: 'd' })
     expect(screen.queryByTestId('dispatch-confirm-dialog')).toBeNull()
     expect(sent('tasks/transition')).toHaveLength(0)
     expect(sent('tasks/dispatch')).toHaveLength(0)
@@ -470,7 +535,7 @@ describe('Review shortcuts (A/F/S/D), input guards, quick Worktree Diff, and pag
       phase: 'todo', taskKind: state === 'manual' ? 'human' : 'agent',
       subPhase: state === 'manual' ? 'ready' : state === 'idea' ? 'idea' : 'backlog',
     })
-    fireEvent.keyDown(window, { key: 'd' })
+    fireEvent.keyDown(focusCardDetail(), { key: 'd' })
     expect(screen.queryByTestId('dispatch-confirm-dialog')).toBeNull()
     expect(sent('tasks/dispatch')).toHaveLength(0)
     if (state === 'backlog') {
@@ -486,7 +551,7 @@ describe('Review shortcuts (A/F/S/D), input guards, quick Worktree Diff, and pag
       phase: 'needs_you', subPhase: 'review', worktreePath: samplePath('worktree/check'),
     })
     fireEvent.click(primary)
-    fireEvent.keyDown(window, { key: 'd' })
+    fireEvent.keyDown(focusCardDetail(), { key: 'd' })
     expect(sent('tasks/dispatch')).toHaveLength(0)
     expect(screen.queryByTestId('dispatch-confirm-dialog')).toBeNull()
     expect(sent('tasks/transition')).toHaveLength(0)
@@ -501,7 +566,7 @@ describe('Review shortcuts (A/F/S/D), input guards, quick Worktree Diff, and pag
       ],
       executions: [{ taskId: 't-ready', id: 'new', conversationId: 'worker', startedAt: 3, endedAt: 4 }],
     }, ok)
-    fireEvent.keyDown(window, { key: 'd' })
+    fireEvent.keyDown(focusCardDetail(), { key: 'd' })
     await waitFor(() => expect(sent('conversations/jump')[0]?.body?.conversationId).toBe('worker'))
     if (ok) await waitFor(() => expect(primary).toHaveTextContent(/验收通过|Approve/))
     else {
@@ -517,14 +582,14 @@ describe('Review shortcuts (A/F/S/D), input guards, quick Worktree Diff, and pag
       conversations: [{ taskId: 't-ready', conversationId: 'old', role: 'primary', linkedAt: 1 }],
       executions: [{ taskId: 't-ready', id: 'waiting', startedAt: 5 }],
     })
-    fireEvent.keyDown(window, { key: 'd' })
+    fireEvent.keyDown(focusCardDetail(), { key: 'd' })
     expect(sent('conversations/jump')).toHaveLength(0)
     expect(sent('tasks/dispatch')).toHaveLength(0)
   })
 
   it('lets Enter operate the focused Cancel button in dispatch confirmation', async () => {
     const { sent } = await openForShortcut({})
-    fireEvent.keyDown(window, { key: 'd' })
+    fireEvent.keyDown(focusCardDetail(), { key: 'd' })
     const dialog = await screen.findByTestId('dispatch-confirm-dialog')
     const cancel = within(dialog).getByRole('button', { name: /取消|Cancel/ })
     cancel.focus()
@@ -638,9 +703,9 @@ describe('Review shortcuts (A/F/S/D), input guards, quick Worktree Diff, and pag
     ceDiv.remove()
 
     ;(document.activeElement as HTMLElement | null)?.blur?.()
-    fireEvent.keyDown(window, { key: 'a', ctrlKey: true })
-    fireEvent.keyDown(window, { key: 'f', metaKey: true })
-    fireEvent.keyDown(window, { key: 's', altKey: true })
+    fireEvent.keyDown(focusCardDetail(), { key: 'a', ctrlKey: true })
+    fireEvent.keyDown(focusCardDetail(), { key: 'f', metaKey: true })
+    fireEvent.keyDown(focusCardDetail(), { key: 's', altKey: true })
 
     expect(
       calls.some(
@@ -652,7 +717,7 @@ describe('Review shortcuts (A/F/S/D), input guards, quick Worktree Diff, and pag
     ).toBe(false)
 
     // 2. Press A -> approves Draft to Ready, then press Z -> reverts back to AI Draft via undo stack
-    fireEvent.keyDown(window, { key: 'a' })
+    fireEvent.keyDown(focusCardDetail(), { key: 'a' })
     await waitFor(() => {
       expect(
         calls.some((c) => c.url.includes('/api/tasks/transition') && c.body?.taskId === 't-draft' && c.body?.subPhase === 'ready'),
@@ -662,7 +727,7 @@ describe('Review shortcuts (A/F/S/D), input guards, quick Worktree Diff, and pag
     })
 
     expect(screen.getByTestId('toast-undo-btn')).toBeInTheDocument()
-    fireEvent.keyDown(window, { key: 'z' })
+    fireEvent.keyDown(focusCardDetail(), { key: 'z' })
     await waitFor(() => {
       expect(
         calls.filter((c) => c.url.includes('/api/tasks/transition') && c.body?.taskId === 't-draft' && c.body?.subPhase === 'draft'),
@@ -675,7 +740,7 @@ describe('Review shortcuts (A/F/S/D), input guards, quick Worktree Diff, and pag
     expect(calls.find(c => c.url.includes('/api/tasks/transition') && c.body?.subPhase === 'draft')?.body?.planReceipt)
       .toBe('ready-plan')
     // Re-approve with A so subsequent F/S/D checks run on Ready state
-    fireEvent.keyDown(window, { key: 'a' })
+    fireEvent.keyDown(focusCardDetail(), { key: 'a' })
     await waitFor(() => {
       expect(within(drawer).queryByTestId('draft-banner')).not.toBeInTheDocument()
     })
@@ -683,14 +748,14 @@ describe('Review shortcuts (A/F/S/D), input guards, quick Worktree Diff, and pag
     expect(calls.filter(c => c.url.includes('/api/tasks/transition') && c.body?.subPhase === 'ready').at(-1)?.body?.planReceipt)
       .toBe('withdrawn-draft')
     // 3. Press F -> toggles Today's Focus pin on/off
-    fireEvent.keyDown(window, { key: 'f' })
+    fireEvent.keyDown(focusCardDetail(), { key: 'f' })
     await waitFor(() => {
       expect(
         calls.some((c) => c.url.includes('/api/tasks/marks') && c.body?.taskId === 't-draft' && c.body?.pin === true),
       ).toBe(true)
       expect(within(drawer).getByRole('button', { name: /Unstar|取消星标/i })).toBeInTheDocument()
     })
-    fireEvent.keyDown(window, { key: 'f' })
+    fireEvent.keyDown(focusCardDetail(), { key: 'f' })
     await waitFor(() => {
       expect(
         calls.some((c) => c.url.includes('/api/tasks/marks') && c.body?.taskId === 't-draft' && c.body?.pin === false),
@@ -699,7 +764,7 @@ describe('Review shortcuts (A/F/S/D), input guards, quick Worktree Diff, and pag
     })
 
     // 4. Press S -> quick snooze (+2h), then press S again -> unsnooze (null)
-    fireEvent.keyDown(window, { key: 's' })
+    fireEvent.keyDown(focusCardDetail(), { key: 's' })
     await waitFor(() => {
       expect(
         calls.some(
@@ -711,7 +776,7 @@ describe('Review shortcuts (A/F/S/D), input guards, quick Worktree Diff, and pag
       ).toBe(true)
       expect(within(drawer).getByTestId('detail-snooze-btn')).toHaveClass('is-snoozed')
     })
-    fireEvent.keyDown(window, { key: 's' })
+    fireEvent.keyDown(focusCardDetail(), { key: 's' })
     await waitFor(() => {
       expect(
         calls.some(
@@ -722,16 +787,17 @@ describe('Review shortcuts (A/F/S/D), input guards, quick Worktree Diff, and pag
     })
 
     // 5. Press D -> opens dispatch confirmation dialog, Escape cancels, D + Enter dispatches
-    fireEvent.keyDown(window, { key: 'd' })
+    fireEvent.keyDown(focusCardDetail(), { key: 'd' })
     const confirmDlg = await screen.findByTestId('dispatch-confirm-dialog')
     expect(confirmDlg).toHaveTextContent('AI Draft Shortcut Task')
-    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(confirmDlg).toHaveFocus()
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' })
     await waitFor(() => expect(screen.queryByTestId('dispatch-confirm-dialog')).not.toBeInTheDocument())
     expect(calls.some((c) => c.url.includes('/api/tasks/dispatch'))).toBe(false)
 
-    fireEvent.keyDown(window, { key: 'd' })
+    fireEvent.keyDown(focusCardDetail(), { key: 'd' })
     await screen.findByTestId('dispatch-confirm-dialog')
-    fireEvent.keyDown(window, { key: 'Enter' })
+    fireEvent.keyDown(document.activeElement!, { key: 'Enter' })
     await waitFor(() => {
       expect(
         calls.some((c) => c.url.includes('/api/tasks/dispatch') && c.body?.taskId === 't-draft' && c.body?.planReceipt === 'ready-plan'),
@@ -848,7 +914,7 @@ describe('Review shortcuts (A/F/S/D), input guards, quick Worktree Diff, and pag
     fireEvent.keyDown(masterPane, { key: 'ArrowDown' })
     expect(within(listView).getByTestId('task-card-t-draft')).toHaveClass('is-selected')
 
-    fireEvent.keyDown(window, { key: 'f' })
+    fireEvent.keyDown(masterPane, { key: 'f' })
     await waitFor(() => {
       expect(calls.some((c) => c.url.includes('/api/tasks/marks') && c.body?.taskId === 't-draft' && c.body?.pin === true)).toBe(true)
     })

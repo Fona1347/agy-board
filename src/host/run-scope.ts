@@ -27,7 +27,7 @@ export function assertSelectedStep(task: TaskRecord, id: string): void {
 export function createRunScope(task: TaskRecord, request: RunScopeRequest, now: number): RunScope {
   if (task.archivedAt !== undefined || task.taskKind === 'human' || task.phase === 'on_hold' ||
       (task.phase === 'closed' && !(task.subPhase === 'done' && request.rerun === true)) ||
-      task.userMarks?.ignoredAt !== undefined || (task.userMarks?.snoozedUntil ?? 0) > now) {
+      task.userMarks?.laterAt !== undefined || task.userMarks?.ignoredAt !== undefined || (task.userMarks?.snoozedUntil ?? 0) > now) {
     throw new DomainError('scope-inactive', 'Restore the task and clear any pause, snooze or ignore mark first.')
   }
   if (task.runScope && task.runScope.finishedAt === undefined) requireWholePlan(task)

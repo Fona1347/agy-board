@@ -458,12 +458,16 @@ export interface TaskUserMarks {
   ackedAt?: number
   pinnedAt?: number
   snoozedUntil?: number
+  /** An explicit decision to put an undated item aside, independent of approval. */
+  laterAt?: number
   updatedAt: number
 }
 
 export type BatchTaskAction =
   | 'pin'
   | 'unpin'
+  | 'move_later'
+  | 'return_to_queue'
   | 'set_sub_phase'
   | 'set_priority'
   | 'set_workspace'
@@ -620,6 +624,7 @@ export interface ConversationTaskContext {
 }
 
 export interface BoardSnapshot {
+  cardOrders?: import('./card-order.ts').CardOrders
   notifications?: import('./notifications.ts').NotificationState
   revision: number
   serverTime: number
@@ -682,6 +687,21 @@ export function askingExecution(task: Partial<Pick<TaskRecord, 'executions'>>): 
 
 export function hasOpenExecution(task: Pick<TaskRecord, 'executions'>): boolean {
   return task.executions.some((e) => e.endedAt === undefined)
+}
+
+/** Scheduled work and timed snoozes already have a way back to the user's attention. */
+export function hasPlannedTime(task: TaskRecord, now: number): boolean {
+  return task.dueAt !== undefined || task.reminderAt !== undefined || !!task.schedule?.enabled ||
+    !!task.schedule?.snoozedReminderAt || !!task.schedule?.suspendedStepAt ||
+    !!task.timeSlot?.trim() || (task.userMarks?.snoozedUntil ?? 0) > now ||
+    task.subgoals.some(step => (step.status === 'open' || step.status === 'in_progress') &&
+      Boolean(step.reminderTime || step.timeSlot?.trim()))
+}
+
+export function canMoveToLater(task: TaskRecord, now: number): boolean {
+  return task.phase === 'todo' && task.archivedAt === undefined && task.userMarks?.ignoredAt === undefined &&
+    task.userMarks?.laterAt === undefined && !hasPlannedTime(task, now) && !task.runScope &&
+    !task.plannerConversationId && !hasOpenExecution(task) && !task.subgoals.some(s => s.status === 'verifying')
 }
 
 export function isRecurringSchedule(schedule?: Pick<ScheduleRule, 'mode'>): boolean {

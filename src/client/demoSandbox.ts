@@ -3,6 +3,7 @@ import {
   nextRunAtMs,
   resolveHostTimeZone,
 } from '../core/schedule.ts'
+import { mergeCardOrder, type CardOrderOptions } from '../core/card-order.ts'
 import { compileResearchTask } from '../core/research-plan.ts'
 import { builtinTemplates, historyTemplate, templateCatalog, type TemplateEntry } from '../core/research-templates.ts'
 import { DEFAULT_NOTIFICATIONS, patchNotifications } from '../core/notifications.ts'
@@ -1602,11 +1603,17 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
       return { task: updated }
     },
 
-    async reorderTasks(phase: TaskPhase, orderedIds: string[]) {
-      const rank = new Map(orderedIds.map((id, idx) => [id, idx]))
-      state.snapshot.tasks = state.snapshot.tasks.map((t) =>
-        t.phase === phase && rank.has(t.id) ? { ...t, sortOrder: rank.get(t.id)! } : t,
-      )
+    async reorderTasks(phase: TaskPhase, orderedIds: string[], layout?: CardOrderOptions) {
+      if (layout) {
+        const lane = layout.view === 'focus' ? 'focus' : phase
+        const prior = state.snapshot.cardOrders ?? {}
+        state.snapshot.cardOrders = { ...prior, [lane]: mergeCardOrder(prior[lane] ?? [], orderedIds, layout.reset) }
+      } else {
+        const rank = new Map(orderedIds.map((id, idx) => [id, idx]))
+        state.snapshot.tasks = state.snapshot.tasks.map((t) =>
+          t.phase === phase && rank.has(t.id) ? { ...t, sortOrder: rank.get(t.id)! } : t,
+        )
+      }
       bumpRevision()
       notify('task.reorder')
       return { ok: true as const }
@@ -1702,6 +1709,10 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
           let next: ClientTaskRecord = { ...t, updatedAt: now }
           const prevMarks = next.userMarks ?? { taskId: t.id, updatedAt: now }
           switch (input.action as BatchTaskAction) {
+            case 'move_later':
+            case 'return_to_queue':
+              next.userMarks = { ...prevMarks, pinnedAt: undefined, laterAt: input.action === 'move_later' ? now : undefined, updatedAt: now }
+              break
             case 'pin':
               next.userMarks = { ...prevMarks, pinnedAt: now, updatedAt: now }
               break

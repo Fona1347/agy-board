@@ -13,6 +13,21 @@ export function undoPlanChange(
   }
 }
 
+/** Undo only the cards actually archived by this click. Never relaunch sessions. */
+export function undoArchive(archived: TaskRecord[]): UndoActionEntry {
+  const taskIds = archived.map(t => t.id)
+  const planReceipts = Object.fromEntries(archived.map(t => [t.id, t.planReceipt]))
+  return {
+    id: `archive-${Date.now()}-${taskIds[0]}`,
+    labelZh: '归档卡片',
+    labelEn: 'Archive cards',
+    taskIds,
+    undo: async () => {
+      await boardApi.batchTasks({ action: 'unarchive', taskIds, planReceipts })
+    },
+  }
+}
+
 export function undoPhase(before: TaskRecord, after: TaskRecord) {
   return undoPlanChange(before, after, displayed => boardApi.transitionTask(before.id, before.phase, {
     subPhase: before.subPhase,

@@ -10,7 +10,7 @@
 
 **Workspace-linked AI Task Board, Draft Approval Gate & Cross-Session Handoff Console for Antigravity**
 
-[![Release](https://img.shields.io/badge/release-v0.1.0-B45309?style=flat-square)](https://github.com/Fona1347/agy-board/releases/latest)
+[![Release](https://img.shields.io/badge/GitHub-Releases-B45309?style=flat-square)](https://github.com/Fona1347/agy-board/releases/latest)
 [![Node](https://img.shields.io/badge/node-22.13%2B-339933?style=flat-square)](#quick-install)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.34%2B%20(2.35%2B%20native)-2563EB?style=flat-square)](#quick-install)
 
@@ -34,13 +34,11 @@
 
 ## Why Agy Board?
 
-When running AI agents across multiple repositories over days or weeks, ordinary to-do lists break down quickly:
+**Keep the decision, the next handoff and the evidence for acceptance on one card.** This is useful when engineering or research work spans conversations and days.
 
-- **AI-created tasks mix with human-approved work** — follow-ups spotted mid-chat get lost or launched before you review them.
-- **Reusing bloated chat threads causes context rot** — resuming last week's session drags irrelevant history instead of distilled decisions.
-- **Background schedules silently misfire or overwrite results** — hand-written cron syntax is fragile, and sleeping laptops either drop runs or clobber unreviewed output.
+For a daily upstream version check, use [Antigravity automations](https://antigravity.google/docs/commands/automation/). Bring an update to the board when you need to decide whether to adopt it, set checks, delegate a trial and have a separate reviewer verify the results. Schedule a recurring job in one place to avoid duplicate launches.
 
-Agy Board lives right inside Antigravity's side panel as a **4-step human-in-the-loop workflow**:
+Here is a typical four-step workflow.
 
 1. **AI Stages a Draft** — During any chat, your agent calls `board_create` to park follow-up work in `todo/draft` with provenance (`originConversationId`, `discoveredFromTaskId`, `originSummary`), subgoals, and file refs. Drafts cannot auto-run.
 2. **You Review & Approve** — Inspect or edit the goal, subgoals, and permissions in the dual-tab detail drawer, then click **Approve → Ready** (elevated permissions always require human confirmation in the UI).
@@ -53,9 +51,12 @@ Agy Board lives right inside Antigravity's side panel as a **4-step human-in-the
 
 Requires **Node.js 22.13+** (uses built-in `node:sqlite`). The release zip is self-contained and needs **zero `node_modules`** on disk.
 
-1. Download the latest `agy-board-v*.zip` from [GitHub Releases](https://github.com/Fona1347/agy-board/releases/latest).
-2. Extract its contents into `~/.gemini/config/plugins/agy-board/` (Windows: `%USERPROFILE%\.gemini\config\plugins\agy-board\`).
-3. Open **Customizations → Plugins** in Antigravity to verify **Agy Board** is enabled, then open **Agy Board** from the left `Plugins` sidebar or the right Auxiliary Pane (`+`). Both entrypoints share the same board and remember your last view (defaults to **Focus**).
+1. Download `agy-board-v*.zip` from [GitHub Releases](https://github.com/Fona1347/agy-board/releases/latest). Source archives require a separate build.
+2. Save your work and exit Antigravity. On a fresh install, skip to the next step. **Before upgrading**, back up both the old plugin folder and the complete board data folder, usually `~/.gemini/antigravity/agy-board/`. If you changed the data location, use the actual directory. Keep the files next to `board.db` as well.
+3. If upgrading, move the old plugin out of the plugins directory first. Extract the `agy-board` folder into `~/.gemini/config/plugins/`. On Windows, check that `%USERPROFILE%\.gemini\config\plugins\agy-board\plugin.json` exists with a single `agy-board` directory in the path.
+4. Restart Antigravity and enable **Agy Board** in **Customizations → Plugins**. Open it from the left Plugins sidebar or the `+` in the right auxiliary pane. Both views share the same board. Check your tasks, archive and recent runs.
+
+The board upgrades its data on first open. In To Do, older AI-created tasks marked Ready without a valid human approval record return to Draft for review. To roll back, exit the app, save a separate copy of the upgraded data, then restore the old plugin and its matching data backup together.
 
 <details>
 <summary>What can I say to my Antigravity agent right after installing?</summary>
@@ -102,6 +103,8 @@ Create a **Human-AI Relay**. Paste these lines into the subgoals field.
 [AI] List missing entries
 ```
 
+On the board and in chat, **AI agent** marks work the agent performs. **Human** means you carry out the step yourself. **Human check** pauses the task for your confirmation.
+
 Click the text of step two to set a reminder. On step three, choose **Auto dispatch next**. The task pauses on your turn. Upload the file before ticking step two. You can edit **My Notes** during a run to record a change of date or a new constraint. The AI has read-only access to your notes.
 
 If two windows edit the same field, the board and the inline card keep your draft and show the version saved in the other window. Choose **Use latest** or keep your edit, compare the two versions and click **Save** when ready.
@@ -120,15 +123,20 @@ For sequential work, choose **⚡ Run continuously**. The same session moves thr
 
 Link the AI task to a workspace. For a new schedule, open **Agent Control → Add schedule…** in task details and select **Auto-dispatch AI**, **Weekdays** and the time. For a simple alert, select **Remind only**. After a missed run, choose **Catch Up Now** or **Skip** when prompted. On the board or an inline card, choose **Accept Round** for AI and relay tasks or **Complete round** for personal reminders to keep the next run scheduled. While the board is running, you can enable **Filters & Settings → Desktop notifications**, set the deadline warning and quiet hours, then choose **Save notification settings**.
 
-**Board shortcuts** work with task details open, focus outside input fields and no dialog in front.
+**Board shortcuts** only work when the board has focus. Use `Tab` to focus a card or click one to open its details. Shortcuts pause during text entry, IME composition, dragging and modal interactions. Press `?` for help. Permanent deletion requires confirmation and has no shortcut.
 
 | Key | Action |
 | --- | --- |
-| `A` | Review a draft and move it to Ready |
-| `D` | Confirm dispatch when ready. Approve drafts first. During a run, question or review, open the relevant chat |
-| `Z` | Undo the latest reversible action. With no undo history, return an idle AI-created Ready task to draft |
-| `F` | Pin or unpin |
-| `S` | Snooze for two hours or clear a snooze |
+| `↑` / `↓` / `Enter` | Move between cards and open details |
+| `X` | Select or deselect the focused card. During multi-select, `E` and `L` apply only to the selection |
+| `E` | Archive a card or restore it in the archive box |
+| `L` | Move a card to or out of Later when the card menu allows it |
+| `B` | Open or close the archive box |
+| `A` | In details, review a draft and move it to Ready |
+| `D` | In details, open dispatch confirmation when ready. Approve drafts first. During a run, question or review, open the relevant chat |
+| `Z` | Undo the latest reversible action, including archiving. With no undo history, use this in details to return an idle AI-created Ready task to draft |
+| `F` | In details, pin or unpin |
+| `S` | In details, snooze for two hours or clear a snooze |
 
 ---
 
@@ -148,9 +156,18 @@ Under **New task → Research templates**, choose a simulation comparison, a rep
 
 | View | Question It Answers | What It Shows | Signature Actions |
 | :--- | :--- | :--- | :--- |
-| **Focus** | What needs me right now and today? | `Needs Attention`, `Active & Paused`, `Today's Focus` (urgent, `★` pinned, due within 48h, or reminder/schedule today), and `Completed Today`; everything else stays tucked inside `Backlog & Later Pool` and `Ignored`. | Left DDL/schedule timeline rail, `★` pin, one-click Snooze (`+2h` / tonight / tomorrow / next Monday), restore ignored items. |
-| **Kanban** | What is running and where is the bottleneck? | 4 asymmetric lanes: `Needs Attention`, `In Progress` & `Paused` (system-managed), `Ready to Start`, and `Completed (Last 7 Days)` (older history links straight to List; Backlog and far-future items stay out of the way). | Drag-to-dispatch inline confirmation bar, live `Running N/3` concurrency pill, elapsed stopwatch, and Git worktree badges. |
-| **List** | What is the full inventory across all repos? | 100% of tasks including `AI Draft`, `Backlog`, full history, and optional `Archived`, in a responsive Master-Detail split. | 4-axis grouping (`Workspace` / `Status` / `Schedule` / `Tag`), sorting, 1-click Draft approve or `Ready ↔ Backlog` toggle, `Shift+Click` batch bar, and `↑/↓` stepping. |
+| **Focus** | What needs my attention today? | Items to review, ongoing work, today's focus and today's completions. Other items are grouped by timing and your decisions. | Pin, snooze, select and archive. |
+| **Kanban** | What is running or blocked? | Upcoming, running, waiting for you and recently completed work. | Drag to dispatch, jump to a chat and check elapsed time and concurrency. |
+| **List** | How much work remains across projects? | Separate counts for open, later and completed cards. The archive holds historical records. | Group by workspace, track, status, schedule or tag. Shift-click to select a range. |
+
+### Organize a card
+
+- **Unscheduled** holds undated items you are still considering. AI drafts still need review. Pinning changes visibility only.
+- **Scheduled & snoozed** groups items with a date, reminder, schedule or timed snooze. Near deadlines and due reminders return to your attention. A date does not approve a draft.
+- **Later** is a deliberate decision to set something aside. On an idle, undated to-do choose **⋯ → Move to Later**. This unpins the task, preserves approval and prevents dispatch. Low priority alone never moves a card here. **Return** restores normal eligibility without launching a session.
+- **Archive** keeps the record when you no longer need to follow up. Use the archive icon, the right-click menu, **⋯** or **E**. Use **Undo** or **Z** for a recent archive, or open **Archive box** in the toolbar to restore older cards. Restoring a card does not restart sessions or reverse conversation archival.
+- **Reorder** tasks using the handle in Today’s Focus or drag a card within a Kanban column. Each view keeps its own order. **Restore auto sort** clears manual ordering for the cards currently shown.
+- **Select** in Focus or Kanban to organize several cards. List uses square checkboxes. Circles mark tasks complete. **Delete** requires confirmation and is permanent.
 
 ### Core Capabilities
 
@@ -172,7 +189,7 @@ Agy Board exposes **17 tools to the model** and **6 app-only actions**. Inline c
 
 | Group | Tools | Notes |
 | :--- | :--- | :--- |
-| **Read & Inline UI** | `board_list`, `board_get`, `board_card`, `board_workspaces`, `next_ready_task` | `board_list`, `board_get`, and `board_card` attach `ui://agy-board/card.html` for inline task cards in chat. |
+| **Read & Inline UI** | `board_list`, `board_get`, `board_card`, `board_workspaces`, `next_ready_task` | `board_list` returns search data without an inline list. `board_get` shows one task and `board_card` can group selected IDs. |
 | **Stage & Update** | `board_create`, `board_update`, `board_transition`, `board_comment_add`, `board_ref_add` | `board_create` lands in `todo/draft`; AI cannot bypass human approval or self-confirm elevated permissions (`confirm_permission` is intentionally omitted from MCP). |
 | **Plan & Dispatch** | `board_plan_breakdown`, `plan_to_board`, `board_subgoal_update`, `board_review_image`, `board_subgoal_verdict`, `board_dispatch`, `board_schedule` | Planners submit drafts. Workers submit steps. Only the assigned read-only reviewer can fetch a submitted image by index and give a verdict. |
 | **App only** | `board_app_approve_draft`, `board_app_approve_and_dispatch`, `board_app_confirm_permission`, `board_app_human_step`, `board_app_accept_round`, `board_app_save_user_notes` | Review drafts, confirm permissions, complete human steps, accept a round and edit personal notes. |
@@ -296,13 +313,15 @@ Additional UX inspiration comes from Linear, Things 3, Raycast, and Claude Cowor
 
 ## Changelog
 
-### Unreleased (after `v0.1.0`)
+### `v0.3.0` (unreleased)
 
+- **Organize cards** across Unscheduled, Scheduled & snoozed and Later. Select several cards, archive or undo, and restore tasks from the archive. Focus and Kanban keep separate orders. Choose from 20 matching light and dark theme pairs.
+- **Share work with AI** using separate labels for human work, human confirmation and AI execution. Press `Esc` after confirming a step to return to its card. Planning stays read-only. Explicit restrictions on the approved work carry over to execution.
 - **Research templates** add one-page briefs, selected runs, visual checks, review history and input change alerts.
 - **Step execution and review** now support read-only planning, approval, file and command checks, continuous runs, isolated parallel branches and independent review.
 - **Desktop notifications** are opt-in, with deadline warnings and quiet hours.
 - **3-Layer Task Model & Dispatch Snapshots**: Split Task Brief (`description`), human-exclusive never-locked notes (`userNotes`, injected at highest priority), and Agent Execution Contract (`prompt`) with per-round immutable snapshots instead of blocking freezes.
-- **Interactive MCP App Cards & Precision Board Focus**: Upgraded `ui://agy-board/card.html` (attached to `board_create`, `board_get`, `board_card`, `board_list`) to an editable Kanban-style card with one-click cross-process focus to the right-hand Agy Board drawer.
+- **Interactive MCP App Cards & Precision Board Focus**: Use `board_create`, `board_get` or `board_card({ taskId })` for one editable card with a shortcut to the sidebar. Pass `taskIds` to `board_card` for a selection. Request an overview with `overview: true` or `workspacePath`. Lists initially show three entries and expand to twelve.
 - **Antigravity 2.35+ Sidebar Governance**: Added automatic `[Board]` title prefixing, `agy-board` tagging, sidebar grouping, auto-archiving on task close/archive, and one-click cleanup for finished chats.
 - **Review Shortcuts & Unbounded Chat History**: Added `A` / `F` / `S` / `D` keyboard shortcuts (with input/IME guards), one-click Worktree Diff in review banners, and full-history workspace conversation search/pagination.
 - **Theme & Layout Polish**: Derived theme surface/status tokens from host CSS variables and repaired vertical scrolling across drawers, lists, modals, and narrow panes.

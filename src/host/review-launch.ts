@@ -76,7 +76,7 @@ export function claimReviewLaunch(
         throw new DomainError('baton-expired', 'The step review is no longer pending.')
       }
       const live = db.getTask(task.id)
-      if (!live || live.archivedAt !== undefined || live.approvedAt === undefined || live.phase === 'closed' ||
+      if (!live || live.archivedAt !== undefined || live.userMarks?.laterAt !== undefined || live.approvedAt === undefined || live.phase === 'closed' ||
           live.phase === 'on_hold' || live.phase !== task.phase || live.subPhase !== task.subPhase ||
           live.model !== task.model || blockedByStaleInputs(live) || reviewDigest(live) !== digest ||
           (planReceipt !== undefined && live.planReceipt !== planReceipt) || lastReviewer(live) !== lastReviewer(task) ||

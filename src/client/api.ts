@@ -1,3 +1,4 @@
+import type { CardOrderOptions } from '../core/card-order.ts'
 import type { ResearchLocale, ResearchRequest, ResearchTemplate, TemplateCatalog } from '../core/research.ts'
 import type { NotificationPreferences, NotificationState } from '../core/notifications.ts'
 import { reviewCommands, reviewPermission } from './command-review.ts'
@@ -357,10 +358,10 @@ const realBoardApi = {
       body: JSON.stringify({ taskId, phase, ...options, approvalDigest, planReceipt }),
     })
   },
-  reorderTasks(phase: TaskPhase, orderedIds: string[]): Promise<{ ok: true }> {
+  reorderTasks(phase: TaskPhase, orderedIds: string[], layout?: CardOrderOptions): Promise<{ ok: true }> {
     return requestJson('/api/tasks/reorder', {
       method: 'POST',
-      body: JSON.stringify({ phase, orderedIds }),
+      body: JSON.stringify({ phase, orderedIds, ...layout }),
     })
   },
   async confirmPermission(task: TaskRecord): Promise<{ task: TaskRecord }> {

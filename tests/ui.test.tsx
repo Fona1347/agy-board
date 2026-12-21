@@ -170,6 +170,303 @@ function buildSampleSnapshot(): BoardSnapshot {
   }
 }
 
+describe('Organizing cards without opening details', () => {
+  function renderOrganizer() {
+    const snap = buildSampleSnapshot()
+    const now = snap.serverTime
+    const base = snap.tasks[1]
+    const make = (id: string, props: Partial<TaskRecord> = {}): TaskRecord =>
+      ({ ...base, id, title: id, planReceipt: id + '-seen', ...props })
+    snap.tasks = [
+      make('Idea', { subPhase: 'draft', priority: 'low' }),
+      make('Read'),
+      make('Consider'),
+      make('Seminar', { dueAt: now + 6 * 86_400_000, subPhase: 'draft' }),
+      make('Someday', { userMarks: { taskId: 'Someday', laterAt: now, updatedAt: now } }),
+      make('Finished', { phase: 'closed', subPhase: 'done', completedAt: now - 86_400_000 }),
+      make('Old', { archivedAt: now - 1000 }),
+    ]
+    const requests: { action: string; taskIds: string[]; planReceipts: Record<string, string> }[] = []
+    globalThis.localStorage?.setItem('agy-board:locale', 'en')
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes('/api/tasks/batch')) {
+        const command = JSON.parse(String(init?.body))
+        requests.push(command)
+        snap.revision++
+        const action = command.action
+        const ids: string[] = command.taskIds
+        snap.tasks = snap.tasks.flatMap(t => {
+          if (!ids.includes(t.id)) return [t]
+          if (action === 'delete') return []
+          const changed = { ...t, planReceipt: t.id + '-' + action }
+          if (action === 'move_later' || action === 'return_to_queue') {
+            changed.userMarks = { taskId: t.id, updatedAt: now, laterAt: action === 'move_later' ? now : undefined }
+          } else changed.archivedAt = action === 'archive' ? now : undefined
+          return [changed]
+        })
+        return Response.json({ ok: true, action, affectedIds: ids, skippedIds: [],
+          tasks: snap.tasks.filter(t => ids.includes(t.id)) })
+      }
+      if (String(input).includes('/api/snapshot')) return Response.json(snap)
+      return Response.json({ ok: true })
+    }) as unknown as typeof fetch
+    render(<App initialSnapshot={structuredClone(snap)} />)
+    return requests
+  }
+
+  it('gives each pool a named heading and keeps its count visible when independently collapsed', () => {
+    const requests = renderOrganizer()
+    const pools = within(screen.getByTestId('quiet-pool-box'))
+    const header = (name: string) => {
+      const section = within(pools.getByRole('region', { name }))
+      const heading = section.getByRole('heading', { level: 2 })
+      return within(heading).getByRole('button')
+    }
+    const queue = header('Unscheduled')
+    const dated = header('Scheduled & snoozed')
+    const later = header('Later')
+    fireEvent.click(queue)
+    expect(queue).toHaveAttribute('aria-expanded', 'false')
+    expect(queue).toHaveTextContent('3')
+    expect(pools.queryByText('Idea')).toBeNull()
+    expect(dated).toHaveAttribute('aria-expanded', 'true')
+    expect(pools.getByText('Seminar')).toBeVisible()
+    expect(later).toHaveAttribute('aria-expanded', 'false')
+    fireEvent.click(later)
+    fireEvent.click(dated)
+    expect(pools.getByText('Someday')).toBeVisible()
+    expect(pools.queryByText('Seminar')).toBeNull()
+    expect(dated).toHaveTextContent('1')
+    expect(queue).toHaveAttribute('aria-expanded', 'false')
+    expect(requests).toEqual([])
+  })
+
+  it('distinguishes a real date from an undecided draft and from an explicit Later choice', async () => {
+    const requests = renderOrganizer()
+    const queue = within(screen.getByTestId('pool-queue'))
+    const later = within(screen.getByTestId('pool-later'))
+    expect(inside('pool-dated').getByText('Seminar')).toBeVisible()
+    expect(queue.queryByText('Seminar')).toBeNull()
+    expect(later.queryByText('Someday')).toBeNull()
+    fireEvent.click(later.getByRole('button', { name: /Later/ }))
+    expect(later.getByText('Someday')).toBeVisible()
+    fireEvent.contextMenu(queue.getByText('Idea'))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Move to Later' }))
+    expect(await later.findByText('Idea')).toBeVisible()
+    expect(screen.queryByTestId('quiet-approve-draft-Idea')).toBeNull()
+    fireEvent.click(inside('quiet-pool-row-Idea').getByText('Return'))
+    expect(await queue.findByText('Idea')).toBeVisible()
+    expect(screen.getByTestId('quiet-approve-draft-Idea')).toBeEnabled()
+    expect(requests.map(r => r.action)).toEqual(['move_later', 'return_to_queue'])
+    expect(screen.queryByTestId('task-detail-drawer')).toBeNull()
+  })
+
+  function inside(id: string) { return within(screen.getByTestId(id)) }
+
+  it('archives a focused card, undoes from the board and restores from the archive box with keys', async () => {
+    const requests = renderOrganizer()
+    const row = screen.getByTestId('quiet-pool-row-Read')
+    row.focus()
+    fireEvent.keyDown(row, { key: 'e' })
+    await screen.findByTestId('toast-undo-btn')
+    expect(screen.queryByTestId('quiet-pool-row-Read')).toBeNull()
+    expect(document.activeElement).toHaveClass('board-shell')
+    fireEvent.keyDown(document.activeElement!, { key: 'z' })
+    const restored = await screen.findByTestId('quiet-pool-row-Read')
+    restored.focus()
+    fireEvent.keyDown(restored, { key: 'b' })
+    expect(document.activeElement).toHaveClass('archive-box-trigger')
+    fireEvent.keyDown(document.activeElement!, { key: 'ArrowDown' })
+    expect(screen.getByTestId('task-card-Old')).toHaveFocus()
+    fireEvent.keyDown(document.activeElement!, { key: 'e' })
+    await waitFor(() => expect(screen.queryByTestId('task-card-Old')).toBeNull())
+    fireEvent.keyDown(document.activeElement!, { key: 'b' })
+    expect(inside('focus-view').getByText('Old')).toBeVisible()
+    expect(requests).toEqual([
+      { action: 'archive', taskIds: ['Read'], planReceipts: { Read: 'Read-seen' } },
+      { action: 'unarchive', taskIds: ['Read'], planReceipts: { Read: 'Read-archive' } },
+      { action: 'unarchive', taskIds: ['Old'], planReceipts: { Old: 'Old-seen' } },
+    ])
+  })
+
+  it.each(['Focus', 'Kanban', 'List'])('uses the %s selection and never the adjacent focused card for batch keys', async view => {
+    const requests = renderOrganizer()
+    if (view !== 'Focus') fireEvent.click(screen.getByRole('button', { name: view }))
+    const row = (id: string) => screen.getByTestId((view === 'Focus' ? 'quiet-pool-row-' : 'task-card-') + id)
+    for (const id of ['Read', 'Consider']) {
+      row(id).focus()
+      fireEvent.keyDown(row(id), { key: 'x' })
+    }
+    const bar = inside(view === 'List' ? 'list-batch-bar' : 'organize-bar')
+    expect(bar.getByText('2 selected')).toBeVisible()
+    row('Idea').focus()
+    fireEvent.keyDown(row('Idea'), { key: 'b' })
+    expect(screen.getByRole('button', { name: 'Archive box' })).toHaveAttribute('aria-pressed', 'false')
+    fireEvent.keyDown(row('Idea'), { key: 'e' })
+    await screen.findByTestId('toast-undo-btn')
+    expect(requests).toEqual([{
+      action: 'archive', taskIds: ['Read', 'Consider'], planReceipts: { Read: 'Read-seen', Consider: 'Consider-seen' },
+    }])
+    expect(row('Idea')).toBeVisible()
+    fireEvent.keyDown(document.activeElement!, { key: 'z' })
+    await waitFor(() => expect(row('Read')).toBeVisible())
+    expect(row('Consider')).toBeVisible()
+  })
+
+  it('moves between Later and the queue, never approves the draft and never deletes by key', async () => {
+    const requests = renderOrganizer()
+    fireEvent.click(inside('pool-later').getByRole('button', { name: /Later/ }))
+    for (const pool of ['pool-later', 'pool-queue']) {
+      const row = screen.getByTestId('quiet-pool-row-Idea')
+      row.focus()
+      for (const key of ['Delete', 'Backspace']) fireEvent.keyDown(row, { key })
+      fireEvent.keyDown(row, { key: 'l' })
+      expect(await inside(pool).findByText('Idea')).toBeVisible()
+    }
+    expect(screen.getByTestId('quiet-approve-draft-Idea')).toBeEnabled()
+    expect(requests.map(r => r.action)).toEqual(['move_later', 'return_to_queue'])
+  })
+
+  it('leaves background boards, text, IME, drag handles, shortcuts with modifiers and menus alone', () => {
+    const requests = renderOrganizer()
+    const row = screen.getByTestId('quiet-pool-row-Read')
+    const unrelated = document.createElement('button')
+    document.body.appendChild(unrelated)
+    const keys = (el: EventTarget, extra = {}) => {
+      for (const key of ['e', 'l', 'x', 'b', 'a', 'f', 's', 'd', 'z']) {
+        expect(fireEvent.keyDown(el as HTMLElement, { key, ...extra })).toBe(true)
+      }
+    }
+    try {
+      unrelated.focus()
+      keys(unrelated)
+      keys(window)
+      keys(row)
+      const search = document.querySelector<HTMLInputElement>('.header-search-input')!
+      search.focus()
+      keys(search)
+      keys(row)
+      row.focus()
+      const blurred = vi.spyOn(document, 'hasFocus').mockReturnValue(false)
+      try { keys(row) } finally { blurred.mockRestore() }
+      row.classList.add('is-dragging')
+      keys(row)
+      row.classList.remove('is-dragging')
+      for (const extra of [{ ctrlKey: true }, { metaKey: true }, { altKey: true }, { shiftKey: true },
+        { isComposing: true }, { repeat: true }, { keyCode: 229 }]) keys(row, extra)
+      fireEvent.contextMenu(row)
+      keys(document.activeElement!)
+      expect(screen.getByRole('menu')).toBeVisible()
+      expect(screen.queryByTestId('organize-bar')).toBeNull()
+      expect(requests).toEqual([])
+    } finally { unrelated.remove() }
+  })
+
+  it('blocks shortcuts behind portaled dialogs and keeps a listbox from taking keys outside it', () => {
+    const requests = renderOrganizer()
+    fireEvent.click(screen.getByTestId('board-theme-btn'))
+    const theme = screen.getByTestId('theme-studio-popover')
+    expect(theme.closest('.board-shell')).toBeNull()
+    const row = screen.getByTestId('quiet-pool-row-Read')
+    row.focus()
+    for (const key of ['e', 'l', 'x', 'b']) fireEvent.keyDown(row, { key })
+    expect(row).toHaveFocus()
+    expect(screen.queryByTestId('organize-bar')).toBeNull()
+    expect(requests).toEqual([])
+    fireEvent.keyDown(row, { key: 'Escape' })
+    fireEvent.click(screen.getByRole('button', { name: 'List' }))
+    const sort = screen.getByLabelText('Sort by')
+    sort.focus()
+    fireEvent.click(sort)
+    const original = sort.getAttribute('data-value')
+    fireEvent.keyDown(sort, { key: 'ArrowDown' })
+    const search = document.querySelector<HTMLInputElement>('.header-search-input')!
+    search.focus()
+    fireEvent.keyDown(search, { key: 'Enter' })
+    expect(search).toHaveFocus()
+    expect(sort).toHaveAttribute('data-value', original)
+    const listRow = screen.getByTestId('task-card-Read')
+    listRow.focus()
+    fireEvent.keyDown(listRow, { key: 'e' })
+    expect(requests).toEqual([])
+    sort.focus()
+    fireEvent.keyDown(sort, { key: 'Enter' })
+    expect(sort.getAttribute('data-value')).not.toBe(original)
+  })
+
+  it('does not let organize shortcuts bypass or replace a pending delete confirmation', () => {
+    const requests = renderOrganizer()
+    fireEvent.click(screen.getByRole('button', { name: 'List' }))
+    const row = screen.getByTestId('task-card-Read')
+    row.focus()
+    fireEvent.keyDown(row, { key: 'x' })
+    const bar = inside('list-batch-bar')
+    fireEvent.click(bar.getByText('Delete'))
+    for (const key of ['e', 'l', 'x', 'b', 'Delete']) fireEvent.keyDown(row, { key })
+    expect(bar.getByText('Confirm Delete')).toBeVisible()
+    expect(requests).toEqual([])
+  })
+
+  it('undoes only newly archived cards and restores archived items in a temporary list', async () => {
+    const requests = renderOrganizer()
+    fireEvent.click(inside('quiet-pool-row-Read').getByRole('button', { name: 'Archive' }))
+    fireEvent.click(await screen.findByTestId('toast-undo-btn'))
+    expect(await screen.findByText('Read')).toBeVisible()
+    expect(requests).toEqual([
+      { action: 'archive', taskIds: ['Read'], planReceipts: { Read: 'Read-seen' } },
+      { action: 'unarchive', taskIds: ['Read'], planReceipts: { Read: 'Read-archive' } },
+    ])
+    fireEvent.click(screen.getByRole('button', { name: 'Archive box' }))
+    expect(inside('list-view').getByText('1 archived')).toBeVisible()
+    expect(inside('list-view').queryByText('Read')).toBeNull()
+    fireEvent.click(inside('task-card-Old').getByRole('button', { name: 'Restore' }))
+    await waitFor(() => expect(screen.queryByTestId('task-card-Old')).toBeNull())
+    fireEvent.click(screen.getByRole('button', { name: 'Archive box' }))
+    expect(inside('focus-view').getByText('Old')).toBeVisible()
+    expect(requests.at(-1)).toEqual({ action: 'unarchive', taskIds: ['Old'], planReceipts: { Old: 'Old-seen' } })
+  })
+
+  it('uses only visible rows for Shift selection and cancels delete confirmation when the selection changes', async () => {
+    const requests = renderOrganizer()
+    const queue = screen.getByTestId('pool-queue')
+    const rows = [...queue.querySelectorAll<HTMLElement>('[data-organize-id]')]
+    expect(rows).toHaveLength(3)
+    fireEvent.click(screen.getByRole('button', { name: 'Select tasks' }))
+    fireEvent.click(rows[0])
+    fireEvent.click(rows[2], { shiftKey: true })
+    const bar = inside('organize-bar')
+    expect(bar.getByText('3 selected')).toBeVisible()
+    fireEvent.click(bar.getByText('Delete'))
+    expect(bar.getByText('Confirm Delete')).toBeVisible()
+    fireEvent.click(rows[1])
+    expect(bar.queryByText('Confirm Delete')).toBeNull()
+    expect(requests).toEqual([])
+    fireEvent.click(screen.getByText('Seminar'))
+    fireEvent.click(within(queue).getByRole('button', { name: /Unscheduled/ }))
+    expect(bar.getByText('1 selected')).toBeVisible()
+    fireEvent.click(bar.getByText('Archive'))
+    await screen.findByTestId('toast-undo-btn')
+    expect(requests[0].taskIds).toEqual(['Seminar'])
+    expect(screen.queryByTestId('task-detail-drawer')).toBeNull()
+  })
+
+  it('requires an explicit second click to delete from Kanban, and Escape backs out safely', async () => {
+    const requests = renderOrganizer()
+    fireEvent.click(screen.getByRole('button', { name: 'Kanban' }))
+    const row = screen.getByTestId('task-card-Read')
+    fireEvent.click(within(row).getByRole('button', { name: 'More actions' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: /Delete/ }))
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' })
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(requests).toEqual([])
+    fireEvent.contextMenu(row)
+    fireEvent.click(screen.getByRole('menuitem', { name: /Delete/ }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Confirm Delete' }))
+    await waitFor(() => expect(screen.queryByTestId('task-card-Read')).toBeNull())
+    expect(requests).toEqual([{ action: 'delete', taskIds: ['Read'], planReceipts: { Read: 'Read-seen' } }])
+  })
+})
+
 describe('React UI views, DDL timeline, Filter Popover, and progressive disclosure detail', () => {
   it('defaults to Focus view with left DDL timeline sorted earliest-first, persists view choice, and filters via Popover & search', () => {
     const snap = buildSampleSnapshot()

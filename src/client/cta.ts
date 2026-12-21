@@ -67,7 +67,7 @@ export interface ResolveTaskCtaOptions {
 /** Only a dispatchable step or a draft awaiting approval gets a dispatch dialog.
  * D on a session button is handled by that button, never by this confirmation path. */
 export function canRequestDispatch(task: TaskRecord, sessionDefaultPermission: TaskPermission): boolean {
-  if (task.archivedAt !== undefined || task.phase === 'closed' || task.phase === 'active' ||
+  if (task.archivedAt !== undefined || task.userMarks?.laterAt !== undefined || task.phase === 'closed' || task.phase === 'active' ||
       task.runScope?.finishedAt !== undefined || hasOpenExecution(task)) return false
   const { action } = resolveTaskCta(task, { sessionDefaultPermission })
   if (action === 'approve_draft') return true
@@ -214,7 +214,7 @@ export function resolveTaskCta(
   if (kind === 'human') {
     return {
       action: 'complete_human',
-      labelZh: '我已完成此事',
+      labelZh: '标记为已完成',
       labelEn: 'Mark Done',
       icon: 'check',
       disabled: false,
@@ -250,8 +250,8 @@ export function resolveTaskCta(
     ) {
       return {
         action: 'complete_human_baton',
-        labelZh: task.runScope && task.runScope.endSubgoalId === nextOpen?.id ? '完成本步并停下' : '完成本棒，交 AI',
-        labelEn: task.runScope && task.runScope.endSubgoalId === nextOpen?.id ? 'Finish and stop' : 'Finish Baton → AI',
+        labelZh: task.runScope && task.runScope.endSubgoalId === nextOpen?.id ? '完成本步并停下' : '确认本步完成',
+        labelEn: task.runScope && task.runScope.endSubgoalId === nextOpen?.id ? 'Finish and stop' : 'Confirm step',
         icon: 'check',
         disabled: false,
       }
@@ -260,7 +260,7 @@ export function resolveTaskCta(
     if (nextOpen && (nextOpen.assignee ?? 'agent') === 'agent' && task.phase !== 'active' && task.phase !== 'needs_you') {
       return {
         action: 'dispatch_next_baton',
-        labelZh: '启动下一棒 Agent',
+        labelZh: '让 AI 执行下一步',
         labelEn: 'Start Next AI',
         kbd: 'D',
         icon: 'play',
@@ -302,7 +302,7 @@ export function resolveTaskCta(
 
     return {
       action: 'dispatch_next_baton',
-      labelZh: '启动下一棒 Agent',
+      labelZh: '让 AI 执行下一步',
       labelEn: 'Start Next AI',
       kbd: 'D',
       icon: 'play',

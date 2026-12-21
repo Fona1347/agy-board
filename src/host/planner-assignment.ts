@@ -6,7 +6,7 @@ import { checkDisplayedPlan } from './displayed-plan.ts'
 import { DomainError } from './domain-error.ts'
 
 export function isIdea(task?: TaskRecord): task is TaskRecord {
-  return task?.phase === 'todo' && task.subPhase === 'idea' && task.archivedAt === undefined && task.approvedAt === undefined
+  return task?.phase === 'todo' && task.subPhase === 'idea' && task.userMarks?.laterAt === undefined && task.archivedAt === undefined && task.approvedAt === undefined
 }
 
 /** Only inputs to the proposal and fields a draft could replace. List preferences

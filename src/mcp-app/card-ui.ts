@@ -5,12 +5,13 @@ import {
   RUNNER_MODES, activeRoundKind, isRecurringSchedule, type ConversationReview, type GateReceipt, type GateSpec,
   type RunnerMode, type ScheduleRule,
 } from '../core/types.ts'
-import { accessDetails, commandDetails, gateLabel, modelLabel, pendingQuestionLabel, reviewModelLabel, runnerLabel } from '../client/runner-display.ts'
+import { accessDetails, commandDetails, gateLabel, modelLabel, ownerLabel, pendingQuestionLabel, readyDisplaySteps, relayHint, reviewModelLabel, runnerLabel, stepOwner, stepTimeLabel } from '../client/runner-display.ts'
 
 export interface CardSubgoal extends GateSpec {
   staleInputs?: import('../core/research.ts').StaleInput[]
   lastGateReceipt?: GateReceipt
   dependencies?: string[]
+  sortOrder?: number
   id: string
   title: string
   detail?: string
@@ -110,6 +111,7 @@ export interface CardCounts {
 }
 
 export interface CardListPayload {
+  scope?: 'selection' | 'workspace' | 'overview'
   total?: number
   counts?: CardCounts
   tasks: CardTask[]
@@ -267,16 +269,16 @@ const COPY: Record<CardLocale, CopyStrings> = {
     save: '保存更改',
     saving: '保存中...',
     cancel: '取消',
-    detailsExpand: '执行契约',
-    detailsCollapse: '收起契约',
+    detailsExpand: '展开说明',
+    detailsCollapse: '收起说明',
     dispatch: '立即开跑',
     dispatching: '启动中...',
-    openInBoard: '看板详情',
+    openInBoard: '在看板打开',
     approveDraftBtn: '审校通过',
     approveAndRunBtn: '审校并开跑',
     confirmPermBtn: '确认提权',
-    completeHumanBtn: '我已完成',
-    completeBatonBtn: '交下一棒 AI',
+    completeHumanBtn: '标记为已完成',
+    completeBatonBtn: '确认本步完成',
     approveCloseBtn: '验收通过',
     refresh: '刷新',
     titleLabel: '任务标题',
@@ -291,7 +293,7 @@ const COPY: Record<CardLocale, CopyStrings> = {
     saveNotes: '保存备注',
     freezeTitle: '上下文冻结快照',
     refsTitle: '已登记产出 (Refs)',
-    subgoalsTitle: '子目标步骤',
+    subgoalsTitle: '步骤',
     requiredTag: '必达',
     optionalTag: '可选',
     addSubgoalPlaceholder: '添加步骤，回车确认...',
@@ -326,8 +328,8 @@ const COPY: Record<CardLocale, CopyStrings> = {
     save: 'Save',
     saving: 'Saving...',
     cancel: 'Cancel',
-    detailsExpand: 'Contract',
-    detailsCollapse: 'Hide Contract',
+    detailsExpand: 'Details',
+    detailsCollapse: 'Less',
     dispatch: 'Start Session',
     dispatching: 'Starting...',
     openInBoard: 'Open in Board',
@@ -335,7 +337,7 @@ const COPY: Record<CardLocale, CopyStrings> = {
     approveAndRunBtn: 'Approve & Run',
     confirmPermBtn: 'Confirm Permission',
     completeHumanBtn: 'Mark Done',
-    completeBatonBtn: 'Pass to AI',
+    completeBatonBtn: 'Confirm step',
     approveCloseBtn: 'Approve & Close',
     refresh: 'Refresh',
     titleLabel: 'Title',
@@ -474,7 +476,7 @@ export function formatPhaseBadge(phase: string, subPhase: string | undefined, lo
     if (subPhase === 'blocked') return isZh ? '受阻' : 'Blocked'
     if (subPhase === 'needs_input') return isZh ? '待回复' : 'Input'
     if (subPhase === 'reminder_due') return isZh ? '到点提醒' : 'Reminder'
-    if (subPhase === 'human_turn') return isZh ? '待我接棒' : 'Your Baton'
+    if (subPhase === 'human_turn') return isZh ? '轮到你了' : 'Your turn'
     return isZh ? '待验收' : 'Review'
   }
   if (phase === 'on_hold') return isZh ? '停住了' : 'On Hold'
@@ -486,7 +488,7 @@ function resolvePillClass(phase: string, subPhase?: string): string {
   if (phase === 'todo' && subPhase === 'draft') return 'pill pill-warn'
   if (phase === 'needs_you') {
     if (subPhase === 'blocked') return 'pill pill-danger'
-    if (subPhase === 'permission_pending' || subPhase === 'needs_input' || subPhase === 'reminder_due') {
+    if (subPhase === 'permission_pending' || subPhase === 'needs_input' || subPhase === 'reminder_due' || subPhase === 'human_turn') {
       return 'pill pill-warn'
     }
     return 'pill pill-ok'
@@ -523,7 +525,7 @@ export interface CardAppController {
   handleToolResult(result: ToolResultLike): void
   handlePayload(payload: Record<string, unknown> | null | undefined): void
   getState(): {
-    mode: 'loading' | 'cancelled' | 'single' | 'list'
+    mode: 'loading' | 'cancelled' | 'error' | 'single' | 'list'
     task: CardTask | null
     list: CardListPayload | null
     editing: boolean
@@ -536,12 +538,14 @@ export function createCardAppController(options: CardControllerOptions): CardApp
   const canCallTools = options.canCallTools ?? (() => true)
 
   let locale: CardLocale = options.locale ?? resolveCardLocale()
-  let mode: 'loading' | 'cancelled' | 'single' | 'list' = 'loading'
+  let mode: 'loading' | 'cancelled' | 'error' | 'single' | 'list' = 'loading'
   let currentTask: CardTask | null = null
   let currentList: CardListPayload | null = null
   let editing = false
   let editingNotes = false
   let expanded = false
+  let stepsOpen: boolean | undefined
+  let listExpanded = false
   let prioMenuOpen = false
   let expandedSubgoalId: string | null = null
   let busyAction: string | null = null
@@ -558,6 +562,8 @@ export function createCardAppController(options: CardControllerOptions): CardApp
     gateDraft = undefined
     newSubgoalDraft = ''
     expandedSubgoalId = null
+    stepsOpen = undefined
+    expanded = false
     seenApproval = undefined
   }
   let seenApproval: string | undefined
@@ -648,7 +654,7 @@ export function createCardAppController(options: CardControllerOptions): CardApp
     }
     const payload = extractPayloadFromToolResult(res)
     const updated = extractTaskFromPayload(payload)
-    if (updated && Array.isArray(updated.subgoals)) {
+    if (updated?.id === taskId && currentTask?.id === taskId && Array.isArray(updated.subgoals)) {
       currentTask = updated
       syncDraftsFromTask(updated, editing || editingNotes)
       return
@@ -873,17 +879,17 @@ export function createCardAppController(options: CardControllerOptions): CardApp
   }
 
   async function handleOpenFromList(taskId: string) {
+    const sourceList = currentList
     await runAction(`open:${taskId}`, async () => {
       const res = await callTool('board_get', { taskId })
       if (res.isError) throw new Error(extractErrorMessage(res, 'Failed to load task'))
       const task = extractTaskFromPayload(extractPayloadFromToolResult(res))
-      if (task) {
+      if (task?.id === taskId && currentList === sourceList && currentList?.tasks.some(t => t.id === taskId)) {
         currentTask = task
         syncDraftsFromTask(task)
         mode = 'single'
         resetEditors()
         prioMenuOpen = false
-        expanded = false
         feedback = null
       }
     })
@@ -916,7 +922,12 @@ export function createCardAppController(options: CardControllerOptions): CardApp
     if (currentList) {
       const navRow = el('div', 'row between nav-strip')
       const backBtn = btnWithIcon('arrowLeft', strings.backToList, 'btn btn-ghost btn-xs')
+      backBtn.disabled = Boolean(busyAction)
       backBtn.addEventListener('click', () => {
+        if (hasEdit()) return setFeedback('info', editHint.textContent ?? '')
+        if (currentList) currentList.tasks = currentList.tasks.map(t =>
+          t.id === task.id ? { ...task, hasUserNotes: Boolean(task.userNotes?.trim()) } : t)
+        currentTask = null
         mode = 'list'
         resetEditors()
         prioMenuOpen = false
@@ -927,28 +938,22 @@ export function createCardAppController(options: CardControllerOptions): CardApp
       card.appendChild(navRow)
     }
 
-    // Header: Status dot + Title + Phase Pill + Custom Priority Popover
+    // Use a single status indicator. The role belongs with the workspace and date.
     const header = el('div', 'row between header-row')
     const titleWrap = el('div', 'title-group')
-    const dot = el('span', `status-dot status-${task.phase}${draft ? ' status-draft' : ''}`)
-    dot.setAttribute('aria-hidden', 'true')
-    titleWrap.appendChild(dot)
     const h2 = el('h2', 'card-title', task.title || '(Untitled task)')
     titleWrap.appendChild(h2)
     header.appendChild(titleWrap)
 
     const rightPills = el('div', 'row pills-group')
-    if (taskKind === 'human') {
-      const hp = el('span', 'pill')
-      hp.appendChild(svgIcon('user', 10))
-      hp.appendChild(document.createTextNode(locale === 'zh' ? '本人' : 'Personal'))
-      rightPills.appendChild(hp)
-    } else if (taskKind === 'relay') {
-      const rp = el('span', 'pill')
-      rp.appendChild(svgIcon('user', 10))
-      rp.appendChild(document.createTextNode(locale === 'zh' ? '接力' : 'Relay'))
-      rightPills.appendChild(rp)
-    }
+    const metaRow = el('div', 'row meta-row')
+    const role = el('span', 'meta-chip task-owner')
+    const owners = new Set(task.subgoals?.map(s => stepOwner(s, taskKind)))
+    const relay = taskKind === 'relay' || owners.size > 1
+    const owner = task.subgoals?.length ? stepOwner(task.subgoals[0], taskKind) : stepOwner({}, taskKind)
+    role.appendChild(svgIcon(!relay && owner === 'agent' ? 'bot' : 'user', 12))
+    role.appendChild(document.createTextNode(relay ? (zh ? '人机接力' : 'Human + AI') : ownerLabel(owner, zh)))
+    metaRow.appendChild(role)
     rightPills.appendChild(
       el('span', resolvePillClass(task.phase, task.subPhase), formatPhaseBadge(task.phase, task.subPhase, locale)),
     )
@@ -1001,12 +1006,10 @@ export function createCardAppController(options: CardControllerOptions): CardApp
     header.appendChild(rightPills)
     card.appendChild(header)
 
-    // Meta row (workspace, worktree, timeSlot/due, planRevision, tags — 0 emojis, monochrome SVG)
-    const metaRow = el('div', 'row meta-row')
     if (task.workspaceLabel || task.workspacePath) {
       const wsChip = el('span', 'ws-chip', task.workspaceLabel || task.workspacePath)
       if (task.workspacePath) wsChip.title = task.workspacePath
-      metaRow.appendChild(wsChip)
+      metaRow.prepend(wsChip)
     }
     if (task.trackName) {
       metaRow.appendChild(el('span', 'tag-chip', task.trackName))
@@ -1032,17 +1035,20 @@ export function createCardAppController(options: CardControllerOptions): CardApp
       brChip.appendChild(document.createTextNode(task.worktreeBranch))
       metaRow.appendChild(brChip)
     }
-    if (task.timeSlot || task.dueAt) {
+    const date = task.dueAt ?? task.reminderAt
+    if (task.timeSlot || date) {
       const tmChip = el('span', 'meta-chip tabular-nums')
-      tmChip.appendChild(svgIcon('clock', 11))
-      const label = task.timeSlot || (task.dueAt ? new Date(task.dueAt).toLocaleString() : '')
+      tmChip.appendChild(svgIcon('clock', 12))
+      const label = task.timeSlot || (date ? new Date(date).toLocaleString(zh ? 'zh-CN' : 'en', {
+        month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
+      }) : '')
       tmChip.appendChild(document.createTextNode(label))
+      if (date) tmChip.title = new Date(date).toLocaleString()
       metaRow.appendChild(tmChip)
     }
-    if (typeof task.planRevision === 'number' && task.planRevision > 0) {
-      metaRow.appendChild(el('span', 'meta-chip tabular-nums', `rev #${task.planRevision}`))
-    }
-    if (Array.isArray(task.tags) && task.tags.length > 0) {
+    const longBrief = (task.description?.length ?? 0) > 90 || (task.description?.trim().split('\n').length ?? 0) > 2
+    const hasDetails = taskKind !== 'human' || longBrief || task.originSummary?.trim() || task.prompt?.trim() || task.refs?.length || task.freeze
+    if ((expanded || !hasDetails) && task.tags?.length) {
       for (const t of task.tags.slice(0, 5)) {
         metaRow.appendChild(el('span', 'tag-chip', `#${t.name}`))
       }
@@ -1148,6 +1154,7 @@ export function createCardAppController(options: CardControllerOptions): CardApp
 
     // Layer 2: Human-Exclusive Notes (Quiet Workbench --s1 surface + IN-PLACE editing via board_app_save_user_notes)
     const hasNotesText = Boolean(task.userNotes && task.userNotes.trim())
+    let addNoteBtn: HTMLButtonElement | undefined
     if (hasNotesText || editingNotes) {
       const notesBox = el('div', 'human-notes-box')
       notesBox.dataset.testid = 'human-notes-box'
@@ -1208,38 +1215,38 @@ export function createCardAppController(options: CardControllerOptions): CardApp
       }
       card.appendChild(notesBox)
     } else if (interactive) {
-      const addNoteBtn = el('button', 'human-notes-add-btn')
+      addNoteBtn = el('button', 'human-notes-add-btn btn btn-sm btn-ghost')
       addNoteBtn.type = 'button'
       addNoteBtn.dataset.action = 'edit-user-notes'
       addNoteBtn.disabled = editing || Boolean(busyAction)
       addNoteBtn.appendChild(svgIcon('star', 11))
-      addNoteBtn.appendChild(
-        document.createTextNode(
-          locale === 'zh' ? '添加我的备注（AI 只读最高优先级）' : 'Add my notes (AI read-only override)',
-        ),
-      )
+      addNoteBtn.title = strings.humanNotesHint
+      addNoteBtn.appendChild(document.createTextNode(zh ? '备注' : 'Add note'))
       addNoteBtn.addEventListener('click', () => {
         syncDraftsFromTask(task)
         seenApproval = undefined
         editingNotes = true
         render()
       })
-      card.appendChild(addNoteBtn)
     }
 
-    // Layer 1: Brief summary + origin context (when not editing)
+    // Keep the decision and any blockers visible. Extra context opens on demand.
     if (!editing) {
-      if (task.description && task.description.trim()) {
-        card.appendChild(el('div', 'brief-text pre-wrap', task.description.trim()))
+      if (task.description?.trim()) {
+        const brief = el('div', 'brief-text pre-wrap', task.description.trim())
+        if (longBrief && !expanded && !draft && !permPending) brief.classList.add('brief-preview')
+        card.appendChild(brief)
       }
       if (task.originSummary && task.originSummary.trim()) {
         const origNote = el('div', 'origin-note')
         origNote.dataset.testid = 'card-origin-note'
+        origNote.hidden = !expanded
         origNote.appendChild(el('span', 'callout-label', `${strings.originLabel}: `))
         origNote.appendChild(el('span', '', task.originSummary.trim()))
         card.appendChild(origNote)
       }
-      if (task.blockedReason) {
+      const redundantReminder = task.subPhase === 'reminder_due' && task.blockedReason?.trim() === 'Reminder due'
+      if (questions || (task.blockedReason && !redundantReminder)) {
         const noteSec = el('div', 'inline-callout')
         noteSec.appendChild(el('span', 'callout-label', `${strings.statusNoteLabel}: `))
         noteSec.appendChild(el('span', '', questions || task.blockedReason))
@@ -1347,24 +1354,30 @@ export function createCardAppController(options: CardControllerOptions): CardApp
       requiredDone: subgoals.filter((s) => s.required !== false && s.status === 'done').length,
     }
     if (rollup.total > 0 || interactive) {
-      const sgSec = el('div', 'section')
-      const sgHdr = el('div', 'row between')
-      sgHdr.appendChild(el('span', 'sec-title', `${strings.subgoalsTitle} (${rollup.done}/${rollup.total})`))
-      if (rollup.total > 0) {
-        sgHdr.appendChild(
-          el('span', 'muted-xs tabular-nums', `${strings.requiredTag}: ${rollup.requiredDone}/${rollup.requiredTotal}`),
-        )
-      }
-      sgSec.appendChild(sgHdr)
-      if (staleInputs) sgSec.appendChild(el('span', 'pill pill-warn', zh ? '上游数据有变化' : 'Input data changed'))
-
-      if (rollup.total > 0) {
-        const barWrap = el('div', 'bar-wrap')
-        const barFill = el('div', 'bar-fill')
+      const steps = el('details', 'steps')
+      steps.open = stepsOpen ?? Boolean(staleInputs || held || task.subPhase === 'human_turn' || (draft && rollup.total))
+      steps.addEventListener('toggle', () => {
+        if (root.contains(steps)) stepsOpen = steps.open
+      })
+      const sgHdr = el('summary', 'row')
+      sgHdr.appendChild(svgIcon('chevron', 14))
+      sgHdr.appendChild(el('span', 'sec-title', rollup.total ? strings.subgoalsTitle : (zh ? '添加步骤' : 'Add step')))
+      if (rollup.total) {
+        sgHdr.appendChild(el('span', 'tabular-nums', `${rollup.done}/${rollup.total}`))
+        const barWrap = el('span', 'bar-wrap')
+        const barFill = el('span', 'bar-fill')
         barFill.style.width = `${Math.round((rollup.done / Math.max(1, rollup.total)) * 100)}%`
         barWrap.appendChild(barFill)
-        sgSec.appendChild(barWrap)
+        sgHdr.appendChild(barWrap)
+        if (rollup.requiredTotal && rollup.requiredTotal !== rollup.total) {
+          sgHdr.appendChild(el('span', 'muted-xs tabular-nums', `${strings.requiredTag} ${rollup.requiredDone}/${rollup.requiredTotal}`))
+        }
       }
+      const next = staleInputs ? '' : relayHint(task, zh)
+      if (next) sgHdr.appendChild(el('span', 'next-owner', next))
+      if (staleInputs) sgHdr.appendChild(el('span', 'pill pill-warn', zh ? '上游数据有变化' : 'Input data changed'))
+      const sgSec = el('div', 'steps-body')
+      steps.append(sgHdr, sgSec)
 
       if (subgoals.length > 0) {
         const list = el('div', 'sg-list')
@@ -1397,21 +1410,18 @@ export function createCardAppController(options: CardControllerOptions): CardApp
           })
           const gate = sg.status === 'done' && sg.staleInputs?.length
             ? (zh ? '输入已变化' : 'Inputs changed') : gateLabel(sg, zh)
-          if (gate) titleBtn.appendChild(el('span', 'gate-tag', gate))
+          const owner = stepOwner(sg, taskKind)
+          const when = owner !== 'agent' && stepTimeLabel(sg, zh)
+          if (gate && (owner !== 'confirm' || sg.lastGateReceipt || sg.staleInputs?.length)) {
+            titleBtn.appendChild(el('span', 'gate-tag', gate))
+          }
+          if (when) titleBtn.appendChild(el('span', 'sg-time', when))
           row.appendChild(titleBtn)
 
-          if (sg.assignee === 'human' || taskKind === 'relay') {
-            const rolePill = el('span', 'pill pill-xs')
-            rolePill.appendChild(svgIcon(sg.assignee === 'human' ? 'user' : 'bot', 9))
-            rolePill.appendChild(
-              document.createTextNode(
-                sg.assignee === 'human'
-                  ? (sg.reminderTime ? `${locale === 'zh' ? '我' : 'Me'} · ${sg.reminderTime}` : locale === 'zh' ? '我执行' : 'Human')
-                  : (locale === 'zh' ? 'AI 棒' : 'Agent'),
-              ),
-            )
-            row.appendChild(rolePill)
-          }
+          const rolePill = el('span', 'sg-owner')
+          rolePill.dataset.owner = owner
+          rolePill.append(svgIcon(owner === 'agent' ? 'bot' : 'user', 13), ownerLabel(owner, zh))
+          row.appendChild(rolePill)
 
           const reqBtn = el(
             'button',
@@ -1430,8 +1440,7 @@ export function createCardAppController(options: CardControllerOptions): CardApp
             const insp = el('div', 'sg-inspector')
             insp.dataset.role = 'card-step-inspector'
             const infoParts: string[] = []
-            if (sg.assignee) infoParts.push(sg.assignee === 'human' ? (locale === 'zh' ? '执行人：本人' : 'Owner: Human') : (locale === 'zh' ? '执行人：AI' : 'Owner: AI'))
-            if (sg.reminderTime) infoParts.push(`${locale === 'zh' ? '提醒：' : 'Remind: '}${sg.reminderTime}`)
+            if (sg.reminderTime) infoParts.push((zh ? '提醒时间 ' : 'Reminder ') + stepTimeLabel(sg, zh))
             if (sg.timeSlot) infoParts.push(`${locale === 'zh' ? '时段：' : 'Slot: '}${sg.timeSlot}`)
             if (sg.sandboxDir) infoParts.push(`${locale === 'zh' ? '目录：' : 'Dir: '}${sg.sandboxDir}`)
             if (infoParts.length > 0) insp.appendChild(el('div', '', infoParts.join(' · ')))
@@ -1508,6 +1517,11 @@ export function createCardAppController(options: CardControllerOptions): CardApp
         const addInput = el('input', 'field-input field-input-sm')
         addInput.type = 'text'
         addInput.placeholder = strings.addSubgoalPlaceholder
+        const newOwner = stepOwner({}, taskKind)
+        const addOwner = el('span', 'sg-owner')
+        addOwner.dataset.owner = newOwner
+        addOwner.append(svgIcon(newOwner === 'agent' ? 'bot' : 'user', 13), ownerLabel(newOwner, zh))
+        addOwner.title = zh ? '新增步骤默认由此方执行，可在看板里更改' : 'Default for new steps. Change it on the board.'
         addInput.value = newSubgoalDraft
         addInput.disabled = Boolean(busyAction)
         addInput.addEventListener('input', () => {
@@ -1527,11 +1541,10 @@ export function createCardAppController(options: CardControllerOptions): CardApp
         addBtn.addEventListener('click', () => {
           void handleAddSubgoal()
         })
-        addRow.appendChild(addInput)
-        addRow.appendChild(addBtn)
+        addRow.append(addInput, addOwner, addBtn)
         sgSec.appendChild(addRow)
       }
-      card.appendChild(sgSec)
+      card.appendChild(steps)
     }
 
     // Expandable Layer 3 Details (for Human tasks, still expose non-empty prompt as Supplementary Details)
@@ -1580,7 +1593,7 @@ export function createCardAppController(options: CardControllerOptions): CardApp
         details.appendChild(refBlock)
       }
 
-      card.appendChild(details)
+      if (details.childNodes.length) card.appendChild(details)
     }
 
     // Action Footer Bar: compact helpers on left, taskKind-aware SINGLE Primary CTA on right
@@ -1603,14 +1616,13 @@ export function createCardAppController(options: CardControllerOptions): CardApp
       leftBtns.appendChild(editBtn)
     }
 
-    if (taskKind !== 'human' || Boolean(task.prompt?.trim()) || (task.refs?.length ?? 0) > 0 || task.freeze) {
-      const expandLabel =
-        taskKind === 'human'
-          ? (expanded ? (locale === 'zh' ? '收起细则' : 'Hide Details') : (locale === 'zh' ? '补充细则' : 'Details'))
-          : (expanded ? strings.detailsCollapse : strings.detailsExpand)
+    if (addNoteBtn) leftBtns.appendChild(addNoteBtn)
+    if (hasDetails) {
+      const expandLabel = expanded ? strings.detailsCollapse : strings.detailsExpand
       const detailsBtn = el('button', 'btn btn-ghost btn-sm', expandLabel)
       detailsBtn.type = 'button'
       detailsBtn.dataset.action = 'toggle-details'
+      detailsBtn.setAttribute('aria-expanded', String(expanded))
       detailsBtn.addEventListener('click', () => {
         expanded = !expanded
         render()
@@ -1632,12 +1644,13 @@ export function createCardAppController(options: CardControllerOptions): CardApp
 
     const rightBtns = el('div', 'row action-btns')
     if (interactive) {
-      const openHumanBaton =
-        taskKind === 'relay'
-          ? subgoals.find((sg) => (!task.runScope || task.runScope.subgoalIds.includes(sg.id)) && (sg.assignee === 'human' || sg.gateMode === 'manual') &&
-              (sg.status === 'open' || sg.status === 'in_progress') && (sg.dependencies ?? []).every((id) =>
-                subgoals.some((s) => s.id === id && (s.status === 'done' || (s.required === false && s.status === 'skipped')))))
-          : undefined
+      const ready = readyDisplaySteps(task)
+      const openHumanBaton = taskKind === 'relay' && task.subPhase === 'human_turn'
+        ? ready.find(s => stepOwner(s) !== 'agent') : undefined
+      const nextStep = ready.find(s => s.status === 'in_progress') ?? ready[0]
+      const awaitingPerson = nextStep && (task.runnerMode === 'parallel'
+        ? ready.every(s => stepOwner(s, taskKind) !== 'agent')
+        : stepOwner(nextStep, taskKind) !== 'agent')
 
       if (staleInputs) {
         const inspect = el('button', 'btn btn-sm', zh ? '查看数据变化' : 'Check inputs')
@@ -1737,6 +1750,14 @@ export function createCardAppController(options: CardControllerOptions): CardApp
           void handleTransitionDone(task)
         })
         rightBtns.appendChild(approveCloseBtn)
+      } else if (task.subPhase === 'human_turn' || (task.phase === 'todo' && task.subPhase === 'ready' && awaitingPerson)) {
+        // The board may still need a human to confirm the step or release a range.
+        const inspect = el('button', 'btn btn-sm', zh ? '查看待确认步骤' : 'Check pending step')
+        inspect.type = 'button'
+        inspect.dataset.action = 'inspect-step'
+        inspect.disabled = Boolean(busyAction)
+        inspect.addEventListener('click', () => void handleFocusInBoard(task.id))
+        rightBtns.appendChild(inspect)
       } else if (task.phase !== 'closed' && task.phase !== 'active') {
         const dispatchBtn = btnWithIcon(
           'play',
@@ -1782,28 +1803,27 @@ export function createCardAppController(options: CardControllerOptions): CardApp
     const interactive = canCallTools()
     const card = el('div', 'agy-card')
 
+    const zh = locale === 'zh'
+    const rows = data.tasks.slice(0, 12)
+    const total = data.total ?? rows.length
+    const title = data.scope === 'selection' ? (zh ? '相关任务' : 'Selected tasks')
+      : data.scope === 'workspace' ? (zh ? '工作区任务' : 'Workspace tasks') : strings.boardTitle
     const hdr = el('div', 'row between header-row')
-    hdr.appendChild(el('h2', 'card-title', `${strings.boardTitle} (${data.total ?? data.tasks.length})`))
-    if (data.counts) {
-      const parts: string[] = []
-      if ((data.counts.needs_you ?? 0) > 0) parts.push(`${locale === 'zh' ? '待处理' : 'Attn'} ${data.counts.needs_you}`)
-      if ((data.counts.active ?? 0) > 0) parts.push(`${locale === 'zh' ? '执行' : 'Run'} ${data.counts.active}`)
-      if ((data.counts.todo ?? 0) > 0) parts.push(`${locale === 'zh' ? '待办' : 'Todo'} ${data.counts.todo}`)
-      if (parts.length > 0) hdr.appendChild(el('span', 'muted-xs tabular-nums', parts.join(' · ')))
+    const heading = el('h2', 'card-title', title)
+    heading.appendChild(el('span', 'count', String(total)))
+    hdr.appendChild(heading)
+    if (total > rows.length) {
+      hdr.appendChild(el('span', 'muted-xs', zh ? `仅列前 ${rows.length} 项` : `First ${rows.length} shown`))
     }
     card.appendChild(hdr)
 
     const listWrap = el('div', 'section list-wrap')
-    if (!data.tasks || data.tasks.length === 0) {
+    if (rows.length === 0) {
       listWrap.appendChild(el('div', 'muted-xs', strings.emptyList))
     } else {
-      for (const t of data.tasks.slice(0, 12)) {
-        const item = el('div', `list-row${interactive ? ' is-clickable' : ''}`)
-        const topRow = el('div', 'row between')
-
-        const left = el('div', 'title-group')
-        const dot = el('span', `status-dot status-${t.phase}${isTaskDraft(t) ? ' status-draft' : ''}`)
-        left.appendChild(dot)
+      for (const t of rows.slice(0, listExpanded ? rows.length : 3)) {
+        const item = el('div', 'list-row row between')
+        const left = el('div', 'list-text')
         const titleBtn = el('button', 'list-title-btn', t.title)
         titleBtn.type = 'button'
         titleBtn.disabled = !interactive || Boolean(busyAction)
@@ -1811,15 +1831,16 @@ export function createCardAppController(options: CardControllerOptions): CardApp
           void handleOpenFromList(t.id)
         })
         left.appendChild(titleBtn)
-        topRow.appendChild(left)
+        item.appendChild(left)
 
         const right = el('div', 'row pills-group')
         right.appendChild(el('span', resolvePillClass(t.phase, t.subPhase), formatPhaseBadge(t.phase, t.subPhase, locale)))
-        if (t.writeGate === 'locked') right.appendChild(el('span', 'pill pill-danger', 'locked'))
+        if (t.writeGate === 'locked') right.appendChild(el('span', 'pill pill-danger', strings.writeGateLocked))
         if (interactive) {
           const locBtn = el('button', 'btn btn-ghost btn-xs', strings.locateShort)
           locBtn.type = 'button'
           locBtn.title = strings.openInBoard
+          locBtn.setAttribute('aria-label', strings.locateShort + ' · ' + t.title)
           locBtn.disabled = Boolean(busyAction)
           locBtn.addEventListener('click', (ev) => {
             ev.stopPropagation()
@@ -1827,22 +1848,34 @@ export function createCardAppController(options: CardControllerOptions): CardApp
           })
           right.appendChild(locBtn)
         }
-        topRow.appendChild(right)
-        item.appendChild(topRow)
+        item.appendChild(right)
 
         const sub: string[] = []
         if (t.workspaceLabel) sub.push(t.workspaceLabel)
+        if (t.taskKind) sub.push(t.taskKind === 'relay' ? (zh ? '人机接力' : 'Human + AI') : ownerLabel(t.taskKind, zh))
         if (t.subgoalRollup && t.subgoalRollup.total > 0) {
           sub.push(`${strings.subgoalsTitle} ${t.subgoalRollup.done}/${t.subgoalRollup.total}`)
         }
         if (t.hasUserNotes) sub.push(locale === 'zh' ? '含我的备注' : 'Has notes')
         if (sub.length > 0) {
-          item.appendChild(el('div', 'muted-xs list-sub', sub.join(' · ')))
+          left.appendChild(el('div', 'muted-xs list-sub', sub.join(' · ')))
         }
         listWrap.appendChild(item)
       }
     }
     card.appendChild(listWrap)
+    if (rows.length > 3) {
+      const label = listExpanded ? (zh ? '收起' : 'Show less') : (zh ? `展开其余 ${rows.length - 3} 项` : `Show ${rows.length - 3} more`)
+      const toggle = btnWithIcon('chevron', label, 'btn btn-ghost btn-xs list-toggle')
+      toggle.setAttribute('aria-expanded', String(listExpanded))
+      toggle.disabled = Boolean(busyAction)
+      toggle.addEventListener('click', () => {
+        listExpanded = !listExpanded
+        render()
+        root.querySelector<HTMLButtonElement>('.list-toggle')?.focus({ preventScroll: true })
+      })
+      card.appendChild(toggle)
+    }
 
     if (feedback) {
       const fb = el('div', `feedback-bar feedback-${feedback.kind}`, feedback.text)
@@ -1859,10 +1892,12 @@ export function createCardAppController(options: CardControllerOptions): CardApp
       renderSingleTask(currentTask)
     } else if (mode === 'list' && currentList) {
       renderTaskList(currentList)
-    } else if (mode === 'cancelled') {
+    } else if (mode === 'cancelled' || mode === 'error') {
       root.innerHTML = ''
       const card = el('div', 'agy-card')
-      card.appendChild(el('div', 'muted-xs', c().cancelled))
+      card.appendChild(mode === 'error'
+        ? el('div', 'feedback-bar feedback-error', feedback?.text)
+        : el('div', 'muted-xs', c().cancelled))
       root.appendChild(card)
     } else {
       root.innerHTML = ''
@@ -1895,6 +1930,10 @@ export function createCardAppController(options: CardControllerOptions): CardApp
     },
     handleToolResult(result: ToolResultLike) {
       if (result.isError) {
+        mode = 'error'
+        currentTask = null
+        currentList = null
+        resetEditors()
         feedback = { kind: 'error', text: extractErrorMessage(result, 'Tool call failed') }
         render()
         return
@@ -1905,6 +1944,7 @@ export function createCardAppController(options: CardControllerOptions): CardApp
       if (!payload) return
       const single = extractTaskFromPayload(payload)
       if (single) {
+        currentList = null
         if (currentTask?.id !== single.id) resetEditors()
         if (gateDraft && !single.subgoals?.some(sg => sg.id === gateDraft?.id)) gateDraft = undefined
         currentTask = single
@@ -1916,7 +1956,9 @@ export function createCardAppController(options: CardControllerOptions): CardApp
         return
       }
       if (Array.isArray(payload.tasks)) {
+        listExpanded = false
         currentList = {
+          scope: payload.scope === 'selection' || payload.scope === 'workspace' ? payload.scope : 'overview',
           total: typeof payload.total === 'number' ? payload.total : payload.tasks.length,
           counts: (payload.counts as CardCounts | undefined) ?? undefined,
           tasks: payload.tasks as CardTask[],

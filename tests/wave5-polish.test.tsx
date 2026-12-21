@@ -142,8 +142,10 @@ describe('Wave 5: Brief 1-line collapse, lineage chain, Z undo/return-draft, and
     render(<App initialSnapshot={snap} />)
 
     // Detail closed -> single-key Z or A must NOT fire any API transition
-    fireEvent.keyDown(window, { key: 'a' })
-    fireEvent.keyDown(window, { key: 'z' })
+    const shell = document.querySelector<HTMLElement>('.board-shell')!
+    shell.focus()
+    fireEvent.keyDown(shell, { key: 'a' })
+    fireEvent.keyDown(shell, { key: 'z' })
     expect(
       (globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls.some((c) =>
         String(c[0]).includes('/api/tasks/transition'),
@@ -273,7 +275,8 @@ describe('Wave 5: Brief 1-line collapse, lineage chain, Z undo/return-draft, and
     // Return to My View & press Z -> reverts AI Ready card to todo/draft
     fireEvent.click(within(childDrawer).getByRole('tab', { name: /My View|我的视图/i }))
     expect(within(childDrawer).getByTestId('return-to-draft-btn')).toBeInTheDocument()
-    fireEvent.keyDown(window, { key: 'z' })
+    childDrawer.focus()
+    fireEvent.keyDown(childDrawer, { key: 'z' })
     await waitFor(() => {
       expect(transitionCalls.some((c) => c.taskId === 't-child' && c.phase === 'todo' && c.subPhase === 'draft')).toBe(
         true,
@@ -376,12 +379,13 @@ describe('Wave 5: Brief 1-line collapse, lineage chain, Z undo/return-draft, and
     expect(screen.getByText(/撤销 Z|Undo Z/)).toBeInTheDocument()
 
     // Ctrl+Shift+Z must NOT trigger undo
-    fireEvent.keyDown(window, { key: 'z', ctrlKey: true, shiftKey: true })
+    detail.focus()
+    fireEvent.keyDown(detail, { key: 'z', ctrlKey: true, shiftKey: true })
     expect(transitionPayloads).toHaveLength(1)
 
     // Rapid double Ctrl+Z must trigger undo only ONCE (in-flight lock)
-    fireEvent.keyDown(window, { key: 'z', ctrlKey: true })
-    fireEvent.keyDown(window, { key: 'z', ctrlKey: true })
+    fireEvent.keyDown(detail, { key: 'z', ctrlKey: true })
+    fireEvent.keyDown(detail, { key: 'z', ctrlKey: true })
     await waitFor(() => expect(transitionPayloads).toHaveLength(2))
     expect(transitionPayloads).toHaveLength(2)
     releaseUndo()
@@ -397,7 +401,9 @@ describe('Wave 5: Brief 1-line collapse, lineage chain, Z undo/return-draft, and
     fireEvent.click(await screen.findByTestId('demo-sandbox-toggle'))
     expect(await screen.findByTestId('demo-sandbox-banner')).toBeInTheDocument()
     // Pressing Ctrl+Z after entering sandbox must not replay live transition
-    fireEvent.keyDown(window, { key: 'z', ctrlKey: true })
+    const shell = document.querySelector<HTMLElement>('.board-shell')!
+    shell.focus()
+    fireEvent.keyDown(shell, { key: 'z', ctrlKey: true })
     expect(transitionPayloads).toHaveLength(3)
   })
 

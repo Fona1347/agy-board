@@ -15,6 +15,7 @@ import {
   ShieldAlert,
   Timer,
 } from 'lucide-react'
+import { CardTools, useCardRows } from './CardOrganizer.tsx'
 import { requiresPermissionConfirmation } from '../../core/handover.ts'
 import {
   formatObjectiveReceipt,
@@ -29,7 +30,6 @@ import { hasPendingPersonalWork, isPersonalRound, needsRangeRelease } from '../c
 import { formatPhaseSubPhaseLabel, tr, type Locale } from '../i18n.ts'
 import {
   firstLinePreview,
-  formatCreatedStamp,
   formatRelativeAge,
   formatShortDue,
   formatWorkspaceBadge,
@@ -106,6 +106,7 @@ export function TaskCard({
   onApproveDraft,
   onAcceptScheduleCycle,
 }: TaskCardProps) {
+  const row = useCardRows()
   const taskKind = task.taskKind ?? 'agent'
   const needsPerm = requiresPermissionConfirmation(task, sessionDefaultPermission)
   const openExecution = hasOpenExecution(task)
@@ -179,7 +180,7 @@ export function TaskCard({
       <div
         className={`task-card is-inbox${tintClass ? ` ${tintClass}` : ''}${isIgnored ? ' is-ignored' : ''}${isCurrentConversation ? ' is-current-session' : ''}${selected ? ' is-selected' : ''}`}
         onClick={() => onOpen(task.id)}
-        {...interactiveProps}
+        {...interactiveProps} {...row(task)}
         data-testid={`task-card-${task.id}`}
       >
         <div className="card-main-row">
@@ -339,12 +340,13 @@ export function TaskCard({
           </div>
 
           <span className="card-age">{ageText}</span>
+          <CardTools task={task} />
         </div>
       </div>
     )
   }
 
-  // Restrained Card: Zero action buttons on todo/on_hold/closed; active adds subtle telemetry & optional jump
+  const reviewDraft = task.phase === 'todo' && task.subPhase === 'draft' && !compact && onApproveDraft
   const pct = rollup.total > 0 ? Math.round((rollup.done / rollup.total) * 100) : 0
   const isActivePhase = task.phase === 'active'
   const activeExec = isActivePhase ? [...task.executions].reverse().find((e) => e.endedAt === undefined) : undefined
@@ -361,7 +363,7 @@ export function TaskCard({
     <div
       className={`task-card${tintClass ? ` ${tintClass}` : ''}${isIgnored ? ' is-ignored' : ''}${isCurrentConversation ? ' is-current-session' : ''}${selected ? ' is-selected' : ''}`}
       onClick={() => onOpen(task.id)}
-      {...interactiveProps}
+      {...interactiveProps} {...row(task)}
       data-testid={`task-card-${task.id}`}
     >
       <div className="card-main-row">
@@ -395,7 +397,7 @@ export function TaskCard({
           {!elapsedText && task.phase === 'todo' && task.subPhase === 'idea' && (
             <span className="badge">{locale === 'zh' ? '💡 想法' : '💡 Idea'}</span>
           )}
-          {!elapsedText && task.phase === 'todo' && task.subPhase === 'draft' && (
+          {!reviewDraft && !elapsedText && task.phase === 'todo' && task.subPhase === 'draft' && (
             <span className="badge badge-warn" title={tr(locale, 'draftBadge')}>
               {tr(locale, 'draftBadge')}
             </span>
@@ -455,7 +457,7 @@ export function TaskCard({
         </div>
       )}
 
-      <div className="card-footer-row">
+      <div className={`card-footer-row${reviewDraft ? ' has-draft-action' : ''}`}>
         <div className="card-footer-left">
           {rollup.total > 0 && (
             <span className="mini-progress-wrap">
@@ -493,21 +495,7 @@ export function TaskCard({
               <Clock size={10} style={{ display: 'inline', verticalAlign: '-1px', marginRight: 3 }} />
               {reminderClock}
             </span>
-          ) : (
-            task.phase !== 'closed' && (() => {
-              const createdStamp = formatCreatedStamp(task.createdAt, now, locale)
-              return (
-                <span
-                  className={createdStamp.isStale ? 'text-warn' : 'text-muted'}
-                  style={{ fontSize: 11 }}
-                  title={createdStamp.full}
-                  data-testid={`created-stamp-${task.id}`}
-                >
-                  {createdStamp.label}
-                </span>
-              )
-            })()
-          )}
+          ) : null}
           <ScheduleMicroBadge task={task} locale={locale} now={now} />
           {showWorkspaceTag && !wsBadge.isUnbound && (
             <button
@@ -524,21 +512,21 @@ export function TaskCard({
             </button>
           )}
         </div>
-        <div className="row-wrap" style={{ gap: 4, flexShrink: 0 }}>
-          {task.phase === 'todo' && task.subPhase === 'draft' && !compact && onApproveDraft && (
+        <div className="card-actions">
+          {reviewDraft && (
             <button
               type="button"
-              className="btn btn-xs btn-ok"
+              className="btn btn-xs btn-ok approve-card-draft"
               data-testid={`card-approve-draft-${task.id}`}
               title={`${tr(locale, 'approveDraft')} (A)`}
               onPointerDown={(e) => e.stopPropagation()}
               onClick={(e) => {
                 e.stopPropagation()
-                onApproveDraft(task)
+                reviewDraft(task)
               }}
             >
-              <Check size={10} />
-              <span>{locale === 'zh' ? '通过' : 'Approve'}</span>
+              <Check size={12} />
+              <span>{locale === 'zh' ? '通过草稿' : 'Approve draft'}</span>
             </button>
           )}
           {isActivePhase && !compact && primaryConv && canJump && (
@@ -556,7 +544,7 @@ export function TaskCard({
               ↗
             </button>
           )}
-          <span className="card-age">{ageText}</span>
+          <CardTools task={task} />
         </div>
       </div>
     </div>

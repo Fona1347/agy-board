@@ -615,6 +615,119 @@ describe('MCP App interactive card UI (card-ui.ts)', () => {
     root.remove()
   })
 
+  it('shows only selected rows, expands locally, restores the list after drill-down and forgets it on a new result', async () => {
+    const root = document.createElement('div')
+    const tasks = Array.from({ length: 6 }, (_, i) => makeCardTask({ id: 's-' + i, title: 'Selected ' + i }))
+    const callTool = vi.fn(async () => ({ structuredContent: { task: tasks[4] } }))
+    const controller = createCardAppController({ root, callTool, locale: 'zh' })
+    controller.handlePayload({ scope: 'selection', tasks, counts: { todo: 82 } })
+    expect(root.textContent).toContain('相关任务')
+    expect(root.textContent).not.toContain('82')
+    expect(root.querySelectorAll('.list-row')).toHaveLength(3)
+    expect(root.textContent).not.toContain('Selected 4')
+    fireEvent.click(root.querySelector('.list-toggle')!)
+    expect(callTool).not.toHaveBeenCalled()
+    expect(root.querySelectorAll('.list-row')).toHaveLength(6)
+    fireEvent.click(root.querySelectorAll('.list-title-btn')[4])
+    await waitFor(() => expect(root.querySelector('.card-title')).toHaveTextContent('Selected 4'))
+    expect(callTool).toHaveBeenCalledWith('board_get', { taskId: 's-4' })
+    expect(root.textContent).not.toContain('Selected 1')
+    fireEvent.click(root.querySelector('.nav-strip button')!)
+    expect(root.querySelectorAll('.list-row')).toHaveLength(6)
+    fireEvent.click(root.querySelector('.list-toggle')!)
+    expect(root.querySelectorAll('.list-row')).toHaveLength(3)
+    controller.handlePayload({ task: tasks[1] })
+    expect(root.querySelector('.nav-strip')).toBeNull()
+    expect(controller.getState().list).toBeNull()
+    controller.handleToolResult({ isError: true, content: [{ type: 'text', text: 'Missing ID' }] })
+    expect(root.textContent).toBe('Missing ID')
+    expect(controller.getState().task).toBeNull()
+  })
+
+  it('names every step owner, including defaults, manual confirmation, and reminders', () => {
+    const root = document.createElement('div')
+    const controller = createCardAppController({ root, callTool: vi.fn(), locale: 'zh' })
+    const task = makeCardTask({ taskKind: 'human', phase: 'needs_you', subPhase: 'reminder_due' })
+    const labels = () => Array.from(root.querySelectorAll('.sg-row .sg-owner'), s => s.textContent)
+    controller.handlePayload({ task })
+    expect(labels()).toEqual(['人工执行', '人工执行'])
+    expect(root.querySelector('.task-owner')).toHaveTextContent('人工执行')
+    expect(root.querySelector('.sg-add-row .sg-owner')).toHaveTextContent('人工执行')
+    expect(root.querySelector('[data-action=complete-human]')).toHaveTextContent('标记为已完成')
+    expect(root.textContent).not.toContain('我执行')
+    controller.handlePayload({ task: makeCardTask() })
+    expect(labels()).toEqual(['AI 执行', 'AI 执行'])
+    expect(root.querySelector('.task-owner')).toHaveTextContent('AI 执行')
+    controller.handlePayload({ task: { ...task, taskKind: 'relay', subPhase: 'human_turn',
+      subgoals: [
+        { id: 'prior', status: 'done', assignee: 'agent', title: 'Extract' },
+        { id: 'check', status: 'open', assignee: 'human', reminderTime: 'offset:-30m', title: 'Measure' },
+        { id: 'gate', status: 'open', gateMode: 'manual', title: 'Approve', dependencies: ['check'] },
+      ],
+    } })
+    expect(labels()).toEqual(['AI 执行', '人工执行', '人工确认'])
+    expect(root.querySelector('.sg-time')).toHaveTextContent('提前 30 分钟')
+    expect(root.querySelector('.next-owner')).toHaveTextContent('当前 · 人工执行')
+    controller.setLocale('en')
+    expect(labels()).toEqual(['AI agent', 'Human', 'Human check'])
+  })
+
+  it('limits relay hints and the human action to ready steps within scope', async () => {
+    const root = document.createElement('div')
+    const callTool = vi.fn(async () => ({ structuredContent: { task: makeCardTask() } }))
+    const controller = createCardAppController({ root, callTool, locale: 'zh' })
+    const task = makeCardTask({ taskKind: 'relay', phase: 'todo', subPhase: 'ready', planReceipt: 'version',
+      subgoals: [
+        { id: 'waiting', status: 'open', assignee: 'human', title: 'Waiting', dependencies: ['ai'] },
+        { id: 'ai', status: 'open', assignee: 'agent', title: 'Analyze' },
+        { id: 'user', status: 'open', assignee: 'human', title: 'Check' },
+      ],
+    })
+    controller.handlePayload({ task })
+    expect(root.querySelector('.next-owner')).toHaveTextContent('下一步 · AI 执行')
+    controller.handlePayload({ task: { ...task, runnerMode: 'parallel' } })
+    expect(root.querySelector('.next-owner')).toBeNull()
+    const scope = { subgoalIds: ['ai', 'user'], endSubgoalId: 'user' }
+    const waiting = { ...task, phase: 'needs_you', subPhase: 'human_turn' }
+    controller.handlePayload({ task: { ...waiting, runScope: scope } })
+    expect(root.querySelector('.next-owner')).toBeNull()
+    expect(root.querySelector('[data-action=complete-human-baton]')).toBeNull()
+    expect(root.querySelector('[data-action=dispatch]')).toBeNull()
+    expect(root.querySelector('[data-action=inspect-step]')).not.toBeNull()
+    controller.handlePayload({ task: { ...waiting, runScope: { ...scope, subgoalIds: ['user'] } } })
+    expect(root.querySelector('.next-owner')).toHaveTextContent('当前 · 人工执行')
+    fireEvent.click(root.querySelector('[data-action=complete-human-baton]')!)
+    await waitFor(() => expect(callTool).toHaveBeenCalledWith('board_app_human_step', {
+      taskId: task.id, subgoalId: 'user', status: 'done', planReceipt: 'version',
+    }))
+    expect(callTool).toHaveBeenCalledTimes(1)
+  })
+
+  it('collapses reminder details while keeping notes, blockers and approval checks in sight', () => {
+    const root = document.createElement('div')
+    const controller = createCardAppController({ root, callTool: vi.fn(), locale: 'zh' })
+    const task = makeCardTask({
+      taskKind: 'human', phase: 'needs_you', subPhase: 'reminder_due',
+      description: 'Check the sample. '.repeat(8), originSummary: 'Source', blockedReason: 'Reminder due',
+    })
+    controller.handlePayload({ task })
+    expect(root.querySelector('details.steps')).not.toHaveAttribute('open')
+    expect(root.querySelector('summary')?.textContent).toContain('1/2')
+    expect(root.querySelector('.origin-note')).toHaveAttribute('hidden')
+    expect(root.querySelector('.brief-preview')).not.toBeNull()
+    expect(root.textContent).not.toContain('Reminder due')
+    expect(root.querySelector('.notes-body')).toHaveTextContent('Human override')
+    fireEvent.click(root.querySelector('[data-action=toggle-details]')!)
+    expect(root.querySelector('.origin-note')).not.toHaveAttribute('hidden')
+    expect(root.querySelector('.brief-preview')).toBeNull()
+    controller.handlePayload({ task: { ...task, id: 'other', blockedReason: 'Missing input' } })
+    expect(root.querySelector('.origin-note')).toHaveAttribute('hidden')
+    expect(root.querySelector('.inline-callout')).toHaveTextContent('Missing input')
+    controller.handlePayload({ task: makeCardTask() })
+    expect(root.querySelector('details.steps')).toHaveAttribute('open')
+    expect(root.querySelector('[data-action=approve-and-dispatch]')).not.toBeNull()
+  })
+
   it('enables one-click Dispatch for approved Ready tasks and supports list-to-detail drill-down', async () => {
     const root = document.createElement('div')
     document.body.appendChild(root)

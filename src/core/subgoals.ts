@@ -1,7 +1,13 @@
 /**
  * Lightweight subgoal rollup, dependency cycle validation, and close-gating.
  */
-import type { RunScope, StepAssignee, SubgoalRecord, SubgoalRollup, TaskRecord } from './types.ts'
+import type { RunScope, StepAssignee, SubgoalRecord, SubgoalRollup, TaskKind, TaskRecord } from './types.ts'
+
+/** Who acts on the step. A manual gate requires confirmation even on an AI-assigned step. */
+export function stepOwner(step: Pick<SubgoalRecord, 'assignee' | 'gateMode'>, kind: TaskKind = 'agent') {
+  const assignee = step.assignee ?? (kind === 'human' ? 'human' : 'agent')
+  return assignee === 'agent' && step.gateMode === 'manual' ? 'confirm' : assignee
+}
 
 /** Requirements remain the source of truth. A step prompt can add instructions
  * without making a second, independently editable copy of the requirements. */
@@ -143,7 +149,10 @@ export function checkSubgoalDependencies(
   return { ok: true }
 }
 
-export function unblockedSubgoals(subgoals: readonly SubgoalRecord[]): SubgoalRecord[] {
+// Inline cards carry only the fields needed for scheduling. Share the same order and scope rules.
+type OrderedStep = Pick<SubgoalRecord, 'id' | 'status' | 'required' | 'dependencies' | 'sortOrder'>
+
+export function unblockedSubgoals<S extends OrderedStep>(subgoals: readonly S[]): S[] {
   const doneIds = new Set(subgoals.filter((sg) => sg.status === 'done' || (!sg.required && sg.status === 'skipped')).map((sg) => sg.id))
   return subgoals.filter(
     (sg) =>
@@ -152,7 +161,11 @@ export function unblockedSubgoals(subgoals: readonly SubgoalRecord[]): SubgoalRe
   ).sort((a, b) => a.sortOrder - b.sortOrder)
 }
 
-type StepPlan = Pick<TaskRecord, 'subgoals' | 'runScope' | 'runnerMode'>
+type StepPlan<S extends OrderedStep = SubgoalRecord> = {
+  subgoals: S[]
+  runScope?: Pick<RunScope, 'finishedAt' | 'subgoalIds' | 'endSubgoalId'>
+  runnerMode?: TaskRecord['runnerMode']
+}
 
 /** A damaged boundary must never be interpreted as approval to run the whole task. */
 export function parseRunScope(raw: unknown): RunScope | undefined {
@@ -168,11 +181,11 @@ export function parseRunScope(raw: unknown): RunScope | undefined {
   return { id: '', startSubgoalId: '', endSubgoalId: '', subgoalIds: [], startedAt: 0, finishedAt: 0 }
 }
 
-export function isStepComplete(sg: SubgoalRecord): boolean {
+export function isStepComplete(sg: Pick<SubgoalRecord, 'status' | 'required'>): boolean {
   return sg.status === 'done' || (!sg.required && sg.status === 'skipped')
 }
 
-export function selectedSteps(task: StepPlan): SubgoalRecord[] {
+export function selectedSteps<S extends OrderedStep>(task: StepPlan<S>): S[] {
   if (!task.runScope) return task.subgoals
   const byId = new Map(task.subgoals.map((s) => [s.id, s]))
   return task.runScope.subgoalIds.flatMap((id) => byId.get(id) ?? [])
@@ -180,7 +193,7 @@ export function selectedSteps(task: StepPlan): SubgoalRecord[] {
 
 /** Evaluate dependencies against the full graph, then restrict the runnable set.
  * In a parallel range the explicit end is a barrier, even for independent steps. */
-export function availableSteps(task: StepPlan): SubgoalRecord[] {
+export function availableSteps<S extends OrderedStep>(task: StepPlan<S>): S[] {
   const scope = task.runScope
   const ready = unblockedSubgoals(task.subgoals)
   if (!scope) return ready
@@ -237,12 +250,12 @@ export function rerunSelection(steps: SubgoalRecord[]): string {
 /** Automatic entry points also respect the user's quiet and review states. */
 export function allowsAutomaticWork(task: TaskRecord, now: number): boolean {
   return !blockedByStaleInputs(task) && task.runScope?.finishedAt === undefined && task.approvedAt !== undefined && task.archivedAt === undefined &&
-    task.taskKind !== 'human' && task.userMarks?.ignoredAt === undefined &&
+    task.taskKind !== 'human' && task.userMarks?.laterAt === undefined && task.userMarks?.ignoredAt === undefined &&
     (task.userMarks?.snoozedUntil ?? 0) <= now &&
     (task.phase === 'active' || (task.phase === 'todo' && task.subPhase === 'ready'))
 }
 
-export function nextExecutableStep(task: StepPlan): SubgoalRecord | undefined {
+export function nextExecutableStep<S extends OrderedStep>(task: StepPlan<S>): S | undefined {
   const ready = availableSteps(task)
   return ready.find((sg) => sg.status === 'in_progress') ?? ready[0]
 }

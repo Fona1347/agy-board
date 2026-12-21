@@ -3,7 +3,6 @@ import {
   DndContext,
   DragOverlay,
   KeyboardSensor,
-  PointerSensor,
   closestCorners,
   useDroppable,
   useSensor,
@@ -12,7 +11,9 @@ import {
   type DragStartEvent,
 } from '@dnd-kit/core'
 import { SortableContext, sortableKeyboardCoordinates, verticalListSortingStrategy } from '@dnd-kit/sortable'
-import { ChevronDown, ChevronRight, FolderGit2, Layers, Play, ShieldAlert } from 'lucide-react'
+import { ChevronDown, ChevronRight, FolderGit2, Layers, Play, RotateCcw, ShieldAlert } from 'lucide-react'
+import { applyCardOrder, type CardOrders } from '../../core/card-order.ts'
+import { CardPointerSensor, useCardDrop } from '../card-drop.ts'
 import { requiresPermissionConfirmation } from '../../core/handover.ts'
 import type { TaskPermission, TaskPhase, TaskRecord, WorkspaceRecord } from '../../core/types.ts'
 import { isPathEqualOrInside, pathComparisonKey } from '../../core/workspace.ts'
@@ -48,8 +49,9 @@ interface KanbanViewProps {
   onApproveAndClose: (taskId: string) => void
   onApproveDraft?: (task: TaskRecord) => void
   onAcceptScheduleCycle?: (taskId: string) => void
-  onMovePhase: (taskId: string, targetPhase: TaskPhase, sortOrder?: number) => void
-  onReorderPhase: (phase: TaskPhase, orderedIds: string[]) => void
+  cardOrders?: CardOrders
+  onMovePhase: (taskId: string, targetPhase: TaskPhase, visibleOrder?: string[]) => void
+  onReorderPhase: (phase: TaskPhase, orderedIds: string[], reset?: boolean) => void
   onDispatchTask?: (taskId: string) => Promise<void> | void
   onConfirmAndDispatch?: (taskId: string) => Promise<void> | void
   onSwitchToList?: (groupBy?: ListGroupBy) => void
@@ -99,6 +101,7 @@ export function KanbanView({
   onApproveAndClose,
   onApproveDraft,
   onAcceptScheduleCycle,
+  cardOrders,
   onMovePhase,
   onReorderPhase,
   onDispatchTask,
@@ -107,7 +110,7 @@ export function KanbanView({
 }: KanbanViewProps) {
   const [draggingId, setDraggingId] = useState<string | null>(null)
   const [collapseClosed, setCollapseClosed] = useState(true)
-  const [pendingLaunch, setPendingLaunch] = useState<{ taskId: string; sortOrder?: number } | null>(null)
+  const [pendingLaunch, setPendingLaunch] = useState<{ taskId: string; visibleOrder?: string[] } | null>(null)
   const [launching, setLaunching] = useState(false)
   const [tickSec, setTickSec] = useState(0)
   const [repoScope, setRepoScope] = useState<'single' | 'all'>('single')
@@ -200,6 +203,7 @@ export function KanbanView({
     readyTodos,
     recentClosed,
     backlogCount,
+    laterCount,
     scheduledFutureCount,
     olderClosedCount,
   } = filterKanbanTasks(trackScopedTasks, now)
@@ -218,19 +222,30 @@ export function KanbanView({
 
   const effectiveNow = now + tickSec * 1000
 
+  const { captureRelease, reorder } = useCardDrop()
   const sensors = useSensors(
-    useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
+    useSensor(CardPointerSensor, { activationConstraint: { distance: 6 } }),
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
   )
 
   const byPhase: Record<TaskPhase, TaskRecord[]> = {
-    needs_you: needsYou,
-    active,
+    needs_you: applyCardOrder(needsYou, cardOrders?.needs_you),
+    active: applyCardOrder(active, cardOrders?.active),
     on_hold: onHold,
-    todo: readyTodos,
-    closed: recentClosed,
+    todo: applyCardOrder(readyTodos, cardOrders?.todo),
+    closed: applyCardOrder(recentClosed, cardOrders?.closed),
   }
   const closedBuckets = bucketClosedTasks(byPhase.closed, now)
+  const resetSort = (phase: TaskPhase) => {
+    const order = cardOrders?.[phase]
+    if (!order?.length || !byPhase[phase].some(t => order.includes(t.id))) return null
+    return (
+      <button type="button" title={tr(locale, 'resetManualOrder')} aria-label={tr(locale, 'resetManualOrder')}
+        className="order-reset" onClick={() => onReorderPhase(phase, byPhase[phase].map(t => t.id), true)}>
+        <RotateCcw size={14} />
+      </button>
+    )
+  }
 
   const draggingTask = draggingId ? tasks.find((t) => t.id === draggingId) : undefined
   const pendingLaunchTask = pendingLaunch ? tasks.find((t) => t.id === pendingLaunch.taskId) : undefined
@@ -263,30 +278,25 @@ export function KanbanView({
     if (!targetPhase || targetPhase === 'on_hold') return
 
     if (activeTask.phase === targetPhase) {
-      const list = byPhase[targetPhase]
-      const oldIdx = list.findIndex((t) => t.id === activeId)
-      const newIdx = list.findIndex((t) => t.id === overId)
-      if (oldIdx !== -1 && newIdx !== -1 && oldIdx !== newIdx) {
-        const next = [...list]
-        const [moved] = next.splice(oldIdx, 1)
-        next.splice(newIdx, 0, moved)
-        onReorderPhase(
-          targetPhase,
-          next.map((t) => t.id),
-        )
-      }
+      // Completion dates define separate groups. Dragging must not change a completion date.
+      const list = targetPhase === 'closed'
+        ? closedBuckets.find(b => b.tasks.some(t => t.id === activeId))?.tasks ?? []
+        : byPhase[targetPhase]
+      const next = reorder(list, event)
+      if (next) onReorderPhase(targetPhase, next)
       return
     }
 
     const targetIdx = byPhase[targetPhase].findIndex((t) => t.id === overId)
-    const sortOrder = targetIdx >= 0 ? targetIdx : undefined
+    const visibleOrder = targetIdx >= 0 ? byPhase[targetPhase].map(t => t.id) : undefined
+    visibleOrder?.splice(targetIdx, 0, activeId)
 
     if (activeTask.phase === 'todo' && targetPhase === 'active') {
-      setPendingLaunch({ taskId: activeTask.id, sortOrder })
+      setPendingLaunch({ taskId: activeTask.id, visibleOrder })
       return
     }
 
-    onMovePhase(activeTask.id, targetPhase, sortOrder)
+    onMovePhase(activeTask.id, targetPhase, visibleOrder)
   }
 
   const showCardWorkspaceTag = showWorkspaceTag && effectiveRepoScope !== 'single' && kanbanGroupBy !== 'repos'
@@ -340,7 +350,7 @@ export function KanbanView({
   )
 
   const trackGroups = useMemo(() => {
-    const visible = trackScopedTasks.filter((t) => t.archivedAt === undefined && t.userMarks?.ignoredAt === undefined)
+    const visible = trackScopedTasks.filter((t) => t.archivedAt === undefined && t.userMarks?.ignoredAt === undefined && t.userMarks?.laterAt === undefined)
     const map = new Map<string, TaskRecord[]>()
     for (const t of visible) {
       const key = t.trackName?.trim() || (locale === 'zh' ? '未归入主线' : 'Unassigned Track')
@@ -357,7 +367,7 @@ export function KanbanView({
   }, [trackScopedTasks, locale])
 
   const repoGroups = useMemo(() => {
-    const visible = trackScopedTasks.filter((t) => t.archivedAt === undefined && t.userMarks?.ignoredAt === undefined)
+    const visible = trackScopedTasks.filter((t) => t.archivedAt === undefined && t.userMarks?.ignoredAt === undefined && t.userMarks?.laterAt === undefined)
     const map = new Map<string, { key: string; label: string; isActive: boolean; items: TaskRecord[] }>()
     for (const ws of workspaces) {
       const wsPath = ws.rootPath || ws.folderPaths[0]
@@ -392,6 +402,7 @@ export function KanbanView({
     : false
 
   const hiddenSummaryParts: string[] = []
+  if (laterCount > 0) hiddenSummaryParts.push(`${locale === 'zh' ? '远期' : 'Later'} (${laterCount})`)
   if (backlogCount > 0) {
     hiddenSummaryParts.push(
       locale === 'zh' ? `想法池 Backlog (${backlogCount})` : `Backlog (${backlogCount})`,
@@ -585,7 +596,7 @@ export function KanbanView({
       onDragStart={handleDragStart}
       onDragEnd={handleDragEnd}
     >
-      <div className="kanban-board" data-testid="kanban-view">
+      <div className="kanban-board" data-testid="kanban-view" onPointerUpCapture={captureRelease}>
         {subbar}
         {/* Forward 4-Stage Columns: 1. Ready/Draft -> 2. Concurrent Active (+On Hold) -> 3. Needs Review/Baton -> 4. Closed 7d */}
         <div
@@ -608,6 +619,7 @@ export function KanbanView({
                 </span>
                 <span className="kanban-count-pill tabular-nums">{byPhase.todo.length}</span>
               </span>
+              {resetSort('todo')}
             </div>
 
             {hiddenSummaryParts.length > 0 && (
@@ -646,6 +658,7 @@ export function KanbanView({
               <span className="kanban-section-title">
                 <span className="kanban-stage-num">2</span>
                 <span>{locale === 'zh' ? '并发运行中' : tr(locale, 'active')}</span>
+                {resetSort('active')}
               </span>
               <span
                 className="kanban-count-pill is-active kanban-concurrency-pill tabular-nums"
@@ -731,7 +744,7 @@ export function KanbanView({
                     className="btn btn-xs"
                     disabled={launching}
                     onClick={() => {
-                      onMovePhase(pendingLaunchTask.id, 'active', pendingLaunch.sortOrder)
+                      onMovePhase(pendingLaunchTask.id, 'active', pendingLaunch.visibleOrder)
                       setPendingLaunch(null)
                     }}
                   >
@@ -796,9 +809,10 @@ export function KanbanView({
             <div className="kanban-section-head">
               <span className="kanban-section-title">
                 <span className="kanban-stage-num">3</span>
-                <span>{locale === 'zh' ? '待验收 / 等我接棒' : tr(locale, 'needsYou')}</span>
+                <span>{locale === 'zh' ? '待验收 / 轮到你' : tr(locale, 'needsYou')}</span>
                 <span className="kanban-count-pill is-warn tabular-nums">{byPhase.needs_you.length}</span>
               </span>
+              {resetSort('needs_you')}
             </div>
             <DroppableZone id="col:needs_you" className="kanban-drop-box is-borderless">
               <SortableContext items={byPhase.needs_you.map((t) => t.id)} strategy={verticalListSortingStrategy}>
@@ -828,6 +842,7 @@ export function KanbanView({
                   <span>{tr(locale, 'recent7dClosed')}</span>
                   <span className="kanban-count-pill tabular-nums">{byPhase.closed.length}</span>
                 </button>
+                {!collapseClosed && resetSort('closed')}
                 {!collapseClosed && olderClosedCount > 0 && onSwitchToList && (
                   <button
                     type="button"
@@ -865,7 +880,7 @@ export function KanbanView({
         </div>
       </div>
 
-      <DragOverlay>
+      <DragOverlay style={{ pointerEvents: 'none' }}>
         {draggingTask ? (
           <TaskCard
             task={draggingTask}

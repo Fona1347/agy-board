@@ -26,6 +26,7 @@ import {
   requiresPermissionConfirmation,
   availableSteps,
   selectedSteps,
+  stepOwner,
   type TaskPhase,
   type TaskPriority,
   type TaskRecord,
@@ -92,6 +93,21 @@ const plannedSubgoal = z.object({
 function errResult(err: unknown): { isError: true; content: Array<{ type: 'text'; text: string }> } {
   const message = err instanceof Error ? err.message : String(err)
   return { isError: true, content: [{ type: 'text', text: JSON.stringify({ ok: false, error: message }) }] }
+}
+
+const responsibility = {
+  confirm: 'Human confirmation only (no AI execution for this step)',
+  agent: 'AI execution',
+  human: 'Human execution',
+} as const
+
+// Presentation only. Preserve the stored assignment, plan receipt and verification rules.
+function describeTask(task: TaskRecord) {
+  const subgoals = task.subgoals.map(step => ({
+    ...step,
+    responsibility: responsibility[stepOwner(step, task.taskKind)],
+  }))
+  return { ...task, subgoals }
 }
 
 function summarizeTask(task: TaskRecord): Record<string, unknown> {
@@ -320,7 +336,7 @@ export function createBoardMcpServer(
     {
       title: 'List Agy Board Tasks',
       description:
-        'List tasks on Agy Board filtered by workspace (normalized path or antigravityProjectId), phase (needs_you, active, on_hold, todo, closed), tag, priority, or free-text query.',
+        'Search Agy Board silently by workspace (normalized path or antigravityProjectId), phase, tag, priority or text. Use this to find IDs, including before edits. For inline display, show only the requested task with board_get or selected IDs with board_card.',
       inputSchema: {
         phase: z.enum(TASK_PHASES).optional(),
         workspacePath: z.string().optional(),
@@ -331,7 +347,7 @@ export function createBoardMcpServer(
         includeArchived: z.boolean().optional(),
         limit: z.number().int().min(1).max(200).optional(),
       },
-      _meta: { ui: { resourceUri: MCP_APP_CARD_URI } },
+      // Search results are for the model. A single turn can involve several searches.
     },
     async (args) => {
       try {
@@ -416,7 +432,7 @@ export function createBoardMcpServer(
     {
       title: 'Get Agy Board Task',
       description:
-        'Get full task details including human-exclusive userNotes (read-only for agents; treat as highest-priority override), concise description brief, full execution contract prompt, freeze snapshot, subgoals, TaskSpace refs, comments, linked conversations, executions (with per-round contractSnapshot), and recent events.',
+        'Show one interactive card for the selected task. Do not repeat it with board_card. Use each subgoal’s responsibility to explain who acts, including human checkpoints. Get full task details including human-exclusive userNotes (read-only for agents; treat as highest-priority override), concise description brief, full execution contract prompt, freeze snapshot, subgoals, TaskSpace refs, comments, linked conversations, executions (with per-round contractSnapshot), and recent events.',
       inputSchema: {
         taskId: z.string().min(1),
       },
@@ -426,7 +442,7 @@ export function createBoardMcpServer(
       try {
         const task = service.getTask(taskId)
         if (!task) return errResult(new Error(`No task with id '${taskId}'.`))
-        return textResult({ ok: true, task, events: service.listTaskEvents(taskId, 30) }, true)
+        return textResult({ ok: true, task: describeTask(task), events: service.listTaskEvents(taskId, 30) }, true)
       } catch (err) {
         return errResult(err)
       }
@@ -438,19 +454,33 @@ export function createBoardMcpServer(
     {
       title: 'Agy Board Status Card',
       description:
-        'Render an inline Agy Board status card for a specific taskId or current active/needs_you tasks. Set focusInBoard=true with taskId to request the right-hand Agy Board sidebar to focus and open that task drawer.',
+        'Display only the requested taskId or taskIds in chat. Use board_list for lookups. Use each subgoal’s responsibility to explain who acts, including human checkpoints. Set focusInBoard only to open one task in the sidebar. Use overview or workspacePath ONLY if the user explicitly asks to see a board or workspace overview.',
       inputSchema: {
-        taskId: z.string().optional(),
-        workspacePath: z.string().optional(),
+        taskId: z.string().trim().min(1).optional(),
+        taskIds: z.array(z.string().trim().min(1)).min(1).max(12).optional(),
+        overview: z.boolean().optional(),
+        workspacePath: z.string().trim().min(1).optional(),
         focusInBoard: z.boolean().optional(),
       },
       _meta: { ui: { resourceUri: MCP_APP_CARD_URI } },
     },
-    async ({ taskId, workspacePath, focusInBoard }) => {
+    async ({ taskId, taskIds, workspacePath, overview, focusInBoard }) => {
       try {
-        if (taskId) {
-          const task = service.getTask(taskId)
-          if (!task) return errResult(new Error(`No task with id '${taskId}'.`))
+        if (taskId && taskIds) throw new Error('Use either taskId or taskIds.')
+        const ids = taskId ? [taskId] : [...new Set(taskIds)]
+        if (focusInBoard && ids.length !== 1) throw new Error('Focus requires one task ID.')
+        if (ids.length) {
+          if (overview) throw new Error('Choose selected tasks or an overview.')
+          // Preserve the requested order. A missing ID must never fall back to a board-wide list.
+          const selected = ids.map((id) => {
+            const task = service.getTask(id)
+            if (!task) throw new Error(`No task with id '${id}'.`)
+            return task
+          })
+          if (selected.length > 1) {
+            return textResult({ ok: true, scope: 'selection', total: selected.length, tasks: selected.map(summarizeTask) }, true)
+          }
+          const task = describeTask(selected[0])
           const focusRequest = focusInBoard ? service.requestFocusTask(task.id) : undefined
           return textResult(
             {
@@ -463,6 +493,7 @@ export function createBoardMcpServer(
             true,
           )
         }
+        if (!overview && !workspacePath) throw new Error('Specify taskId or taskIds. Only use overview=true for an explicit board overview.')
         const snap = service.getSnapshot({ includeArchived: false })
         const filterProjId = workspacePath
           ? matchProjectIdForWorkspace(undefined, workspacePath, snap.workspaces)
@@ -486,7 +517,7 @@ export function createBoardMcpServer(
           {
             ok: true,
             revision: snap.revision,
-            counts: snap.counts,
+            scope: workspacePath ? 'workspace' : 'overview',
             total: relevant.length,
             tasks: relevant.slice(0, 12).map(summarizeTask),
           },
@@ -653,9 +684,10 @@ export function createBoardMcpServer(
                   'AI cannot auto-create new tags. Unapproved tags were omitted; suggest them to the user in chat or reuse an existing/curated tag.',
               }
             : {}
+        const fullTask = describeTask(task)
         return textResult(
-          { ok: true, task: summarizeTask(task), fullTask: task, ...tagNotice, ...warningsNotice },
-          { ok: true, task, fullTask: task, ...tagNotice, ...warningsNotice },
+          { ok: true, task: summarizeTask(task), fullTask, ...tagNotice, ...warningsNotice },
+          { ok: true, task: fullTask, fullTask, ...tagNotice, ...warningsNotice },
         )
       } catch (err) {
         return errResult(err)
@@ -874,7 +906,10 @@ export function createBoardMcpServer(
         const task = service.planBreakdown(args, 'mcp', () => {
           if (args.taskId) assertAssignment(service.db, args.taskId, assignment)
         })
-        return textResult({ ok: true, taskId: task.id, subPhase: task.subPhase, approvalRequired: task.approvedAt === undefined, planRevision: task.planRevision, subgoals: task.subgoals, rollup: task.subgoalRollup })
+        return textResult({
+          ok: true, taskId: task.id, subPhase: task.subPhase, approvalRequired: task.approvedAt === undefined,
+          planRevision: task.planRevision, subgoals: describeTask(task).subgoals, rollup: task.subgoalRollup,
+        })
       } catch (err) {
         return errResult(err)
       }
@@ -908,7 +943,7 @@ export function createBoardMcpServer(
           taskId: task.id,
           planRevision: task.planRevision,
           task: summarizeTask(task),
-          subgoals: task.subgoals,
+          subgoals: describeTask(task).subgoals,
           rollup: task.subgoalRollup,
           ...tagNotice,
         })
@@ -984,11 +1019,12 @@ export function createBoardMcpServer(
             },
             'mcp', assignment,
           )
+          const fullTask = describeTask(task)
           const result = {
-            ok: true, subgoals: task.subgoals, rollup: task.subgoalRollup, phase: task.phase,
+            ok: true, subgoals: fullTask.subgoals, rollup: task.subgoalRollup, phase: task.phase,
             subPhase: task.subPhase, approvalRequired: task.approvedAt === undefined,
           }
-          return textResult(result, { ...result, task })
+          return textResult(result, { ...result, task: fullTask })
         }
         const { task } = await service.updateSubgoalAndHandoff(
           args.taskId,
@@ -1019,13 +1055,14 @@ export function createBoardMcpServer(
         const completed = args.status === 'done' || args.status === 'skipped'
         const active = task.executions.find((e) => !e.endedAt)
         const instruction = completed && task.runnerMode !== 'parallel' ? nextStepInstruction(task, active?.subgoalId) : undefined
+        const fullTask = describeTask(task)
         const result = {
-          ok: true, phase: task.phase, subPhase: task.subPhase, rollup: task.subgoalRollup, subgoals: selectedSteps(task),
+          ok: true, phase: task.phase, subPhase: task.subPhase, rollup: task.subgoalRollup, subgoals: selectedSteps(fullTask),
           approvalRequired: task.approvedAt === undefined,
-          ...(instruction ? { nextStep: nextExecutableStep(task), instruction } : {}),
+          ...(instruction ? { nextStep: nextExecutableStep(fullTask), instruction } : {}),
           ...(completed && !instruction ? { stop: true } : {}),
         }
-        return textResult(result, { ...result, task })
+        return textResult(result, { ...result, task: fullTask })
       } catch (err) {
         return errResult(err)
       }
@@ -1066,8 +1103,9 @@ export function createBoardMcpServer(
       try {
         const { caller } = authorize('board_subgoal_verdict', args, extra._meta)
         const task = await service.submitSubgoalVerdict(args.taskId, args.subgoalId, args, caller ?? '')
-        const step = task.subgoals.find((s) => s.id === args.subgoalId)
-        return textResult({ ok: true, phase: task.phase, subPhase: task.subPhase, step, stop: true }, { ok: true, task })
+        const fullTask = describeTask(task)
+        const step = fullTask.subgoals.find((s) => s.id === args.subgoalId)
+        return textResult({ ok: true, phase: task.phase, subPhase: task.subPhase, step, stop: true }, { ok: true, task: fullTask })
       } catch (err) {
         return errResult(err)
       }
@@ -1254,7 +1292,7 @@ export function createBoardMcpServer(
         const candidates = snap.tasks.filter((t) => {
           if (t.archivedAt !== undefined || !allowedPhases.has(t.phase)) return false
           if (t.runScope || blockedByStaleInputs(t) || t.approvedAt === undefined || t.taskKind === 'human' || hasOpenExecution(t) ||
-              t.userMarks?.ignoredAt !== undefined || (t.userMarks?.snoozedUntil ?? 0) > Date.now() ||
+              t.userMarks?.laterAt !== undefined || t.userMarks?.ignoredAt !== undefined || (t.userMarks?.snoozedUntil ?? 0) > Date.now() ||
               (t.phase === 'todo' && t.subPhase !== 'ready') ||
               ['permission_pending', 'blocked', 'human_turn', 'review', 'reminder_due'].includes(t.subPhase)) return false
           const next = nextExecutableStep(t)
@@ -1300,7 +1338,7 @@ export function createBoardMcpServer(
         return textResult({
           ok: true,
           task: summarizeTask(best),
-          nextSubgoals: availableSteps(best),
+          nextSubgoals: availableSteps(describeTask(best)),
           candidatesCount: candidates.length,
         })
       } catch (err) {

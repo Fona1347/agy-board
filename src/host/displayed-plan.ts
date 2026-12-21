@@ -50,6 +50,7 @@ export function planReceipt(task: TaskRecord, cycle: string): string {
   return createHash('sha256').update(JSON.stringify([
     task.id, cycle, task.phase, task.subPhase, task.planRevision, task.approvalDigest, task.taskKind,
     task.approvedAt, task.permissionConfirmedAt, task.archivedAt,
+    ...(task.userMarks?.laterAt !== undefined ? [task.userMarks.laterAt] : []),
     task.executions.filter(e => e.endedAt === undefined).map(e => [e.id, e.subgoalId, e.conversationId]),
     task.conversations.filter(c => c.role === 'reviewer')
       .map(c => [c.conversationId, c.subgoalId, c.inspectionState, c.summary, c.review]),

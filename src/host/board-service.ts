@@ -4,6 +4,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { closeSync, existsSync, mkdirSync, openSync, readSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { mergeCardOrder, type CardOrderOptions, type CardOrders } from '../core/card-order.ts'
 import { executionBrief } from '../core/planning-context.ts'
 import {
   nextExecutableStep,
@@ -23,6 +24,7 @@ import {
   fileUriToPath,
   handoverOf,
   hasOpenExecution,
+  canMoveToLater,
   askingExecution,
   isPathEqualOrInside,
   isRecurringSchedule,
@@ -206,6 +208,12 @@ function runnerSettings(input: RunnerSettings, task?: TaskRecord): Required<Runn
     throw new DomainError('invalid-runner-settings', 'Choose a supported runner, gate and between one and three attempts.')
   }
   return { runnerMode, defaultGateMode, maxSubgoalAttempts }
+}
+
+function requireInQueue(task: TaskRecord): void {
+  if (task.userMarks?.laterAt !== undefined) {
+    throw new DomainError('task-later', 'Move this task out of Later before planning, scheduling or running it.')
+  }
 }
 
 function humanSource(source: MutationSource): boolean {
@@ -837,7 +845,8 @@ export class BoardService {
   ): BoardSnapshot {
     this.flushHookEffects()
     const now = this.now()
-    const { workspaces, revision, rawTasks, notifications } = this.db.readSnapshot(() => ({
+    const { workspaces, revision, rawTasks, notifications, cardOrders } = this.db.readSnapshot(() => ({
+      cardOrders: this.readCardOrders(),
       workspaces: this.listWorkspaces(),
       revision: this.db.getRevision(),
       rawTasks: this.db.listTasks({ includeArchived: options.includeArchived ?? true }),
@@ -938,6 +947,7 @@ export class BoardService {
     return {
       revision,
       notifications,
+      cardOrders,
       serverTime: now,
       timeZone: resolveHostTimeZone(),
       hostTheme: readHostThemeMode(this.paths.geminiConfigDir),
@@ -1218,7 +1228,7 @@ export class BoardService {
     }
     const openTasks = this.db.listTasks({ includeArchived: false })
     for (const task of openTasks) {
-      if (task.phase === 'closed' || task.userMarks?.ignoredAt !== undefined) continue
+      if (task.phase === 'closed' || task.userMarks?.ignoredAt !== undefined || task.userMarks?.laterAt !== undefined) continue
       for (const tag of task.tags) {
         const clean = tag.name.trim()
         if (!clean) continue
@@ -1658,6 +1668,7 @@ export class BoardService {
   ): void {
     const taskId = task.id
     const now = this.now()
+    if (patch.dueAt != null || patch.reminderAt != null || patch.timeSlot) requireInQueue(task)
 
     // Human-exclusive notes are never locked for humans, and strictly protected from AI/MCP overwrites.
     if (patch.userNotes !== undefined && (source === 'mcp' || source === 'hook')) {
@@ -1941,6 +1952,7 @@ export class BoardService {
     const task = this.getTask(taskId)
     if (!task) throw new DomainError('task-not-found', `No task with id '${taskId}'.`)
     if (task.archivedAt !== undefined) throw new DomainError('task-archived', 'Restore archived task before changing phase.')
+    requireInQueue(task)
 
     const source = options.source ?? 'ui'
     const now = this.now()
@@ -2135,7 +2147,42 @@ export class BoardService {
     return updated
   }
 
-  reorderPhaseTasks(phase: TaskPhase, orderedTaskIds: string[]): void {
+  private readCardOrders(): CardOrders {
+    const orders: CardOrders = {}
+    const rows = this.db.db.prepare("SELECT key, value FROM board_meta WHERE key GLOB 'card-order:*'").all()
+    for (const row of rows) {
+      const lane = String(row.key).slice('card-order:'.length)
+      if (lane !== 'focus' && !isTaskPhase(lane)) continue
+      try {
+        const ids: unknown = JSON.parse(String(row.value))
+        if (Array.isArray(ids)) orders[lane] = [...new Set(ids.filter((id): id is string => typeof id === 'string'))]
+      } catch { /* A broken layout preference must not hide tasks. */ }
+    }
+    return orders
+  }
+
+  reorderPhaseTasks(phase: TaskPhase, orderedTaskIds: string[], layout?: CardOrderOptions): void {
+    if (layout) {
+      if (!isTaskPhase(phase) || (layout.view === 'focus' && phase !== 'todo')) {
+        throw new DomainError('invalid-phase', 'Invalid card order group.')
+      }
+      const lane = layout.view === 'focus' ? 'focus' : phase
+      this.db.inTransaction(() => {
+        const rows = this.db.db.prepare('SELECT id FROM tasks WHERE phase = ? AND archived_at IS NULL').all(phase)
+        const valid = new Set(rows.map(row => String(row.id)))
+        if (orderedTaskIds.some(id => !valid.has(id))) {
+          throw new DomainError('order-changed', 'A card has moved. Refresh before reordering.')
+        }
+        const previous = (this.readCardOrders()[lane] ?? []).filter(id => valid.has(id))
+        const next = mergeCardOrder(previous, orderedTaskIds, layout.reset)
+        const key = 'card-order:' + lane
+        if (next.length === 0) this.db.db.prepare('DELETE FROM board_meta WHERE key = ?').run(key)
+        else this.db.db.prepare('INSERT OR REPLACE INTO board_meta (key, value) VALUES (?, ?)').run(key, JSON.stringify(next))
+        this.notifyRevision()
+      })
+      return
+    }
+    // Legacy clients explicitly reorder the task records themselves.
     const now = this.now()
     this.db.inTransaction(() => {
       const stmt = this.db.db.prepare('UPDATE tasks SET sort_order = ?, updated_at = ? WHERE id = ? AND phase = ?')
@@ -2239,6 +2286,7 @@ export class BoardService {
     const task = this.getTask(taskId)
     if (!task) throw new DomainError('task-not-found', `No task with id '${taskId}'.`)
     const now = this.now()
+    if (marks.pin || marks.snoozeUntil != null || marks.ignore) requireInQueue(task)
     const ackedAt = marks.ack === undefined ? (task.userMarks?.ackedAt ?? null) : (marks.ack ? now : null)
     const ignoredAt = marks.ignore === undefined ? (task.userMarks?.ignoredAt ?? null) : (marks.ignore ? now : null)
     const pinnedAt = marks.pin === undefined ? (task.userMarks?.pinnedAt ?? null) : (marks.pin ? now : null)
@@ -2286,6 +2334,8 @@ export class BoardService {
     const validActions = new Set<BatchTaskAction>([
       'pin',
       'unpin',
+      'move_later',
+      'return_to_queue',
       'set_sub_phase',
       'set_priority',
       'set_workspace',
@@ -2338,6 +2388,20 @@ export class BoardService {
         input.action !== 'pin' && input.action !== 'unpin' && input.action !== 'set_priority'
       const loaded = uniqueIds.map(id => this.taskForCardAction(id, guarded ? input.planReceipts?.[id] ?? null : undefined))
 
+      if (input.action === 'move_later' || input.action === 'return_to_queue') {
+        if (!humanSource(source)) throw new DomainError('human-override-required', 'Only a person can decide to set a task aside.')
+        for (const task of loaded) {
+          if (input.action === 'move_later'
+            ? !canMoveToLater(task, now) || this.hasPendingAssignment(task)
+            : task.archivedAt !== undefined || task.userMarks?.laterAt === undefined) {
+            throw new DomainError('later-unavailable', 'Check the selected tasks. Only idle, undated todos can move to Later.')
+          }
+        }
+      }
+      if (input.action === 'pin' || input.action === 'set_sub_phase' || input.action === 'close') {
+        for (const task of loaded) requireInQueue(task)
+      }
+
       // Guard destructive / phase-changing actions atomically before mutating any row
       if (input.action === 'archive' || input.action === 'delete' || input.action === 'close') {
         for (const task of loaded) {
@@ -2359,6 +2423,17 @@ export class BoardService {
 
       for (const task of loaded) {
         switch (input.action) {
+          case 'move_later':
+          case 'return_to_queue': {
+            const later = input.action === 'move_later'
+            this.db.db.prepare(
+              `INSERT INTO task_user_marks (task_id, later_at, updated_at) VALUES (?, ?, ?)
+               ON CONFLICT(task_id) DO UPDATE SET later_at = excluded.later_at, pinned_at = NULL, updated_at = excluded.updated_at`,
+            ).run(task.id, later ? now : null, now)
+            this.appendEvent(task.id, 'task_marks_updated', source, { later, pin: false }, { createdAt: now })
+            affectedIds.push(task.id)
+            break
+          }
           case 'pin': {
             this.db.db
               .prepare(
@@ -2686,6 +2761,7 @@ export class BoardService {
     const id = input.taskId || session?.taskId
     const task = id ? this.getTask(id) : undefined
     if (id && !task) throw new DomainError('task-not-found', 'The target card no longer exists.')
+    if (task) requireInQueue(task)
     if (task && (task.phase !== 'todo' || !['idea', 'draft'].includes(task.subPhase) || task.archivedAt !== undefined)) {
       throw new DomainError('draft-required', 'Plans may be published only to an idea or draft.')
     }
@@ -2765,6 +2841,7 @@ export class BoardService {
   private writeBreakdown(
     task: TaskRecord, input: PlanBreakdownInput, source: MutationSource, applyPlan?: () => void,
   ): void {
+    requireInQueue(task)
     requireWholePlan(task)
     const defaultAssignee: StepAssignee = task.taskKind === 'human' ? 'human' : 'agent'
     const rawItems =
@@ -2936,6 +3013,7 @@ export class BoardService {
       assertAssignment(this.db, taskId, assignment)
       const task = this.db.getTask(taskId)
       if (!task) throw new DomainError('task-not-found', `No task with id '${taskId}'.`)
+      requireInQueue(task)
       requireWholePlan(task)
       const title = input.title?.trim() ?? ''
       if (!title) throw new DomainError('invalid-subgoal', 'Subgoal title must not be blank.')
@@ -3042,6 +3120,7 @@ export class BoardService {
     { claim, accepted, planReceipt }: SubgoalWriteContext,
   ): string | undefined {
     const task = this.taskForCardAction(taskId, planReceipt)
+    requireInQueue(task)
     const sg = task.subgoals.find((item) => item.id === subgoalId)
     if (!sg) throw new DomainError('subgoal-not-found', `No subgoal '${subgoalId}' on task '${taskId}'.`)
 
@@ -3433,6 +3512,7 @@ export class BoardService {
   ): Promise<{ task: TaskRecord; dispatchedConversationId?: string }> {
     const before = this.getTask(taskId)
     if (before && planReceipt !== undefined) checkDisplayedPlan(before, planReceipt)
+    if (before) requireInQueue(before)
     const step = before?.subgoals.find((item) => item.id === subgoalId)
     let claim: GateClaim | undefined
     if (before && step && patch.status === 'done' && step.status !== 'done') {
@@ -3648,6 +3728,7 @@ export class BoardService {
       if (!humanSource(source) && task.approvedAt !== undefined) {
         throw new DomainError('human-override-required', 'Only a human can remove an approved step.')
       }
+      requireInQueue(task)
       requireWholePlan(task)
       if (!task.subgoals.some((s) => s.id === subgoalId)) return
       if (task.executions.some((e) => e.subgoalId === subgoalId && e.endedAt === undefined)) {
@@ -3707,6 +3788,7 @@ export class BoardService {
   reorderSubgoals(taskId: string, orderedSubgoalIds: string[], source: MutationSource = 'ui'): TaskRecord {
     const task = this.getTask(taskId)
     if (!task) throw new DomainError('task-not-found', `No task with id '${taskId}'.`)
+    requireInQueue(task)
     requireWholePlan(task)
     const existingIds = new Set(task.subgoals.map((s) => s.id))
     const seen = new Set<string>()
@@ -4316,6 +4398,7 @@ export class BoardService {
     baton?: Baton,
   ): Promise<DispatchResult> {
     let task = this.getTask(taskId)
+    if (task) requireInQueue(task)
     if (task?.research && task.archivedAt === undefined && task.subPhase !== 'cancelled') {
       // A wake can arrive before the next scheduler tick.
       await this.refreshResearchInputs(task, this.now())
@@ -4914,6 +4997,7 @@ export class BoardService {
     if (options.planReceipt !== undefined) checkDisplayedPlan(task, options.planReceipt)
     if (task.archivedAt !== undefined) throw new DomainError('task-archived', 'Cannot review an archived task.')
     if (options.subgoalId) assertSelectedStep(task, options.subgoalId)
+    requireInQueue(task)
     if (task.approvedAt === undefined) throw new DomainError('draft-not-approved', 'Approve the draft before launching review.')
     const step = options.subgoalId ? task.subgoals.find((s) => s.id === options.subgoalId) : undefined
     if (options.subgoalId && (!baton || !step || step.status !== 'verifying' || step.lastGateReceipt?.reviewState !== 'pending')) {
@@ -5299,6 +5383,7 @@ export class BoardService {
     const dispatch = previous.action !== 'remind'
     if (dispatch) {
       if (hasOpenExecution(task)) throw new DomainError('execution-open', 'Task already has an open running execution.')
+      requireInQueue(task)
       requireWholePlan(task)
       if (task.approvedAt === undefined || task.taskKind === 'human') {
         throw new DomainError('draft-not-approved', 'Only approved agent tasks can be scheduled for execution.')
@@ -5369,6 +5454,7 @@ export class BoardService {
       const task = this.db.getTask(taskId)
       if (!task) throw new DomainError('task-not-found', `No task with id '${taskId}'.`)
       checkDisplayedSchedule(task, receipt)
+      if (patch) requireInQueue(task)
       const prior = task.schedule
       const clearHeldTime = () => {
         const owner = prior?.deferredReminder?.reminderStepId
@@ -5452,6 +5538,7 @@ export class BoardService {
     const task = this.getTask(taskId)
     if (!task) throw new DomainError('task-not-found', `No task with id '${taskId}'.`)
     if (input.planReceipt !== undefined) checkDisplayedPlan(task, input.planReceipt)
+    requireInQueue(task)
     if (task.approvedAt === undefined || (task.phase === 'todo' && task.subPhase !== 'ready')) {
       throw new DomainError('draft-not-approved', 'Approve the task before launching preparation.')
     }
@@ -5539,6 +5626,7 @@ export class BoardService {
     if (task.phase === 'closed' || task.phase === 'on_hold' || task.schedule.deferredDispatch) {
       throw new DomainError('schedule-inactive', 'Resume the task or finish the human handoff before accepting a round.')
     }
+    requireInQueue(task)
     requireWholePlan(task)
     if (hasOpenExecution(task) && !options.force) {
       throw new DomainError('execution-open', 'Cannot complete cycle while an execution is still running (settle or force first).')
@@ -5808,6 +5896,7 @@ export class BoardService {
     this.db.inTransaction(() => {
       const task = this.db.getTask(taskId)
       if (!task) throw new DomainError('task-not-found', `No task with id '${taskId}'.`)
+      if (reminderAt !== null) requireInQueue(task)
       if (expectedAt !== undefined && (task.reminderFromSchedule || task.reminderAt !== expectedAt)) {
         throw new DomainError('reminder-changed', 'The reminder has already been edited in another window.')
       }
@@ -5899,7 +5988,7 @@ export class BoardService {
     }> = []
 
     for (const task of tasks) {
-      if (task.userMarks?.ignoredAt !== undefined || task.subPhase === 'paused') continue
+      if (task.userMarks?.ignoredAt !== undefined || task.userMarks?.laterAt !== undefined || task.subPhase === 'paused') continue
       let scheduledSnapshot = task
 
       if (

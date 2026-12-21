@@ -441,6 +441,11 @@ export const BOARD_MIGRATIONS: readonly Migration[] = [
       CREATE INDEX IF NOT EXISTS task_events_task_kind_idx ON task_events(task_id, kind, created_at);
     `,
   },
+  {
+    version: 14,
+    name: '0014_explicit_later',
+    sql: 'ALTER TABLE task_user_marks ADD COLUMN later_at INTEGER;',
+  },
 ]
 
 function parseJsonSafe<T>(raw: string | null | undefined, fallback: T): T {
@@ -1194,6 +1199,7 @@ export class BoardDatabase {
         ackedAt: typeof r.acked_at === 'number' ? r.acked_at : undefined,
         pinnedAt: typeof r.pinned_at === 'number' ? r.pinned_at : undefined,
         snoozedUntil: typeof r.snoozed_until === 'number' ? r.snoozed_until : undefined,
+        laterAt: typeof r.later_at === 'number' ? r.later_at : undefined,
         updatedAt: Number(r.updated_at),
       })
     }

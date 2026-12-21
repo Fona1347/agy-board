@@ -1,13 +1,65 @@
 import type { latestReviewState } from '../core/review-receipt.ts'
-import type { GateReceipt, GateSpec, RunnerMode } from '../core/types.ts'
+import type { GateReceipt, GateSpec, RunnerMode, StepAssignee, TaskKind, TaskRecord } from '../core/types.ts'
+import { BEFORE_SLOT } from '../core/schedule.ts'
+import { availableSteps, stepOwner } from '../core/subgoals.ts'
+
+export { stepOwner }
 
 type DisplayStep = GateSpec & { title: string; sandboxDir?: string; lastGateReceipt?: GateReceipt }
 type DisplayModel = Pick<GateReceipt, 'modelDowngraded' | 'requestedModel' | 'actualModel'>
 
+type OwnershipStep = GateSpec & { assignee?: StepAssignee; reminderTime?: string; timeSlot?: string }
+
+export function ownerLabel(owner: ReturnType<typeof stepOwner>, zh: boolean): string {
+  if (owner === 'confirm') return zh ? '人工确认' : 'Human check'
+  if (owner === 'human') return zh ? '人工执行' : 'Human'
+  return zh ? 'AI 执行' : 'AI agent'
+}
+
+export function stepTimeLabel(step: OwnershipStep, zh: boolean): string {
+  return step.reminderTime === BEFORE_SLOT ? (zh ? '提前 30 分钟' : '30 min before') : step.reminderTime || step.timeSlot || ''
+}
+
+type StepSummary = OwnershipStep & {
+  id: string; status: TaskRecord['subgoals'][number]['status']; required?: boolean; dependencies?: string[]; sortOrder?: number
+}
+
+interface DisplayPlan {
+  taskKind?: TaskKind
+  phase: string
+  subPhase?: string
+  runnerMode?: RunnerMode
+  subgoals?: StepSummary[]
+  runScope?: Pick<NonNullable<TaskRecord['runScope']>, 'finishedAt' | 'subgoalIds' | 'endSubgoalId'>
+}
+
+export function readyDisplaySteps(task: DisplayPlan) {
+  return availableSteps({
+    runnerMode: task.runnerMode, runScope: task.runScope,
+    subgoals: (task.subgoals ?? []).map((s, i) => ({
+      ...s, required: s.required !== false, dependencies: s.dependencies ?? [], sortOrder: s.sortOrder ?? i,
+    })),
+  })
+}
+
+export function relayHint(task: DisplayPlan, zh: boolean): string {
+  if (task.taskKind !== 'relay' || !task.subgoals?.length) return ''
+  const yourTurn = task.phase === 'needs_you' && task.subPhase === 'human_turn'
+  if (!yourTurn && !(task.phase === 'todo' && task.subPhase === 'ready') && task.phase !== 'active') return ''
+  if (task.subPhase === 'verifying' || task.subgoals.some(s => s.status === 'verifying')) return ''
+  const ready = readyDisplaySteps(task)
+  if (!yourTurn && task.runnerMode === 'parallel' && ready.length > 1) return ''
+  const step = yourTurn ? ready.find(s => stepOwner(s) !== 'agent')
+    : ready.find(s => s.status === 'in_progress') ?? ready[0]
+  if (!step) return ''
+  const prefix = step.status === 'in_progress' || yourTurn ? (zh ? '当前' : 'Now') : (zh ? '下一步' : 'Next')
+  return prefix + ' · ' + ownerLabel(stepOwner(step), zh)
+}
+
 export function runnerLabel(mode: RunnerMode, zh: boolean): string {
   if (mode === 'parallel') return zh ? '并发隔离' : 'Isolated branches'
   if (mode === 'manual') return zh ? '逐步手动' : 'Manual steps'
-  return zh ? '⚡ 闭环追击到底' : '⚡ Run continuously'
+  return zh ? '连续执行' : 'Run continuously'
 }
 
 export function gateLabel(step: DisplayStep, zh: boolean): string {
@@ -18,7 +70,7 @@ export function gateLabel(step: DisplayStep, zh: boolean): string {
   if (receipt?.passed) return zh ? '过关' : 'Passed'
   if (receipt) return zh ? '重修' : 'Rework'
   if (step.gateMode === 'review') return zh ? '独立复核' : 'Review'
-  if (step.gateMode === 'manual') return zh ? '人工' : 'Manual'
+  if (step.gateMode === 'manual') return zh ? '人工确认' : 'Human confirmation'
   if (step.verifyCmd || step.expectedRefs?.length) return zh ? '自动验证' : 'Auto check'
   return ''
 }

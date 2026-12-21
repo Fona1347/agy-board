@@ -82,7 +82,8 @@ describe('MCP App interactive card, board_create UI attachment, and cross-proces
       expect(modelVisible).toHaveLength(17)
       expect(appOnly).toHaveLength(6)
 
-      for (const name of ['board_create', 'board_get', 'board_card', 'board_list']) {
+      expect(modelVisible.find(t => t.name === 'board_list')?._meta?.ui).toBeUndefined()
+      for (const name of ['board_create', 'board_get', 'board_card']) {
         const def = listed.tools.find((t) => t.name === name)
         expect((def?._meta as { ui?: { resourceUri?: string } } | undefined)?.ui?.resourceUri).toBe(
           MCP_APP_CARD_URI,
@@ -232,6 +233,103 @@ describe('MCP App interactive card, board_create UI attachment, and cross-proces
     }
   })
 
+  it('keeps searches silent and renders only the requested IDs, never a fallback overview', async () => {
+    const paths = resolveHostPaths({ dbPath, geminiConfigDir, antigravityDataDir: agyDataDir })
+    const db = new BoardDatabase(paths.dbPath)
+    const service = new BoardService(db, paths)
+    const server = createBoardMcpServer(service)
+    const [c, s] = InMemoryTransport.createLinkedPair()
+    const client = new Client({ name: 'selection', version: '1.0.0' })
+    await Promise.all([server.connect(s), client.connect(c)])
+    try {
+      const call = (name: string, args: Record<string, unknown>) => client.callTool({ name, arguments: args })
+      const ids: string[] = []
+      for (let i = 0; i < 13; i++) {
+        const made = await call('board_create', { title: (i < 4 ? 'PlotMarker ' : 'Unrelated ') + i, workspaceId: 'ws-card' })
+        ids.push((made.structuredContent as { task: { id: string } }).task.id)
+      }
+      const tools = (await client.listTools()).tools
+      const lookup = tools.find(tool => tool.name === 'board_list')!
+      expect(lookup._meta?.ui).toBeUndefined()
+      expect((await call('board_list', { query: 'plotmarker' })).structuredContent).toMatchObject({ total: 4 })
+      expect((await call('board_list', {})).structuredContent).toMatchObject({ total: 13 })
+      const one = await call('board_get', { taskId: ids[0] })
+      expect(one.structuredContent).toMatchObject({ task: { id: ids[0] } })
+      expect(one.structuredContent).not.toHaveProperty('tasks')
+      const pair = await call('board_card', { taskIds: [ids[2], ids[0], ids[2]] })
+      expect(pair.structuredContent).toMatchObject({
+        scope: 'selection', total: 2, tasks: [{ id: ids[2] }, { id: ids[0] }],
+      })
+      expect(JSON.stringify(pair)).not.toContain('Unrelated')
+      expect(pair.structuredContent).not.toHaveProperty('counts')
+      const repeated = await call('board_card', { taskIds: [ids[1], ids[1]] })
+      expect(repeated.structuredContent).toMatchObject({ task: { id: ids[1] } })
+      for (const args of [
+        {}, { taskIds: [] }, { taskIds: ids }, { taskIds: [ids[0], 'missing'] }, { taskId: ' ' },
+        { taskId: ids[1], taskIds: [ids[0]] }, { taskId: ids[1], overview: true },
+        { workspacePath: ' ' }, { taskIds: ids.slice(0, 2), focusInBoard: true },
+      ]) {
+        const rejected = await call('board_card', args)
+        expect(rejected.isError).toBe(true)
+        expect(rejected.structuredContent).toBeUndefined()
+      }
+      const full = await call('board_card', { overview: true })
+      expect(full.structuredContent).toMatchObject({ scope: 'overview', total: 13 })
+      expect((full.structuredContent as { tasks: unknown[] }).tasks).toHaveLength(12)
+    } finally {
+      await client.close()
+      await server.close()
+      db.close()
+    }
+  })
+
+  it('explains who acts at a manual checkpoint without changing the stored assignment or plan', async () => {
+    const paths = resolveHostPaths({ dbPath, geminiConfigDir, antigravityDataDir: agyDataDir })
+    const db = new BoardDatabase(paths.dbPath)
+    const service = new BoardService(db, paths)
+    const server = createBoardMcpServer(service)
+    const [c, s] = InMemoryTransport.createLinkedPair()
+    const client = new Client({ name: 'step-responsibility', version: '1.0.0' })
+    await Promise.all([server.connect(s), client.connect(c)])
+    try {
+      const created = await client.callTool({
+        name: 'board_create',
+        arguments: {
+          title: 'Check sample totals', taskKind: 'relay', workspaceId: 'ws-card',
+          subgoals: [
+            { title: 'Confirm scope', assignee: 'agent', gateMode: 'manual' },
+            { title: 'Calculate totals', assignee: 'agent', handoffTrigger: 'manual' },
+            { title: 'Check printout', assignee: 'human' },
+          ],
+        },
+      })
+      const payload = JSON.parse((created.content as Array<{ text: string }>)[0].text)
+      const taskId = payload.task.id
+      const before = service.getTask(taskId)!
+      const labels = [
+        { assignee: 'agent', gateMode: 'manual', responsibility: 'Human confirmation only (no AI execution for this step)' },
+        { assignee: 'agent', responsibility: 'AI execution' },
+        { assignee: 'human', responsibility: 'Human execution' },
+      ]
+      for (const name of ['board_get', 'board_card']) {
+        const result = await client.callTool({ name, arguments: { taskId } })
+        const text = JSON.parse((result.content as Array<{ text: string }>)[0].text)
+        expect(text.task.subgoals).toMatchObject(labels)
+        expect(result.structuredContent).toMatchObject({ task: { id: taskId, subgoals: labels } })
+      }
+      expect(payload.fullTask.subgoals).toMatchObject(labels)
+      expect(before.subgoals[0]).not.toHaveProperty('responsibility')
+      const after = service.getTask(taskId)!
+      expect(after.subgoals).toEqual(before.subgoals)
+      expect(after.planReceipt).toBe(before.planReceipt)
+      expect(after.subPhase).toBe('draft')
+    } finally {
+      await client.close()
+      await server.close()
+      db.close()
+    }
+  })
+
   it('serves bundled @modelcontextprotocol/ext-apps HTML resource from renderMcpAppCardHtml and dist/mcp.mjs', async () => {
     const html = renderMcpAppCardHtml()
     expect(html).toContain('<!DOCTYPE html>')
@@ -255,6 +353,8 @@ describe('MCP App interactive card, board_create UI attachment, and cross-proces
 
     try {
       const listed = await client.listTools()
+      expect(listed.tools.find(t => t.name === 'board_list')!._meta?.ui).toBeUndefined()
+      expect(listed.tools.find(t => t.name === 'board_card')!.inputSchema.properties).toHaveProperty('taskIds')
       const createDef = listed.tools.find((t) => t.name === 'board_create')
       expect((createDef?._meta as { ui?: { resourceUri?: string } } | undefined)?.ui?.resourceUri).toBe(
         MCP_APP_CARD_URI,

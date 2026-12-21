@@ -93,6 +93,7 @@ export function PopoverMenu<T extends string = string>({
   useEffect(() => {
     if (!open) return
     const handleKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return
       if (e.key === 'Escape') {
         e.preventDefault()
         e.stopPropagation()
@@ -100,6 +101,14 @@ export function PopoverMenu<T extends string = string>({
         triggerRef.current?.focus()
         return
       }
+      const trigger = triggerRef.current
+      if (!trigger || !trigger.ownerDocument.hasFocus() || trigger.ownerDocument.activeElement !== e.target ||
+          (e.target !== trigger && !menuRef.current?.contains(e.target as Node))) return
+      if (e.key === 'Tab') {
+        setOpen(false)
+        return
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return
       if (e.key === 'ArrowDown') {
         e.preventDefault()
         setHighlightIdx((cur) => {
@@ -140,6 +149,7 @@ export function PopoverMenu<T extends string = string>({
       }
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault()
+        if (e.repeat) return
         const opt = options[highlightIdx]
         if (opt && !opt.disabled) {
           onChange(opt.value)

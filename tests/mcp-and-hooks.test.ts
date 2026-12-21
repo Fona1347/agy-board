@@ -145,7 +145,8 @@ describe('compiled MCP server (dist/mcp.mjs) & Hook handler (dist/hook.mjs)', ()
         'board_app_save_user_notes',
       ])
 
-      for (const uiTool of ['board_list', 'board_get', 'board_card']) {
+      expect(listed.tools.find(t => t.name === 'board_list')?._meta?.ui).toBeUndefined()
+      for (const uiTool of ['board_get', 'board_card']) {
         const toolDef = listed.tools.find((t) => t.name === uiTool)
         expect((toolDef?._meta as { ui?: { resourceUri?: string } } | undefined)?.ui?.resourceUri).toBe(
           MCP_APP_CARD_URI,

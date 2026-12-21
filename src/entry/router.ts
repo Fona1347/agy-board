@@ -335,7 +335,9 @@ export function buildBoardApiRoutes(service: BoardService, options: BoardApiRout
       handler: (data) => {
         const phase = data.phase as TaskPhase
         const orderedIds = Array.isArray(data.orderedIds) ? data.orderedIds.map(String) : []
-        service.reorderPhaseTasks(phase, orderedIds)
+        const view = data.view
+        service.reorderPhaseTasks(phase, orderedIds, view === 'focus' || view === 'kanban'
+          ? { view, reset: asBoolean(data.reset) } : undefined)
         return { ok: true, revision: service.db.getRevision() }
       },
     },

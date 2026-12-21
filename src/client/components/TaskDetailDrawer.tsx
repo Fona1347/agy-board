@@ -104,8 +104,8 @@ import {
   tr,
   type Locale,
 } from '../i18n.ts'
-import { undoPhase, undoPlanChange } from '../plan-undo.ts'
-import { isEditableElement, type UndoActionEntry } from '../shortcuts.ts'
+import { undoArchive, undoPhase, undoPlanChange } from '../plan-undo.ts'
+import { boardKeyTarget, isEditableElement, keepBoardFocus, type UndoActionEntry } from '../shortcuts.ts'
 import {
   buildWorkspaceFolderChoices,
   collectWorkspaceFolders,
@@ -131,7 +131,7 @@ import { isRecurringActiveSchedule, TaskScheduleBar } from './ScheduleComposer.t
 import { StatusGlyph } from './StatusGlyph.tsx'
 import { acceptedWorktrees } from '../../core/accepted-work.ts'
 import { availableSteps, hasStaleInputs, nextExecutableStep, researchNeedsCheck } from '../../core/subgoals.ts'
-import { gateLabel, modelLabel, pendingQuestionLabel, reviewModelLabel } from '../runner-display.ts'
+import { gateLabel, modelLabel, ownerLabel, pendingQuestionLabel, relayHint, reviewModelLabel, stepOwner, stepTimeLabel } from '../runner-display.ts'
 import { ResearchBrief } from './ResearchBrief.tsx'
 import { RunScopeControl } from './RunScopeControl.tsx'
 import { RunnerSelect, type GateControlProps } from './RunnerControls.tsx'
@@ -166,17 +166,6 @@ function extractShortMemo(raw: string): { memo: string; hasMore: boolean } {
   const shortText = sentences.slice(0, 3).join(' ')
   const clipped = shortText.length > 220 ? `${shortText.slice(0, 217).trim()}…` : shortText
   return { memo: clipped, hasMore: true }
-}
-
-function formatHumanBatonPill(sg: SubgoalRecord, locale: Locale): string {
-  const isZh = locale === 'zh'
-  const who = isZh ? '我' : 'Me'
-  if (sg.reminderTime) {
-    if (sg.reminderTime === BEFORE_SLOT) return isZh ? `${who} · 提前30m` : `${who} · -30m`
-    return `${who} · ${sg.reminderTime}`
-  }
-  if (sg.timeSlot) return `${who} · ${sg.timeSlot}`
-  return isZh ? '我执行' : 'Human'
 }
 
 interface SortableSubgoalItemProps extends GateControlProps {
@@ -248,8 +237,9 @@ function SortableSubgoalItem({
   })
   const style: CSSProperties = { transform: CSS.Transform.toString(transform), transition }
   const isDone = subgoal.status === 'done'
-  const assignee: StepAssignee = subgoal.assignee ?? 'agent'
-  const isHumanSg = assignee === 'human'
+  const owner = stepOwner(subgoal, taskKind)
+  const isHumanSg = owner !== 'agent'
+  const when = isHumanSg && stepTimeLabel(subgoal, locale === 'zh')
   const conv = linkedConv ?? subgoal.conversations?.at(-1)
 
   return (
@@ -308,36 +298,18 @@ function SortableSubgoalItem({
             {hasStaleInputs(subgoal) && <span className="input-warning-pill">
               {locale === 'zh' ? '输入已变化' : 'Inputs changed'}
             </span>}
-            {gateLabel(subgoal, locale === 'zh') && (
+            {(owner !== 'confirm' || subgoal.lastGateReceipt) && gateLabel(subgoal, locale === 'zh') && (
               <span className="pill gate-label" title={subgoal.lastGateReceipt?.summary}
                 data-attention={subgoal.lastGateReceipt?.passed === false || subgoal.lastGateReceipt?.modelDowngraded}>
                 {gateLabel(subgoal, locale === 'zh')}
               </span>
             )}
-            {taskKind === 'relay' || isHumanSg ? (
-              <span
-                data-role="baton-badge"
-                data-sub-id={subgoal.id}
-                className="pill"
-                style={{
-                  background: isHumanSg ? 'var(--human-bg)' : 'var(--active-bg)',
-                  color: isHumanSg ? 'var(--human-ink, var(--agy-human-fg))' : 'var(--active-ink, var(--agy-active-fg))',
-                }}
-              >
-                {isHumanSg ? <User size={10} /> : <Bot size={10} />}
-                <span>{isHumanSg ? formatHumanBatonPill(subgoal, locale) : locale === 'zh' ? 'AI 棒' : 'Agent'}</span>
-              </span>
-            ) : (
-              <span
-                className="pill"
-                style={{
-                  background: subgoal.required ? 'var(--primary-soft)' : 'var(--s1)',
-                  color: subgoal.required ? 'var(--primary-ink, var(--agy-primary))' : 'var(--fg-subtle)',
-                }}
-              >
-                {subgoal.required ? tr(locale, 'required') : tr(locale, 'optional')}
-              </span>
-            )}
+            <span className="sg-assignee" data-role="baton-badge" data-owner={owner} data-sub-id={subgoal.id}>
+              {isHumanSg ? <User size={12} /> : <Bot size={12} />}
+              {ownerLabel(owner, locale === 'zh')}
+            </span>
+            {when && <span className="sg-assignee-time">{when}</span>}
+            {!subgoal.required && <span className="pill">{tr(locale, 'optional')}</span>}
             <ChevronDown
               size={12}
               style={{
@@ -352,6 +324,7 @@ function SortableSubgoalItem({
 
       {expanded && (
         <StepInspector
+          taskKind={taskKind}
           steps={steps}
           maxAttempts={maxAttempts}
           onVerdict={paused || pendingEdit ? undefined : onVerdict}
@@ -659,10 +632,12 @@ export function TaskDetailView({
   }, [activeTab, convLimit, convSearch, showAllConvs, task.workspaceId, task.workspacePath])
 
   // Esc closes detail drawer (when not focused inside editable element or secondary menu)
+  const surface = useRef<HTMLDivElement>(null)
   useEffect(() => {
-    if (!showBackButton) return
+    const shell = surface.current?.closest<HTMLElement>('.board-shell')
+    if (!showBackButton || !shell) return
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return
+      if (e.key !== 'Escape' || !boardKeyTarget(shell, e)) return
       if (showMorePopover) {
         setShowMorePopover(false)
         return
@@ -683,8 +658,8 @@ export function TaskDetailView({
       e.preventDefault()
       onClose()
     }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
+    shell.addEventListener('keydown', onKey)
+    return () => shell.removeEventListener('keydown', onKey)
   }, [onClose, preview, showBackButton, showMorePopover])
 
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }))
@@ -725,6 +700,10 @@ export function TaskDetailView({
     toastMsg?: string,
     undoEntry?: Omit<UndoActionEntry, 'id'> | ((result: unknown) => Omit<UndoActionEntry, 'id'>),
   ) => {
+    // Disabling the focused action button sends focus to the page body in Chromium.
+    // Keep Esc inside this drawer before the request. Never retake focus after it.
+    const panel = surface.current
+    if (panel?.ownerDocument.activeElement?.matches('button')) keepBoardFocus(panel)
     setBusy(true)
     try {
       const result = await fn()
@@ -1071,6 +1050,7 @@ export function TaskDetailView({
   )
 
   const staleInputs = researchNeedsCheck(task)
+  const turnHint = staleInputs ? '' : relayHint(task, locale === 'zh')
   const personalRound = isPersonalRound(task)
   const canManualToggle = (!staleInputs || task.phase === 'closed') && !needsPerm && !openExecution &&
     task.phase !== 'active' && !hasPendingPersonalWork(task)
@@ -1164,13 +1144,15 @@ export function TaskDetailView({
   ].filter(Boolean)
 
   const sessionViewed = viewedReview === reviewKey
+  const inLater = task.userMarks?.laterAt !== undefined
+  const inactive = inLater || task.archivedAt !== undefined
   const primaryCta = resolveTaskCta(task, {
     sessionDefaultPermission,
     sessionViewed,
   })
 
   const prepConvs = task.conversations.filter((c) => c.role === 'prep')
-  const preparationHint = task.phase === 'on_hold' || task.phase === 'closed' || task.archivedAt !== undefined
+  const preparationHint = inactive || task.phase === 'on_hold' || task.phase === 'closed'
     ? (locale === 'zh' ? '恢复任务后可请求准备方案' : 'Resume the task to request preparation')
     : task.approvedAt === undefined || (task.phase === 'todo' && task.subPhase !== 'ready')
       ? (locale === 'zh' ? '审校通过后可请求准备方案' : 'Approve the task to request preparation')
@@ -1414,6 +1396,9 @@ export function TaskDetailView({
   return (
     <div
       className={`detail-surface is-${variant}`}
+      ref={surface}
+      data-detail-id={task.id}
+      tabIndex={-1}
       data-testid="task-detail-drawer"
     >
       {/* 1. CLEAN 44px DETAIL TOPBAR — ZERO '✕' CLOSE BUTTON, LEFT `← 返回...` + Esc */}
@@ -1539,7 +1524,8 @@ export function TaskDetailView({
                       disabled={busy || openExecution || detailIsDirty}
                       onClick={() => {
                         setShowMorePopover(false)
-                        void runAction(() => boardApi.archiveTask(task.id, task.planReceipt), 'Archived')
+                        void runAction(() => boardApi.archiveTask(task.id, task.planReceipt), tr(locale, 'archiveCards'),
+                          result => undoArchive([(result as { task: TaskRecord }).task]))
                       }}
                     >
                       <span className="row-wrap">
@@ -1591,7 +1577,7 @@ export function TaskDetailView({
               type="button"
               className="status-icon-btn"
               style={{ marginTop: 3 }}
-              disabled={!canManualToggle || detailIsDirty}
+              disabled={inactive || !canManualToggle || detailIsDirty}
               onClick={() => {
                 if (personalRound) return handleAcceptRecurringRound()
                 const nextPhase = task.phase === 'closed' ? 'todo' : 'closed'
@@ -1688,6 +1674,7 @@ export function TaskDetailView({
           <div className="row-wrap" style={{ paddingLeft: 26, gap: 6 }}>
             <PopoverMenu
               compact
+              disabled={inactive}
               ariaLabel={tr(locale, 'status')}
               value={
                 task.phase === 'todo' && task.subPhase === 'backlog'
@@ -1782,6 +1769,7 @@ export function TaskDetailView({
 
             <DateTimePopover
               locale={locale}
+              disabled={inactive}
               ariaLabel={tr(locale, 'dueAt')}
               value={dueAtDraft}
               onChange={(nextDueStr) => {
@@ -1884,7 +1872,7 @@ export function TaskDetailView({
         </section>
 
         {/* Contextual Status Slot (Draft / Perm / Blocked / Running / Review / Reminder) */}
-        {hasUnifiedStatusBanner && (
+        {hasUnifiedStatusBanner && !inactive && (
           <div className="detail-status-slot" data-testid="detail-status-slot">
             {plannerNotice && (
               <div className="detail-status-banner is-warn" role="status" data-testid="planner-stop">
@@ -2531,7 +2519,7 @@ export function TaskDetailView({
             {/* Human Task Schedule + AI Prep Card (role: 'prep') */}
             {taskKind === 'human' && (
               <section style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                {!hideHumanReminderDedup && (
+                {!inactive && !hideHumanReminderDedup && (
                   <div data-role="human-task-reminder-card" className="fold-subpanel">
                     <TaskScheduleBar
                       task={task}
@@ -2650,12 +2638,12 @@ export function TaskDetailView({
                   <span style={{ fontSize: 'var(--t-label)', fontWeight: 600 }}>
                     {taskKind === 'relay'
                       ? locale === 'zh'
-                        ? '多棒接力流程'
-                        : 'Relay Batons'
+                        ? '人机接力'
+                        : 'Human + AI'
                       : taskKind === 'human'
                         ? locale === 'zh'
-                          ? '我的执行步骤'
-                          : 'My Steps'
+                          ? '人工执行的步骤'
+                          : 'Human steps'
                         : tr(locale, 'subgoals')}
                   </span>
                   {task.subgoalRollup.total > 0 && (
@@ -2663,6 +2651,7 @@ export function TaskDetailView({
                       {task.subgoalRollup.done}/{task.subgoalRollup.total}
                     </span>
                   )}
+                  {turnHint && <span className="sg-turn-hint">{turnHint}</span>}
                 </div>
 
                 <div className="row-wrap">
@@ -2672,7 +2661,7 @@ export function TaskDetailView({
                   <button
                     type="button"
                     data-role="subgoal-bulk-btn"
-                    disabled={Boolean(task.runScope)}
+                    disabled={inactive || Boolean(task.runScope)}
                     className={`btn btn-xs btn-ghost${showBulkPlan ? ' is-active' : ''}`}
                     onClick={() => setShowBulkPlan((v) => !v)}
                   >
@@ -2686,7 +2675,7 @@ export function TaskDetailView({
                 key={task.id}
                 task={task}
                 locale={locale}
-                busy={busy || needsPerm || detailIsDirty}
+                busy={inactive || busy || needsPerm || detailIsDirty}
                 onStart={(selection) => void runAction(() => boardApi.startRunScope(task.id, selection),
                   locale === 'zh' ? '已设置本次执行范围' : 'Selection started')}
                 onRelease={(scopeId) => void runAction(() => boardApi.releaseRunScope(task.id, scopeId),
@@ -2709,8 +2698,8 @@ export function TaskDetailView({
                 <div className="fold-subpanel" data-role="subgoal-bulk-panel">
                   <div className="step-hint-subtle">
                     {locale === 'zh'
-                      ? '每行一条步骤；支持行首 [我] 设为本人执行、[可选] 设为可选项：'
-                      : 'One step per line; supports leading [human]/[我] and [optional]/[可选]:'}
+                      ? '每行一步。行首 [人工] 表示人工执行，[AI] 表示 AI 执行，[可选] 表示可以跳过。'
+                      : 'One step per line. Use [human] for you, [AI] for the agent and [optional] for optional steps.'}
                   </div>
                   <textarea
                     data-role="subgoal-bulk-input"
@@ -2720,7 +2709,7 @@ export function TaskDetailView({
                     onChange={(e) => setBulkPlanText(e.target.value)}
                     placeholder={
                       locale === 'zh'
-                        ? '[AI] 提取实验组原始收敛误差\n[我] 目视核对异常样本点\n[可选] 导出补充材料对比表'
+                        ? '[AI] 提取实验组原始收敛误差\n[人工] 目视核对异常样本点\n[可选] 导出补充材料对比表'
                         : '[agent] Generate baseline table\n[human] Review chart labels\n[optional] Export SVG'
                     }
                   />
@@ -2770,7 +2759,7 @@ export function TaskDetailView({
                           refs={task.refs}
                           linkedConv={latestSubgoalConversation(task, sg)}
                           locale={locale}
-                          busy={busy || Boolean(task.runScope && (task.runScope.finishedAt !== undefined || !task.runScope.subgoalIds.includes(sg.id)))}
+                          busy={busy || inactive || Boolean(task.runScope && (task.runScope.finishedAt !== undefined || !task.runScope.subgoalIds.includes(sg.id)))}
                           selectionLocked={Boolean(task.runScope)}
                           paused={task.phase === 'on_hold'}
                           preparationHint={detailIsDirty ? editHint : preparationHint}
@@ -2778,7 +2767,7 @@ export function TaskDetailView({
                           expanded={expandedStepId === sg.id}
                           onDirtyChange={setStepDirty}
                           pendingEdit={detailIsDirty}
-                          disabledDispatch={detailIsDirty || needsPerm || openExecution || isDraft || task.phase === 'closed' ||
+                          disabledDispatch={inactive || detailIsDirty || needsPerm || openExecution || isDraft || task.phase === 'closed' ||
                             task.subPhase === 'idea' || task.subPhase === 'backlog' || !availableSteps(task).some((s) => s.id === sg.id)}
                           onToggleDone={(item, next) =>
                             void runAction(
@@ -2839,25 +2828,25 @@ export function TaskDetailView({
               )}
 
               {/* ALWAYS-VISIBLE BOTTOM INLINE ADD COMPOSER */}
-              {!task.runScope && (
+              {!inactive && !task.runScope && (
                 <div className="subgoal-add-bar" data-role="subgoal-add-bar">
                   <Plus size={13} style={{ color: 'var(--fg-subtle)', flexShrink: 0 }} />
                   <button
                     type="button"
                     data-role="new-subgoal-assignee"
                     className={`choice-chip${newSgAssignee === 'human' ? ' is-on' : ''}`}
-                    title={locale === 'zh' ? '切换步骤执行方（AI / 我执行）' : 'Toggle assignee'}
+                    title={locale === 'zh' ? '切换新步骤的执行方（你或 AI）' : 'Toggle assignee'}
                     onClick={() => setNewSgAssignee((cur) => (cur === 'human' ? 'agent' : 'human'))}
                   >
                     {newSgAssignee === 'human' ? (
                       <>
                         <User size={10} />
-                        <span>{locale === 'zh' ? '我执行' : 'Human'}</span>
+                        <span>{ownerLabel('human', locale === 'zh')}</span>
                       </>
                     ) : (
                       <>
                         <Bot size={10} />
-                        <span>{locale === 'zh' ? 'AI 步' : 'Agent'}</span>
+                        <span>{ownerLabel('agent', locale === 'zh')}</span>
                       </>
                     )}
                   </button>
@@ -3046,7 +3035,7 @@ export function TaskDetailView({
               })}
             </div>
 
-            {!(task.schedule || task.reminderAt !== undefined) && (
+            {!inactive && !(task.schedule || task.reminderAt !== undefined) && (
               <TaskScheduleBar
                 task={task}
                 locale={locale}
@@ -3849,6 +3838,24 @@ export function TaskDetailView({
       {needsSavedPlan && (
         <div className="detail-nonblocking-hint" role="status" data-testid="approval-edit-hint">{editHint}</div>
       )}
+      {inactive ? (
+        <footer className="detail-bottom-dock" data-role="detail-bottom-dock" data-testid="detail-sticky-footer">
+          <span className="text-muted">{task.archivedAt !== undefined ? (locale === 'zh' ? '已归档' : 'Archived')
+            : locale === 'zh' ? '远期 · 移回后可排期和执行' : 'Later · Move back to schedule or run'}</span>
+          {task.archivedAt !== undefined ? (
+            <button type="button" className="btn btn-xs" disabled={busy || detailIsDirty}
+              onClick={() => void runAction(() => boardApi.restoreTask(task.id, task.planReceipt), tr(locale, 'restore'))}>
+              {tr(locale, 'restore')}
+            </button>
+          ) : (
+            <button type="button" className="btn btn-xs" disabled={busy || detailIsDirty}
+              onClick={() => void runAction(() => boardApi.batchTasks({ action: 'return_to_queue', taskIds: [task.id],
+                planReceipts: { [task.id]: task.planReceipt } }), tr(locale, 'returnQueue'))}>
+              {tr(locale, 'returnQueue')}
+            </button>
+          )}
+        </footer>
+      ) : (
       <footer className="detail-bottom-dock" data-role="detail-bottom-dock" data-testid="detail-sticky-footer">
         <div className="detail-dock-left">
           {taskKind !== 'human' && task.phase !== 'closed' && task.subPhase !== 'idea' && (
@@ -4001,6 +4008,7 @@ export function TaskDetailView({
           </button>
         </div>
       </footer>
+      )}
 
       {preview && (
         <RefPreviewModal

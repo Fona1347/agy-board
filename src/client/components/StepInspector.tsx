@@ -11,6 +11,7 @@ import {
   Play,
   Trash2,
   User,
+  UserCheck,
 } from 'lucide-react'
 import type {
   ConversationLink,
@@ -20,12 +21,14 @@ import type {
   SubgoalRecord,
   TaskRecord,
 } from '../../core/types.ts'
+import { ownerLabel, stepOwner } from '../runner-display.ts'
 import { appointmentStart, BEFORE_SLOT } from '../../core/schedule.ts'
 import type { Locale } from '../i18n.ts'
 import { useDraftField, useReportDirty } from '../useDraftField.ts'
 import { GateControls, type GateControlProps, type StepGatePatch } from './RunnerControls.tsx'
 
 export interface StepInspectorProps extends GateControlProps {
+  taskKind?: TaskRecord['taskKind']
   taskId: string
   subgoal: SubgoalRecord
   index: number
@@ -90,6 +93,7 @@ export function StepInspector({
   onVerdict,
   onDirtyChange,
   taskId,
+  taskKind,
   subgoal,
   index,
   total,
@@ -141,7 +145,10 @@ export function StepInspector({
     : removalLock === 'selection'
       ? (isZh ? '请先解除选步范围' : 'Release the selected range before deleting a step')
       : (isZh ? '删除步骤' : 'Delete step')
-  const assignee: StepAssignee = subgoal.assignee ?? 'agent'
+  const responsibility = stepOwner(subgoal, taskKind)
+  const confirmOnly = responsibility === 'confirm'
+  const assignee: StepAssignee = responsibility === 'human' ? 'human' : 'agent'
+  const AgentSettings = confirmOnly ? 'details' : 'div'
   const curReminder = subgoal.reminderTime ?? ''
   const validSlot = appointmentStart(timeSlotDraft) !== undefined
   const slotHint = isZh ? '先填写预约开始时间，例如 14:30-16:30' : 'Set the start time first, e.g. 14:30-16:30'
@@ -164,7 +171,7 @@ export function StepInspector({
     <div
       ref={containerRef}
       data-role="step-inspector"
-      data-inspector-kind={assignee}
+      data-inspector-kind={responsibility}
       data-sub-id={subgoal.id}
       className="step-inspector-panel"
       style={{ scrollMarginBottom: 96 }}
@@ -203,19 +210,21 @@ export function StepInspector({
             >
               <button
                 type="button"
-                data-assignee-opt="agent"
+                data-assignee-opt={confirmOnly ? 'confirm' : 'agent'}
+                aria-pressed={assignee === 'agent'}
                 className={`seg-btn seg-btn-compact${assignee === 'agent' ? ' active' : ''}`}
                 disabled={editingDisabled}
                 onClick={() => {
                   if (assignee !== 'agent') void onUpdateSubgoal({ assignee: 'agent' })
                 }}
               >
-                <Bot size={11} />
-                <span>{isZh ? 'AI 执行' : 'Agent'}</span>
+                {confirmOnly ? <UserCheck size={11} /> : <Bot size={11} />}
+                <span>{ownerLabel(confirmOnly ? 'confirm' : 'agent', isZh)}</span>
               </button>
               <button
                 type="button"
                 data-assignee-opt="human"
+                aria-pressed={assignee === 'human'}
                 className={`seg-btn seg-btn-compact${assignee === 'human' ? ' active' : ''}`}
                 disabled={editingDisabled}
                 onClick={() => {
@@ -223,7 +232,7 @@ export function StepInspector({
                 }}
               >
                 <User size={11} />
-                <span>{isZh ? '我执行' : 'Human'}</span>
+                <span>{ownerLabel('human', isZh)}</span>
               </button>
             </div>
 
@@ -280,6 +289,11 @@ export function StepInspector({
       <GateControls step={subgoal} steps={steps} locale={locale} busy={busy} save={onUpdateSubgoal}
         maxAttempts={maxAttempts} onVerdict={onVerdict} onDirtyChange={setGateDirty} />
 
+      {confirmOnly && (
+        <div className="step-hint-subtle">{isZh
+          ? '这一步等你确认。要交给 AI 执行，需先修改上方的「验收关卡」。'
+          : 'This step needs your confirmation. Change Verification above before assigning it to the AI agent.'}</div>
+      )}
       {assignee === 'human' ? (
         <div className="step-inspector-body">
           {/* Reminder Presets + Custom Time Input */}
@@ -457,7 +471,10 @@ export function StepInspector({
           </div>
         </div>
       ) : (
-        <div className="step-inspector-body">
+        <AgentSettings className="step-inspector-body">
+          {confirmOnly && (
+            <summary className="step-field-label">{isZh ? '查看暂未生效的 AI 设置' : 'Show inactive AI settings'}</summary>
+          )}
           <div className="step-field-group">
             <div className="step-field-label">
               <span className="step-label-with-icon">
@@ -541,7 +558,7 @@ export function StepInspector({
                     {isZh ? '未派发会话' : 'No linked session'}
                   </span>
                 )}
-                <button
+                {!confirmOnly && <button
                   type="button"
                   data-role="subgoal-dispatch-btn"
                   className="btn btn-xs"
@@ -550,11 +567,11 @@ export function StepInspector({
                 >
                   <Play size={11} />
                   <span>{isZh ? '派发此步' : 'Run step'}</span>
-                </button>
+                </button>}
               </div>
             </div>
           </div>
-        </div>
+        </AgentSettings>
       )}
     </div>
   )

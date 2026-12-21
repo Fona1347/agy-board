@@ -32,7 +32,7 @@ export interface ScheduleClaim {
 }
 
 export function deferScheduledDispatch(task: TaskRecord, now: number): boolean {
-  return task.archivedAt !== undefined || task.userMarks?.ignoredAt !== undefined ||
+  return task.archivedAt !== undefined || task.userMarks?.laterAt !== undefined || task.userMarks?.ignoredAt !== undefined ||
     (task.userMarks?.snoozedUntil ?? 0) > now || task.phase === 'on_hold' || task.subPhase === 'human_turn' ||
     task.approvedAt === undefined || task.taskKind === 'human' || !!task.runScope || blockedByStaleInputs(task) ||
     task.subgoals.some((s) => s.status === 'verifying') ||
@@ -42,7 +42,7 @@ export function deferScheduledDispatch(task: TaskRecord, now: number): boolean {
 /** Inside the tick's write transaction. Queued items may wait through several earlier launches. */
 export function advanceDueRule(db: BoardDatabase, task: TaskRecord, rule: ScheduleRule, now: number): boolean {
   const current = db.getTask(task.id)
-  if (!current || current.archivedAt !== undefined || current.userMarks?.ignoredAt !== undefined ||
+  if (!current || current.archivedAt !== undefined || current.userMarks?.laterAt !== undefined || current.userMarks?.ignoredAt !== undefined ||
       current.subPhase === 'paused' || current.phase !== task.phase || current.subPhase !== task.subPhase ||
       current.planRevision !== task.planRevision || current.approvedAt !== task.approvedAt ||
       (task.schedule?.action !== 'remind' && deferScheduledDispatch(current, now))) return false
@@ -52,7 +52,7 @@ export function advanceDueRule(db: BoardDatabase, task: TaskRecord, rule: Schedu
 
 export function assertScheduleClaim(task: TaskRecord | undefined, claim: ScheduleClaim, now: number): void {
   if (!task || JSON.stringify(task.schedule) !== claim.rule || task.approvedAt !== claim.approvedAt ||
-      task.archivedAt !== undefined || task.phase === 'on_hold' || task.userMarks?.ignoredAt !== undefined ||
+      task.archivedAt !== undefined || task.phase === 'on_hold' || task.userMarks?.laterAt !== undefined || task.userMarks?.ignoredAt !== undefined ||
       (task.userMarks?.snoozedUntil ?? 0) > Math.max(now, claim.tick)) {
     throw new DomainError('schedule-changed', 'The scheduled launch was cancelled or rescheduled before admission.')
   }

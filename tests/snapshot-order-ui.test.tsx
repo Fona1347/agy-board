@@ -59,6 +59,60 @@ async function openBoard() {
 }
 
 describe('Board refresh ordering', () => {
+  it.each([true, false])('keeps a dropped focus row in place until the save resolves (success=%s)', async success => {
+    const tasks = ['short', 'wrapped'].map((id, i) => ({
+      ...base.tasks[0], id, title: id, phase: 'todo' as const, subPhase: 'ready' as const,
+      dueAt: Date.now() + (i + 1) * 60000, userMarks: undefined, archivedAt: undefined,
+    }))
+    const pending = delayedResponse()
+    const writes: unknown[] = []
+    let saved = false
+    vi.stubGlobal('EventSource', undefined)
+    vi.stubGlobal('fetch', async (url: RequestInfo | URL, init?: RequestInit) => {
+      if (String(url).includes('/api/tasks/reorder')) {
+        writes.push(JSON.parse(String(init?.body)))
+        return pending.wait
+      }
+      return json({ ...base, tasks, revision: saved ? 2 : 1, cardOrders: saved ? { focus: ['wrapped', 'short'] } : {} })
+    })
+    const measure = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains('focus-sortable')) {
+        return this.matches(':first-child') ? new DOMRect(0, 100, 720, 56) : new DOMRect(0, 156, 720, 80)
+      }
+      return new DOMRect(0, 0, 720, 600)
+    })
+    try {
+      localStorage.setItem('agy-board:viewMode', 'focus')
+      render(<App />)
+      const list = await screen.findByTestId('focus-today-list')
+      const order = () => Array.from(list.querySelectorAll('.focus-row-title'), el => el.textContent)
+      const grip = list.querySelector('.focus-drag-handle')!
+      const row = grip.closest<HTMLElement>('.focus-sortable')!
+      const pointer = (type: string, clientY: number) => fireEvent(grip, Object.assign(
+        new MouseEvent(type, { bubbles: true, clientX: 120, clientY, button: 0 }), { isPrimary: true, pointerId: 7 },
+      ))
+      expect(order()).toEqual(['short', 'wrapped'])
+      pointer('pointerdown', 118)
+      pointer('pointermove', 130)
+      pointer('pointermove', 174)
+      expect(row).toHaveClass('is-dragging')
+      expect(row.style.transform).toContain('translate')
+      expect(row.style.transform).not.toContain('scale')
+      pointer('pointerup', 174)
+      expect(order()).toEqual(['wrapped', 'short'])
+      expect(writes).toEqual([expect.objectContaining({ view: 'focus', orderedIds: ['wrapped', 'short'] })])
+      await act(async () => {
+        saved = success
+        pending.release(success ? json({ ok: true }) : json({ error: 'Could not save order' }, 503))
+        await pending.wait
+      })
+      expect(order()).toEqual(success ? ['wrapped', 'short'] : ['short', 'wrapped'])
+      if (!success) expect(screen.getByText(/Could not save order/)).toBeVisible()
+    } finally {
+      measure.mockRestore()
+    }
+  })
+
   it.each(['success', 'failure'])('ignores a late %s after a newer snapshot', async kind => {
     const { refresh, reply } = await openBoard()
     refresh(3)

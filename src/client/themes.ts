@@ -1,16 +1,24 @@
 /**
- * Antigravity 20-Mode Theme Engine (`Follow Host` + 7 Light + 12 Dark Presets)
+ * Antigravity Follow Host + paired light and dark board themes
  * + 3-Seed Customizer (`Background / Foreground / Accent`) + WCAG AA Guard
  * + 3-Layer Tonal Surface Derivation (`--s0` / `--s1` / `--s2`).
  *
- * Strictly aligned with `daily-info-panel/src/client/themes.ts` and `DESIGN.md`.
+ * Board-only themes are independent of the host's available preset list.
  */
 import type { HostThemeSnapshot } from '../core/types.ts'
 
 export type ThemePolarity = 'light' | 'dark'
 export type ContrastMode = 'default' | 'strong'
 
+type ExtraFamily = 'modern' | 'github' | 'ayu' | 'owl' | 'rosepine' | 'claude' | 'maple' | 'xcode'
+
 export type ThemePresetId =
+  | `${ExtraFamily}-${ThemePolarity}`
+  | 'dracula-light'
+  | 'monokai-light'
+  | 'nord-light'
+  | 'tokyo-day'
+  | 'vesper-light'
   | 'default-light'
   | 'legacy-light'
   | 'catppuccin-latte'
@@ -59,7 +67,7 @@ export interface ThemePreset {
   danger: string
 }
 
-export const LIGHT_PRESETS: readonly ThemePreset[] = [
+const originalLight: readonly ThemePreset[] = [
   {
     id: 'default-light',
     label: 'Default Light',
@@ -195,7 +203,7 @@ export const LIGHT_PRESETS: readonly ThemePreset[] = [
   },
 ]
 
-export const DARK_PRESETS: readonly ThemePreset[] = [
+const originalDark: readonly ThemePreset[] = [
   {
     id: 'default-dark',
     label: 'Default Dark',
@@ -258,7 +266,7 @@ export const DARK_PRESETS: readonly ThemePreset[] = [
     label: 'Dracula',
     shortLabel: 'Dracula',
     polarity: 'dark',
-    pairedId: 'catppuccin-latte',
+    pairedId: 'dracula-light',
     bg: '#282A36',
     card: '#323544',
     fg: '#F8F8F2',
@@ -315,7 +323,7 @@ export const DARK_PRESETS: readonly ThemePreset[] = [
     label: 'Monokai',
     shortLabel: 'Monokai',
     polarity: 'dark',
-    pairedId: 'default-light',
+    pairedId: 'monokai-light',
     bg: '#272822',
     card: '#32332C',
     fg: '#F8F8F2',
@@ -334,7 +342,7 @@ export const DARK_PRESETS: readonly ThemePreset[] = [
     label: 'Nord',
     shortLabel: 'Nord',
     polarity: 'dark',
-    pairedId: 'legacy-light',
+    pairedId: 'nord-light',
     bg: '#2E3440',
     card: '#3B4252',
     fg: '#ECEFF4',
@@ -372,7 +380,7 @@ export const DARK_PRESETS: readonly ThemePreset[] = [
     label: 'Tokyo Night',
     shortLabel: 'Tokyo Night',
     polarity: 'dark',
-    pairedId: 'legacy-light',
+    pairedId: 'tokyo-day',
     bg: '#1A1B26',
     card: '#24283B',
     fg: '#C0CAF5',
@@ -410,7 +418,7 @@ export const DARK_PRESETS: readonly ThemePreset[] = [
     label: 'Vesper',
     shortLabel: 'Vesper',
     polarity: 'dark',
-    pairedId: 'default-light',
+    pairedId: 'vesper-light',
     bg: '#101010',
     card: '#1A1A1A',
     fg: '#F2F2F2',
@@ -425,6 +433,60 @@ export const DARK_PRESETS: readonly ThemePreset[] = [
     danger: '#FF8A8A',
   },
 ]
+
+type PaletteSeeds = readonly [background: string, text: string, muted: string, accent: string]
+
+// New board-only variants reuse the semantic status colors and contrast checks for their polarity.
+// The host's own identifiers and existing user selections stay untouched.
+function seededPreset(
+  id: ThemePresetId, pairedId: ThemePresetId, shortLabel: string, polarity: ThemePolarity,
+  [bg, fg, mutedFg, primary]: PaletteSeeds,
+): ThemePreset {
+  const light = polarity === 'light'
+  const defaults = light ? originalLight[0] : originalDark[0]
+  return {
+    ...defaults, id, pairedId, shortLabel, label: shortLabel + (light ? ' Light' : ' Dark'), polarity,
+    bg, fg, mutedFg, primary, subtleFg: mutedFg,
+    card: rgbToHex(mixRgb(hexToRgb(bg)!, [255, 255, 255], light ? 0.67 : 0.05)),
+    primaryFg: ensureSolidCtaPair(hexToRgb(primary)!, defaults.primaryFg).fg,
+  }
+}
+
+const lightVariants = [
+  seededPreset('dracula-light', 'dracula', 'Dracula', 'light', ['#F8F6FF', '#302D43', '#665E7A', '#7842CA']),
+  seededPreset('monokai-light', 'monokai', 'Monokai', 'light', ['#FAF9EF', '#38382F', '#67655D', '#96670E']),
+  seededPreset('nord-light', 'nord', 'Nord', 'light', ['#ECEFF4', '#2E3440', '#4C566A', '#336684']),
+  seededPreset('tokyo-day', 'tokyo-night', 'Tokyo Night', 'light', ['#E1E2E7', '#343B58', '#4C5373', '#3760BF']),
+  seededPreset('vesper-light', 'vesper', 'Vesper', 'light', ['#FBF7F3', '#37302D', '#6A6058', '#B25A25']),
+]
+
+// Background, foreground, secondary text and accent based on the Modex palette families.
+const extraFamilies: ReadonlyArray<readonly [ExtraFamily, string, PaletteSeeds, PaletteSeeds]> = [
+  ['modern', 'Modern', ['#FFFFFF', '#3B3B3B', '#606060', '#005FB8'], ['#1F1F1F', '#CCCCCC', '#9D9D9D', '#0078D4']],
+  ['github', 'GitHub', ['#FFFFFF', '#1F2328', '#59636E', '#1F883D'], ['#0D1117', '#F0F6FC', '#9198A1', '#238636']],
+  ['ayu', 'Ayu', ['#FCFCFC', '#5C6166', '#686F76', '#FF9940'], ['#0B0E14', '#BFBDB6', '#929BAA', '#E6B450']],
+  ['owl', 'Owl', ['#FBFBFB', '#403F53', '#626279', '#4876D6'], ['#011627', '#D6DEEB', '#9EB2C3', '#82AAFF']],
+  ['rosepine', 'Rosé Pine', ['#FAF4ED', '#575279', '#797593', '#B4637A'], ['#191724', '#E0DEF4', '#908CAA', '#EBBCBA']],
+  ['claude', 'Claude', ['#FAFAF8', '#2A2A28', '#5C5C56', '#C2613A'], ['#1F1F1E', '#C3C1BA', '#B7B5A6', '#D87757']],
+  ['maple', 'Maple', ['#FFFFFE', '#475569', '#64748B', '#85987C'], ['#1E1E1F', '#CBD5E1', '#9CA3AF', '#8DBE74']],
+  ['xcode', 'Xcode', ['#FFFFFF', '#000000', '#505055', '#128CFF'], ['#232222', '#DCDCDC', '#BBBBBB', '#128CFF']],
+]
+
+const lights = [...originalLight, ...lightVariants]
+export const THEME_PAIRS = [
+  ...originalDark.map(dark => {
+    const light = lights.find(p => p.id === dark.pairedId)!
+    const name = dark.shortLabel.replace(/ Dark( Pro)?$/, '')
+    return { name, light, dark }
+  }),
+  ...extraFamilies.map(([key, name, light, dark]) => ({
+    name,
+    light: seededPreset(`${key}-light`, `${key}-dark`, name, 'light', light),
+    dark: seededPreset(`${key}-dark`, `${key}-light`, name, 'dark', dark),
+  })),
+] as const
+export const LIGHT_PRESETS: readonly ThemePreset[] = THEME_PAIRS.map(pair => pair.light)
+export const DARK_PRESETS: readonly ThemePreset[] = THEME_PAIRS.map(pair => pair.dark)
 
 export const ALL_PRESETS: readonly ThemePreset[] = [...LIGHT_PRESETS, ...DARK_PRESETS]
 export const PRESET_BY_ID: ReadonlyMap<ThemePresetId, ThemePreset> = new Map(ALL_PRESETS.map((p) => [p.id, p]))

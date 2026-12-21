@@ -64,7 +64,7 @@ export function cancelBatons(db: BoardDatabase, taskId: string, now: number, sub
 
 function eligible(task: TaskRecord, job: Baton, now: number): 'wait' | 'cancel' | 'launch' {
   if (task.archivedAt !== undefined || task.phase === 'closed' || task.approvedAt === undefined ||
-      task.userMarks?.ignoredAt !== undefined || task.taskKind === 'human') return 'cancel'
+      task.userMarks?.laterAt !== undefined || task.userMarks?.ignoredAt !== undefined || task.taskKind === 'human') return 'cancel'
   if ((task.userMarks?.snoozedUntil ?? 0) > now) return 'wait'
   if (task.runScope && (task.runScope.finishedAt !== undefined || (job.subgoalId && !task.runScope.subgoalIds.includes(job.subgoalId)))) return 'cancel'
   const parallelResume = job.kind === 'overflow' && task.runnerMode === 'parallel'

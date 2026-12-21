@@ -7,6 +7,7 @@ import {
   ALL_PRESETS,
   DARK_PRESETS,
   LIGHT_PRESETS,
+  THEME_PAIRS,
   computeThemeTokens,
   contrastRatio,
   flipThemeSelection,
@@ -101,7 +102,7 @@ describe('Wave 2: resolveTaskCta single primary CTA guardrail', () => {
     const humanTask = makeTask({ taskKind: 'human', phase: 'todo', subPhase: 'ready' })
     const humanCta = resolveTaskCta(humanTask)
     expect(humanCta.action).toBe('complete_human')
-    expect(humanCta.labelZh).toBe('我已完成此事')
+    expect(humanCta.labelZh).toBe('标记为已完成')
 
     const relayHumanTurn = makeTask({
       taskKind: 'relay',
@@ -128,11 +129,19 @@ describe('Wave 2: resolveTaskCta single primary CTA guardrail', () => {
   })
 })
 
-describe('Wave 2: 20-mode Antigravity theme engine & WCAG AA contrast guard', () => {
-  it('covers 7 Light + 12 Dark official presets and preserves exact Default Light & Default Dark colors', () => {
-    expect(LIGHT_PRESETS).toHaveLength(7)
-    expect(DARK_PRESETS).toHaveLength(12)
-    expect(ALL_PRESETS).toHaveLength(19)
+describe('Paired board themes and contrast guard', () => {
+  it('pairs every light and dark option in both directions without changing existing defaults', () => {
+    expect(THEME_PAIRS).toHaveLength(20)
+    expect(new Set(ALL_PRESETS.map(p => p.id)).size).toBe(40)
+    expect(new Set(THEME_PAIRS.map(pair => pair.name)).size).toBe(20)
+    for (const [i, { light, dark }] of THEME_PAIRS.entries()) {
+      expect(LIGHT_PRESETS[i]).toBe(light)
+      expect(DARK_PRESETS[i]).toBe(dark)
+      expect(light.polarity).toBe('light')
+      expect(dark.polarity).toBe('dark')
+      expect(flipThemeSelection(light.id, 'light')).toBe(dark.id)
+      expect(flipThemeSelection(dark.id, 'dark')).toBe(light.id)
+    }
 
     const defLight = LIGHT_PRESETS.find((p) => p.id === 'default-light')!
     expect(defLight.bg).toBe('#F9F9F7')
@@ -154,7 +163,9 @@ describe('Wave 2: 20-mode Antigravity theme engine & WCAG AA contrast guard', ()
     expect(defDarkTokens.paletteSummary.fg).toBe('#EDEBE6')
     expect(defDarkTokens.paletteSummary.primary).toBe('#E59846')
     expect(flipThemeSelection('default-dark', 'dark')).toBe('default-light')
-    expect(flipThemeSelection('tokyo-night', 'dark')).toBe('legacy-light')
+    expect(flipThemeSelection('tokyo-night', 'dark')).toBe('tokyo-day')
+    expect(flipThemeSelection('agy', 'dark', 'nord-light', 'tokyo-night')).toBe('nord-light')
+    expect(flipThemeSelection('agy', 'light', 'nord-light', 'tokyo-night')).toBe('tokyo-night')
   })
 
   it('keeps Follow Host (agy) semantic hues strictly independent from host brown/amber --link and --accent', () => {
@@ -195,7 +206,7 @@ describe('Wave 2: 20-mode Antigravity theme engine & WCAG AA contrast guard', ()
     expect(darkTokens.cssVars['--human']).not.toBe(darkTokens.cssVars['--board-primary'])
   })
 
-  it('guarantees >= 4.5:1 WCAG AA contrast across all 20 modes x Default/Strong', () => {
+  it('guarantees >= 4.5:1 WCAG AA contrast across the host and all preset pairs in Default/Strong', () => {
     const selections: ThemeSelection[] = ['agy', ...ALL_PRESETS.map((p) => p.id)]
     const hostPal = resolveHostPalette({
       hostThemeSnapshot: { mode: 'dark', lightPreset: 'default-light', darkPreset: 'default-dark' },

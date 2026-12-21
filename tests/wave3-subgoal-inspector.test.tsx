@@ -77,6 +77,34 @@ function buildRelayTask(): TaskRecord {
 }
 
 describe('Wave 3: Anti-misfire subgoal rows, StepInspector, inline add, bulk split & PopoverMenu', () => {
+  it('labels a manual gate as human confirmation in both the row and the editor, with no AI run button', async () => {
+    const task = buildRelayTask()
+    const step = task.subgoals[1]
+    Object.assign(step, {
+      assignee: 'agent', gateMode: 'manual', reminderTime: undefined,
+      title: '确认数据来源', stepPrompt: 'Keep this instruction for later',
+    })
+    const writes: string[] = []
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === 'POST') writes.push(String(input))
+      return Response.json({ task, events: [] })
+    }) as typeof fetch
+    render(<TaskDetailView task={task} locale="zh" workspaces={[]} recentConversations={[]}
+      sessionDefaultPermission="read-only" onClose={() => {}} onTaskUpdated={async () => {}} onToast={() => {}} />)
+    const drawer = await screen.findByTestId('task-detail-drawer')
+    expect(drawer.querySelector('[data-role="baton-badge"][data-sub-id="sg-2"]')).toHaveTextContent('人工确认')
+    expect(drawer.querySelector('.sg-turn-hint')).toHaveTextContent('当前 · 人工确认')
+    fireEvent.click(drawer.querySelector('[data-role="subgoal-body"][data-sub-id="sg-2"]')!)
+    const inspector = drawer.querySelector<HTMLElement>('[data-role="step-inspector"][data-sub-id="sg-2"]')!
+    expect(inspector).toHaveAttribute('data-inspector-kind', 'confirm')
+    expect(inspector.querySelector('[data-assignee-opt][aria-pressed=true]')).toHaveTextContent('人工确认')
+    expect(inspector.querySelector('[data-role="subgoal-dispatch-btn"]')).toBeNull()
+    const settings = inspector.querySelector<HTMLDetailsElement>('details.step-inspector-body')!
+    expect(settings.open).toBe(false)
+    expect(settings.querySelector('[data-role="step-prompt-input"]')).toHaveValue(step.stepPrompt)
+    expect(writes).toEqual([])
+  })
+
   it('separates left checkbox toggle from row-body StepInspector expansion and persists inline edits & reminders', async () => {
     const task = buildRelayTask()
     const calls: Array<{ url: string; body: Record<string, unknown> }> = []
@@ -143,6 +171,11 @@ describe('Wave 3: Anti-misfire subgoal rows, StepInspector, inline add, bulk spl
     // Zero '✕' close button in detail topbar; has `← 返回`
     expect(within(drawer).getByText('返回')).toBeInTheDocument()
 
+    expect(drawer.querySelector('[data-role="baton-badge"][data-sub-id="sg-1"]')).toHaveTextContent('AI 执行')
+    expect(drawer.querySelector('[data-role="baton-badge"][data-sub-id="sg-2"]')).toHaveTextContent('人工执行')
+    expect(drawer.querySelector('.sg-turn-hint')).toHaveTextContent('当前 · 人工执行')
+    expect(drawer.querySelector('[data-role="new-subgoal-assignee"]')).toHaveTextContent('AI 执行')
+    expect(drawer.textContent).not.toContain('我执行')
     // 1. Clicking row body expands StepInspector WITHOUT toggling done status!
     const sg2Body = drawer.querySelector('[data-role="subgoal-body"][data-sub-id="sg-2"]') as HTMLElement
     fireEvent.click(sg2Body)
@@ -151,6 +184,8 @@ describe('Wave 3: Anti-misfire subgoal rows, StepInspector, inline add, bulk spl
     const inspector = drawer.querySelector('[data-role="step-inspector"][data-sub-id="sg-2"]') as HTMLElement
     expect(inspector).toBeInTheDocument()
     expect(inspector).toHaveAttribute('data-inspector-kind', 'human')
+    expect(inspector.querySelector('[data-assignee-opt="human"]')).toHaveTextContent('人工执行')
+    expect(inspector.querySelector('[data-assignee-opt="agent"]')).toHaveTextContent('AI 执行')
 
     // 2. Clicking reminder preset 19:00 updates reminderTime
     fireEvent.click(inspector.querySelector('[data-reminder-preset="19:00"]')!)

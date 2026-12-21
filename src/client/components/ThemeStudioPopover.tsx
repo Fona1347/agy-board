@@ -1,14 +1,14 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { Check, RotateCcw, X } from 'lucide-react'
+import { Check, Moon, RotateCcw, Sun, X } from 'lucide-react'
 import {
-  DARK_PRESETS,
-  LIGHT_PRESETS,
+  PRESET_BY_ID,
+  THEME_PAIRS,
   type ContrastMode,
   type CustomThemeSeeds,
   type ResolvedPaletteSource,
   type ThemePolarity,
-  type ThemePresetId,
+  type ThemePreset,
   type ThemeSelection,
 } from '../themes.ts'
 import type { Locale } from '../i18n.ts'
@@ -61,7 +61,7 @@ export function ThemeStudioPopover({
   const [coords, setCoords] = useState<{ top: number; left: number; width: number }>({
     top: 52,
     left: 12,
-    width: 520,
+    width: 462,
   })
 
   const [bgDraft, setBgDraft] = useState(seedBg)
@@ -85,7 +85,7 @@ export function ThemeStudioPopover({
     const updatePosition = () => {
       const vw = window.innerWidth
       const vh = window.innerHeight
-      const desiredWidth = Math.min(540, Math.max(280, vw - 24))
+      const desiredWidth = Math.min(462, vw - 24)
       const rect = anchorEl?.getBoundingClientRect()
       const popH = popRef.current?.offsetHeight || 460
       let left = rect ? rect.right - desiredWidth : vw - desiredWidth - 12
@@ -103,17 +103,26 @@ export function ThemeStudioPopover({
     return () => window.removeEventListener('resize', updatePosition)
   }, [open, anchorEl])
 
+  useLayoutEffect(() => {
+    if (!open) return
+    const chosen = popRef.current?.querySelector<HTMLButtonElement>('[data-theme-option][aria-pressed=true]')
+    chosen?.focus({ preventScroll: true })
+    chosen?.scrollIntoView?.({ block: 'nearest' })
+  }, [open, selection])
+
   useEffect(() => {
     if (!open) return
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return
       if (e.key === 'Escape') {
         e.stopPropagation()
         onClose()
+        anchorEl?.focus({ preventScroll: true })
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [open, onClose])
+  }, [open, onClose, anchorEl])
 
   if (!open || typeof document === 'undefined') return null
 
@@ -121,50 +130,51 @@ export function ThemeStudioPopover({
   const hasCustom = Boolean(activeCustom && (activeCustom.bg || activeCustom.fg || activeCustom.accent))
   const isZh = locale === 'zh'
 
-  const renderPresetButton = (
-    id: ThemeSelection,
-    label: string,
-    title: string,
-    dots: [string, string, string],
-    badge?: string,
-  ) => {
-    const isSelected = selection === id
+  const navigatePair = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.nativeEvent.isComposing) return
+    const buttons = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>('[data-theme-option]'))
+    const current = buttons.indexOf(e.target as HTMLButtonElement)
+    if (current < 0) return
+    const column = current % 2
+    const targets: Record<string, number> = {
+      ArrowUp: current - 2, ArrowDown: current + 2, ArrowLeft: current - column, ArrowRight: current - column + 1,
+      Home: column, End: buttons.length - 2 + column,
+    }
+    if (!(e.key in targets)) return
+    e.preventDefault()
+    e.stopPropagation()
+    buttons[targets[e.key]]?.focus()
+  }
+
+  const choose = (id: ThemeSelection) => {
+    onSelectTheme(id)
+    onClose()
+    anchorEl?.focus({ preventScroll: true })
+  }
+
+  const renderTone = (preset: ThemePreset, name: string) => {
+    const { id, polarity, bg, fg, primary } = preset
+    const active = selection === id
+    const tone = polarity === 'light' ? (isZh ? '浅色' : 'Light') : (isZh ? '深色' : 'Dark')
     return (
       <button
         key={id}
         type="button"
         data-theme-option={id}
-        className={`theme-studio-item${isSelected ? ' is-selected' : ''}`}
-        title={`${title} (${dots[0]} / ${dots[1]} / ${dots[2]})`}
-        onClick={() => {
-          onSelectTheme(id)
-          onClose()
-        }}
+        className="theme-tone"
+        aria-label={name + ' · ' + tone}
+        aria-pressed={active}
+        title={preset.label + ' · ' + [bg, fg, primary].join(' / ')}
+        onClick={() => choose(id)}
       >
-        <span className="theme-studio-item-left">
-          <span className="swatch-pair" aria-hidden="true">
-            <span className="swatch-dot is-spaced" style={{ background: dots[0] }} />
-            <span className="swatch-dot is-spaced" style={{ background: dots[1] }} />
-            <span className="swatch-dot is-spaced" style={{ background: dots[2] }} />
-          </span>
-          <span className="theme-studio-item-name">{label}</span>
-        </span>
-        <span className="theme-studio-item-right">
-          {badge && <span className="pill">{badge}</span>}
-          {isSelected && <Check size={13} style={{ color: 'var(--primary-ink, var(--agy-primary))' }} />}
+        <span className="theme-sample" aria-hidden="true" style={{ backgroundColor: bg, color: fg }}>
+          <i style={{ backgroundColor: primary }} />
+          <span>Aa</span>
+          {active && <Check size={14} strokeWidth={2.5} />}
         </span>
       </button>
     )
   }
-
-  const hostBadge =
-    hostPalette.polarity === 'light'
-      ? isZh
-        ? '实时 Light'
-        : 'Live Light'
-      : isZh
-        ? '实时 Dark'
-        : 'Live Dark'
 
   const content = (
     <>
@@ -184,7 +194,7 @@ export function ThemeStudioPopover({
       >
         <div className="theme-studio-head">
           <span className="theme-studio-title">
-            {isZh ? 'Antigravity 主题配色工作台' : 'Antigravity Theme Studio'}
+            {isZh ? '主题配色' : 'Themes'}
           </span>
           <div className="theme-studio-head-actions">
             <div className="seg-track" role="group" aria-label={isZh ? '对比度模式' : 'Contrast mode'}>
@@ -195,7 +205,7 @@ export function ThemeStudioPopover({
                 data-testid="contrast-default-btn"
                 onClick={() => onChangeContrast('default')}
               >
-                Default
+                {isZh ? '标准' : 'Default'}
               </button>
               <button
                 type="button"
@@ -204,7 +214,7 @@ export function ThemeStudioPopover({
                 data-testid="contrast-strong-btn"
                 onClick={() => onChangeContrast('strong')}
               >
-                {isZh ? 'Strong 对比' : 'Strong'}
+                {isZh ? '高对比' : 'Strong'}
               </button>
             </div>
             <button
@@ -218,41 +228,45 @@ export function ThemeStudioPopover({
           </div>
         </div>
 
-        <div className="theme-studio-host-row">
-          {renderPresetButton(
-            'agy',
-            isZh ? '跟随 Antigravity 宿主' : 'Follow Antigravity Host',
-            isZh ? '跟随宿主实时配色' : 'Follow host live palette',
-            [hostPalette.bg, hostPalette.fg, hostPalette.primary],
-            hostBadge,
-          )}
-        </div>
-
-        <div className="theme-studio-columns">
-          <div className="theme-studio-col">
-            <div className="theme-studio-col-label">
-              {isZh ? `Light Theme · 内置浅色 (${LIGHT_PRESETS.length})` : `Light Theme (${LIGHT_PRESETS.length})`}
-            </div>
-            {LIGHT_PRESETS.map((p) =>
-              renderPresetButton(p.id, p.shortLabel, p.label, [p.bg, p.fg, p.primary]),
-            )}
+        <button
+          className="theme-follow"
+          type="button"
+          data-theme-option="agy"
+          aria-pressed={selection === 'agy'}
+          onClick={() => choose('agy')}
+        >
+          <span className="swatch-pair" aria-hidden="true">
+            <span className="swatch-dot is-spaced" style={{ background: hostPalette.bg }} />
+            <span className="swatch-dot is-spaced" style={{ background: hostPalette.fg }} />
+            <span className="swatch-dot is-spaced" style={{ background: hostPalette.primary }} />
+          </span>
+          <span>{isZh ? '跟随 Antigravity' : 'Follow Antigravity'}</span>
+          <span className="theme-follow-tone">
+            {hostPalette.polarity === 'light' ? (isZh ? '当前浅色' : 'Light') : (isZh ? '当前深色' : 'Dark')}
+          </span>
+          {selection === 'agy' && <Check size={14} />}
+        </button>
+        <div className="theme-pair-list" onKeyDown={navigatePair}>
+          <div className="theme-pair-row theme-pair-head">
+            <span>{isZh ? '主题' : 'Theme'} · {THEME_PAIRS.length}</span>
+            <span><Sun size={13} />{isZh ? '浅色' : 'Light'}</span>
+            <span><Moon size={13} />{isZh ? '深色' : 'Dark'}</span>
           </div>
-          <div className="theme-studio-col">
-            <div className="theme-studio-col-label">
-              {isZh ? `Dark Theme · 内置深色 (${DARK_PRESETS.length})` : `Dark Theme (${DARK_PRESETS.length})`}
+          {THEME_PAIRS.map(({ name, light, dark }) => (
+            <div key={light.id} className="theme-pair-row" role="group" aria-label={name}>
+              <span className="theme-pair-name">{name}</span>
+              {renderTone(light, name)}
+              {renderTone(dark, name)}
             </div>
-            {DARK_PRESETS.map((p) =>
-              renderPresetButton(p.id, p.shortLabel, p.label, [p.bg, p.fg, p.primary]),
-            )}
-          </div>
+          ))}
         </div>
 
         <div className="theme-studio-seeds">
           <div className="theme-studio-seeds-head">
             <span>
               {isZh
-                ? '当前生效三色种子（可点选或输入 HEX 微调 Background / Foreground / Accent）'
-                : 'Active 3-Seed Palette (Background / Foreground / Accent)'}
+                ? (activePolarity === 'light' ? '微调浅色主题' : '微调深色主题')
+                : (activePolarity === 'light' ? 'Customize light themes' : 'Customize dark themes')}
             </span>
             {hasCustom && (
               <button
@@ -267,9 +281,9 @@ export function ThemeStudioPopover({
             )}
           </div>
 
-          <div className="theme-studio-seed-grid">
+          <div className="theme-studio-seed-grid" lang={locale}>
             <label className="theme-seed-card">
-              <span className="theme-seed-label">Background</span>
+              <span className="theme-seed-label">{isZh ? '背景' : 'Background'}</span>
               <span className="theme-seed-controls">
                 <input
                   type="color"
@@ -298,7 +312,7 @@ export function ThemeStudioPopover({
             </label>
 
             <label className="theme-seed-card">
-              <span className="theme-seed-label">Foreground</span>
+              <span className="theme-seed-label">{isZh ? '文字' : 'Foreground'}</span>
               <span className="theme-seed-controls">
                 <input
                   type="color"
@@ -327,7 +341,7 @@ export function ThemeStudioPopover({
             </label>
 
             <label className="theme-seed-card">
-              <span className="theme-seed-label">Accent</span>
+              <span className="theme-seed-label">{isZh ? '强调色' : 'Accent'}</span>
               <span className="theme-seed-controls">
                 <input
                   type="color"
@@ -367,7 +381,5 @@ export function getPresetBadgeLabel(selection: ThemeSelection, hostPalette: Reso
   if (selection === 'agy') {
     return locale === 'zh' ? '跟随 AGY' : 'Follow AGY'
   }
-  const all = [...LIGHT_PRESETS, ...DARK_PRESETS]
-  const found = all.find((p) => p.id === (selection as ThemePresetId))
-  return found?.shortLabel ?? hostPalette.label
+  return PRESET_BY_ID.get(selection)?.shortLabel ?? hostPalette.label
 }

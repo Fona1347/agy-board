@@ -1,4 +1,4 @@
-import type { TaskPriority, TaskRecord } from '../core/types.ts'
+import { hasPlannedTime, type TaskPriority, type TaskRecord } from '../core/types.ts'
 import type { Locale } from './i18n.ts'
 import { sortTasksByDeadline } from './utils.ts'
 
@@ -54,7 +54,7 @@ export function isTaskSnoozed(task: TaskRecord, now: number): boolean {
 }
 
 export function isFocusTodayTodo(task: TaskRecord, now: number): boolean {
-  if (task.phase !== 'todo') return false
+  if (task.phase !== 'todo' || task.userMarks?.laterAt !== undefined) return false
   if (task.userMarks?.pinnedAt) return true
   if (task.priority === 'urgent') return true
   if (task.dueAt !== undefined && task.dueAt <= now + FORTY_EIGHT_HOURS_MS) return true
@@ -137,12 +137,35 @@ export function partitionFocusTasks(tasks: readonly TaskRecord[], now: number): 
   }
 }
 
+export function nextAttentionAt(task: TaskRecord, now: number): number | undefined {
+  if (isTaskSnoozed(task, now)) return task.userMarks!.snoozedUntil
+  const times = [task.dueAt, task.reminderAt, task.schedule?.snoozedReminderAt,
+    task.schedule?.enabled ? task.schedule.nextRunAt ?? task.schedule.at : undefined]
+    .filter((at): at is number => at !== undefined)
+  return times.length ? Math.min(...times) : undefined
+}
+
+export function splitQuietPool(tasks: readonly TaskRecord[], now: number) {
+  const queue: TaskRecord[] = []
+  const dated: TaskRecord[] = []
+  const later: TaskRecord[] = []
+  for (const task of tasks) {
+    if (hasPlannedTime(task, now)) dated.push(task)
+    else if (task.userMarks?.laterAt !== undefined) later.push(task)
+    else queue.push(task)
+  }
+  dated.sort((a, b) => (nextAttentionAt(a, now) ?? Infinity) - (nextAttentionAt(b, now) ?? Infinity))
+  later.sort((a, b) => b.userMarks!.laterAt! - a.userMarks!.laterAt!)
+  return { queue, dated, later }
+}
+
 export interface KanbanFiltered {
   needsYou: TaskRecord[]
   active: TaskRecord[]
   onHold: TaskRecord[]
   readyTodos: TaskRecord[]
   recentClosed: TaskRecord[]
+  laterCount: number
   backlogCount: number
   scheduledFutureCount: number
   olderClosedCount: number
@@ -156,6 +179,7 @@ export function filterKanbanTasks(tasks: readonly TaskRecord[], now: number): Ka
   const onHold: TaskRecord[] = []
   const readyTodos: TaskRecord[] = []
   const recentClosed: TaskRecord[] = []
+  let laterCount = 0
   let backlogCount = 0
   let scheduledFutureCount = 0
   let olderClosedCount = 0
@@ -170,6 +194,10 @@ export function filterKanbanTasks(tasks: readonly TaskRecord[], now: number): Ka
     } else if (task.phase === 'on_hold') {
       onHold.push(task)
     } else if (task.phase === 'todo') {
+      if (task.userMarks?.laterAt !== undefined) {
+        laterCount += 1
+        continue
+      }
       if (task.subPhase === 'backlog') {
         backlogCount += 1
         continue
@@ -200,6 +228,7 @@ export function filterKanbanTasks(tasks: readonly TaskRecord[], now: number): Ka
     readyTodos: sortTasksByDeadline(readyTodos),
     recentClosed: [...recentClosed].sort((a, b) => (b.completedAt ?? b.updatedAt) - (a.completedAt ?? a.updatedAt)),
     backlogCount,
+    laterCount,
     scheduledFutureCount,
     olderClosedCount,
   }
@@ -271,9 +300,10 @@ export function classifyScheduleBucket(task: TaskRecord): ScheduleBucketKey {
   return 'unscheduled'
 }
 
-export type StatusBucketKey = 'needs_you' | 'active' | 'on_hold' | 'todo_idea' | 'todo_draft' | 'todo_ready' | 'todo_backlog' | 'closed'
+export type StatusBucketKey = 'needs_you' | 'active' | 'on_hold' | 'todo_idea' | 'todo_draft' | 'todo_ready' | 'todo_backlog' | 'later' | 'closed'
 
 export function classifyStatusBucket(task: TaskRecord): StatusBucketKey {
+  if (task.phase === 'todo' && task.userMarks?.laterAt !== undefined) return 'later'
   if (task.phase === 'todo') {
     if (task.subPhase === 'idea') return 'todo_idea'
     if (task.subPhase === 'draft') return 'todo_draft'

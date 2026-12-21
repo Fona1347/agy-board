@@ -1,16 +1,18 @@
-import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import {
+  startTransition, useEffect, useId, useLayoutEffect, useOptimistic, useRef, useState, type CSSProperties, type ReactNode,
+} from 'react'
 import {
   DndContext,
-  PointerSensor,
-  closestCenter,
+  KeyboardSensor,
   useSensor,
   useSensors,
   type DragEndEvent,
 } from '@dnd-kit/core'
-import { SortableContext, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable'
+import { SortableContext, sortableKeyboardCoordinates, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import {
   Bot,
+  CalendarDays,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -21,9 +23,15 @@ import {
   Columns2,
   ExternalLink,
   GripVertical,
+  Inbox,
+  MoonStar,
   ShieldAlert,
   Star,
+  Target,
+  RotateCcw,
 } from 'lucide-react'
+import { applyCardOrder, mergeCardOrder } from '../../core/card-order.ts'
+import { CardPointerSensor, focusDragBounds, focusRowCollision, useCardDrop } from '../card-drop.ts'
 import { researchNeedsCheck } from '../../core/subgoals.ts'
 import { requiresPermissionConfirmation } from '../../core/handover.ts'
 import {
@@ -50,12 +58,16 @@ import {
   formatSnoozeUntilTag,
   isTaskSnoozed,
   partitionFocusTasks,
+  nextAttentionAt,
+  splitQuietPool,
   type SnoozePreset,
 } from '../viewFilters.ts'
+import { CardTools, ReturnToQueue, useCardRows } from './CardOrganizer.tsx'
 import { StatusGlyph } from './StatusGlyph.tsx'
 import { resolveNeedsYouBadgeClass, resolveTaskTintClass } from './TaskCard.tsx'
 
 interface FocusViewProps {
+  searching?: boolean
   tasks: TaskRecord[]
   locale: Locale
   sessionDefaultPermission: TaskPermission
@@ -74,7 +86,8 @@ interface FocusViewProps {
   onApproveAndClose: (taskId: string) => void
   onApproveDraft?: (task: TaskRecord) => void
   onAcceptScheduleCycle?: (taskId: string) => void
-  onReorderTodo?: (orderedIds: string[]) => void
+  manualOrder?: string[]
+  onReorderTodo?: (orderedIds: string[], reset?: boolean) => void | Promise<void>
 }
 
 function resolveTimelineNodeTone(
@@ -98,23 +111,51 @@ function resolveTimelineNodeTone(
 
 function SortableFocusTodoRow({
   id,
+  locale,
   disabled,
   children,
 }: {
   id: string
+  locale: Locale
   disabled: boolean
   children: (dragHandle: ReactNode) => ReactNode
 }) {
-  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id, disabled })
+  const { attributes, listeners, node, rect, setNodeRef, setActivatorNodeRef, transform, transition, isDragging } = useSortable({
+    id, disabled, transition: { duration: 150, easing: 'cubic-bezier(.2,.75,.3,1)' },
+  })
+  // Changing places with a taller row can leave a small gap between the grip
+  // and the final slot. Settle from the last visible position before paint.
+  const lastTop = useRef<number | null>(null)
+  const offset = transform?.y
+  useLayoutEffect(() => {
+    if (isDragging) {
+      lastTop.current = rect.current && offset != null ? rect.current.top + offset : null
+      return
+    }
+    const from = lastTop.current
+    lastTop.current = null
+    const el = node.current
+    if (from == null || !el?.animate || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return
+    const delta = from - el.getBoundingClientRect().top
+    if (Math.abs(delta) < 1) return
+    const landing = el.animate(
+      { transform: [`translateY(${delta}px)`, 'translateY(0)'], zIndex: [3, 3], backgroundColor: ['var(--s2)', 'var(--s2)'] },
+      { duration: 135, easing: 'cubic-bezier(.2,.75,.3,1)' },
+    )
+    return () => landing.cancel()
+  }, [isDragging, node, rect, offset])
+
   const style: CSSProperties = {
-    transform: CSS.Transform.toString(transform),
+    // The active row includes the date rail. Never stretch it to match its neighbor.
+    transform: CSS.Translate.toString(transform),
     transition,
-    opacity: isDragging ? 0.65 : undefined,
   }
   const handle = !disabled ? (
     <span
       className="focus-drag-handle"
-      title="Drag to reorder"
+      ref={setActivatorNodeRef}
+      title={tr(locale, 'reorderFocus')}
+      aria-label={tr(locale, 'reorderFocus')}
       onClick={(e) => e.stopPropagation()}
       {...attributes}
       {...listeners}
@@ -124,13 +165,14 @@ function SortableFocusTodoRow({
   ) : null
 
   return (
-    <div ref={setNodeRef} style={style}>
+    <div ref={setNodeRef} className={isDragging ? 'focus-sortable is-dragging' : 'focus-sortable'} style={style}>
       {children(handle)}
     </div>
   )
 }
 
 export function FocusView({
+  searching,
   tasks,
   locale,
   sessionDefaultPermission,
@@ -149,6 +191,7 @@ export function FocusView({
   onApproveAndClose,
   onApproveDraft,
   onAcceptScheduleCycle,
+  manualOrder,
   onReorderTodo,
 }: FocusViewProps) {
   const containerRef = useRef<HTMLDivElement>(null)
@@ -157,7 +200,10 @@ export function FocusView({
   const [openActive, setOpenActive] = useState(true)
   const [openTodo, setOpenTodo] = useState(true)
   const [openClosed, setOpenClosed] = useState(false)
-  const [openQuietPool, setOpenQuietPool] = useState(false)
+  const row = useCardRows()
+  const poolId = useId()
+  const [poolOpen, setPoolOpen] = useState<Partial<Record<'queue' | 'dated' | 'later', boolean>>>({})
+  useEffect(() => setPoolOpen({}), [searching])
   const [openIgnored, setOpenIgnored] = useState(false)
   const [snoozeMenuTaskId, setSnoozeMenuTaskId] = useState<string | null>(null)
 
@@ -176,7 +222,11 @@ export function FocusView({
   }, [])
 
   const showTimeline = focusWidth === 0 || focusWidth >= 580
-  const todoSensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 6 } }))
+  const { captureRelease, reorder } = useCardDrop()
+  const todoSensors = useSensors(
+    useSensor(CardPointerSensor, { activationConstraint: { distance: 6 } }),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
+  )
 
   useEffect(() => {
     if (!snoozeMenuTaskId) return
@@ -192,9 +242,18 @@ export function FocusView({
     }
   }, [snoozeMenuTaskId])
 
-  const { needsYou, inProgress, todayTodos, todayClosed, quietPool, ignored } = partitionFocusTasks(tasks, now)
+  const { needsYou, inProgress, todayTodos: automatic, todayClosed, quietPool, ignored } = partitionFocusTasks(tasks, now)
+  // Keep the dropped order on screen while the server saves it and refreshes the snapshot.
+  const [displayOrder, previewOrder] = useOptimistic(manualOrder, (prior, ids: string[]) =>
+    mergeCardOrder(prior ?? [], ids))
+  const todayTodos = applyCardOrder(automatic, displayOrder)
   const primaryEmpty = needsYou.length === 0 && inProgress.length === 0 && todayTodos.length === 0
-  const effectivePoolOpen = openQuietPool || (primaryEmpty && quietPool.length > 0)
+  const pools = splitQuietPool(quietPool, now)
+  const sections = [
+    { key: 'queue', icon: Inbox, title: tr(locale, 'quietPoolTitle'), hint: tr(locale, 'quietPoolHint') },
+    { key: 'dated', icon: CalendarDays, title: tr(locale, 'datedPool'), hint: tr(locale, 'datedPoolHint') },
+    { key: 'later', icon: MoonStar, title: tr(locale, 'laterPool'), hint: tr(locale, 'laterPoolHint') },
+  ] as const
 
   const applySnooze = (taskId: string, preset: SnoozePreset) => {
     setSnoozeMenuTaskId(null)
@@ -298,6 +357,7 @@ export function FocusView({
         <div
           className={`${isElevatedCard ? `focus-row-card${tintClass ? ` ${tintClass}` : ''}` : 'focus-row-plain is-scheduled'}${isCurrentChat ? ' is-current-session' : ''}`}
           onClick={() => onOpenTask(task.id)}
+          {...row(task)}
           data-testid={`task-card-${task.id}`}
         >
           <div className="focus-row-main">
@@ -499,6 +559,7 @@ export function FocusView({
               >
                 <Star size={12} fill={isPinned ? 'currentColor' : 'none'} />
               </button>
+              <CardTools task={task} />
             </div>
           </div>
 
@@ -596,21 +657,19 @@ export function FocusView({
 
   const handleTodoDragEnd = (event: DragEndEvent) => {
     if (!onReorderTodo) return
-    const { active, over } = event
-    if (!over || active.id === over.id) return
-    const oldIdx = todayTodos.findIndex((t) => t.id === String(active.id))
-    const newIdx = todayTodos.findIndex((t) => t.id === String(over.id))
-    if (oldIdx < 0 || newIdx < 0) return
-    const next = [...todayTodos]
-    const [moved] = next.splice(oldIdx, 1)
-    next.splice(newIdx, 0, moved)
-    onReorderTodo(next.map((t) => t.id))
+    const next = reorder(todayTodos, event)
+    if (!next) return
+    startTransition(async () => {
+      previewOrder(next)
+      await onReorderTodo(next)
+    })
   }
 
   return (
     <div
       ref={containerRef}
       className="focus-container"
+      onPointerUpCapture={captureRelease}
       data-focus-timeline={showTimeline ? 'visible' : 'hidden'}
       data-testid="focus-view"
     >
@@ -656,20 +715,30 @@ export function FocusView({
 
       {/* Zone 3: Today's Focus (48h DDL / Urgent / Pinned / Today Schedule) */}
       <section className="focus-group focus-zone is-schedule">
-        <button
-          type="button"
-          className="focus-group-toggle is-zone-title"
-          onClick={() => setOpenTodo((v) => !v)}
-        >
-          {openTodo ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-          <span>{tr(locale, 'todayFocus')}</span>
-          <span className="kanban-count-pill tabular-nums">{todayTodos.length}</span>
-        </button>
+        <div className="focus-today-heading">
+          <button
+            type="button"
+            className="focus-group-toggle is-zone-title"
+            aria-expanded={openTodo}
+            onClick={() => setOpenTodo((v) => !v)}
+          >
+            <Target size={18} aria-hidden="true" />
+            <span>{tr(locale, 'todayFocus')}</span>
+            <span className="kanban-count-pill tabular-nums">{todayTodos.length}</span>
+            {openTodo ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+          </button>
+          {onReorderTodo && todayTodos.some(t => manualOrder?.includes(t.id)) && (
+            <button type="button" className="order-reset" title={tr(locale, 'resetManualOrder')}
+              onClick={() => onReorderTodo(todayTodos.map(t => t.id), true)}>
+              <RotateCcw size={13} aria-hidden="true" /> {tr(locale, 'resetManualOrder')}
+            </button>
+          )}
+        </div>
         {openTodo && (
           todayTodos.length === 0 ? (
             <div className="empty-hint">{tr(locale, 'emptyNone')}</div>
           ) : (
-            <DndContext sensors={todoSensors} collisionDetection={closestCenter} onDragEnd={handleTodoDragEnd}>
+            <DndContext sensors={todoSensors} modifiers={focusDragBounds} collisionDetection={focusRowCollision} onDragEnd={handleTodoDragEnd}>
               <SortableContext items={todayTodos.map((t) => t.id)} strategy={verticalListSortingStrategy}>
                 {showTimeline ? (
                   <div className="focus-timeline-list is-today-paper" data-testid="focus-today-list">
@@ -677,7 +746,7 @@ export function FocusView({
                       <SortableFocusTodoRow
                         key={t.id}
                         id={t.id}
-                        disabled={!onReorderTodo || todayTodos.length < 2}
+                        locale={locale} disabled={!onReorderTodo || todayTodos.length < 2}
                       >
                         {(dragHandle) => renderTimelineRow(t, false, dragHandle)}
                       </SortableFocusTodoRow>
@@ -690,7 +759,7 @@ export function FocusView({
                         <SortableFocusTodoRow
                           key={t.id}
                           id={t.id}
-                          disabled={!onReorderTodo || todayTodos.length < 2}
+                          locale={locale} disabled={!onReorderTodo || todayTodos.length < 2}
                         >
                           {(dragHandle) => renderTimelineRow(t, false, dragHandle)}
                         </SortableFocusTodoRow>
@@ -726,6 +795,7 @@ export function FocusView({
                     className="focus-row-plain"
                     style={{ paddingLeft: 18 }}
                     onClick={() => onOpenTask(task.id)}
+                    {...row(task)}
                     data-testid={`task-card-${task.id}`}
                   >
                     <div className="focus-row-main">
@@ -757,6 +827,7 @@ export function FocusView({
                         </div>
                       </div>
                       <div className="focus-row-aside">
+                        <CardTools task={task} />
                         <button
                           type="button"
                           className="focus-ignore-btn"
@@ -777,114 +848,136 @@ export function FocusView({
         </section>
       )}
 
-      {/* Bottom Quiet Pool Drawer (Later / Backlog / Undated / Snoozed) */}
       {quietPool.length > 0 && (
         <div className="quiet-pool-box" data-testid="quiet-pool-box">
-          <button
-            type="button"
-            className="ignored-box-head"
-            onClick={() => setOpenQuietPool((v) => !v)}
-          >
-            <span className="row-wrap">
-              {effectivePoolOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-              <span>
-                {tr(locale, 'quietPoolTitle')} <span className="tabular-nums">{quietPool.length}</span>{' '}
-                {tr(locale, 'ignoredUnit')}
-              </span>
-            </span>
-          </button>
-          {effectivePoolOpen && (
-            <div className="quiet-pool-body">
-              {primaryEmpty && (
-                <div className="quiet-pool-empty-hint">{tr(locale, 'quietPoolEmptyHint')}</div>
-              )}
-              {quietPool.map((task) => {
-                const snoozed = isTaskSnoozed(task, now)
-                const wsBadge = formatWorkspaceBadge(task, '')
-                const tick = task.dueAt !== undefined ? formatTimelineTick(task.dueAt, now, locale) : null
-                const createdStamp = formatCreatedStamp(task.createdAt, now, locale)
-                return (
-                  <div
-                    key={task.id}
-                    className="quiet-pool-row"
-                    onClick={() => onOpenTask(task.id)}
-                    data-testid={`quiet-pool-row-${task.id}`}
+          {sections.map(({ key, icon: Icon, title, hint }) => {
+            const items = pools[key]
+            if (!items.length) return null
+            const labelId = `${poolId}-${key}`
+            const open = poolOpen[key] ?? (!!searching || (key !== 'later' && primaryEmpty) ||
+              (key === 'dated' && items.some(t => !isTaskSnoozed(t, now))))
+            return (
+              <section
+                key={key}
+                className="pool-section"
+                data-pool={key}
+                data-testid={`pool-${key}`}
+                aria-labelledby={labelId}
+              >
+                <h2 className="pool-heading">
+                  <button
+                    type="button"
+                    className="pool-head"
+                    aria-expanded={open}
+                    onClick={() => setPoolOpen(current => ({ ...current, [key]: !open }))}
                   >
-                    <div className="quiet-pool-row-main">
-                      <StatusGlyph phase={task.phase} subPhase={task.subPhase} size={13} />
-                      <span className="quiet-pool-row-title" title={task.title}>
-                        {task.title}
-                      </span>
-                      {task.phase === 'todo' && task.subPhase === 'idea' && <span className="badge">💡</span>}
-                      {task.phase === 'todo' && task.subPhase === 'draft' && (
-                        <span className="badge badge-warn quiet-pool-draft-pill">{tr(locale, 'draftBadge')}</span>
-                      )}
-                    </div>
-                    <div className="quiet-pool-meta">
-                      {wsBadge.label && (
-                        <span className="quiet-pool-ws" title={task.workspacePath || wsBadge.label}>
-                          {wsBadge.label}
-                        </span>
-                      )}
-                      {snoozed && task.userMarks?.snoozedUntil ? (
-                        <span className="quiet-pool-time is-snoozed tabular-nums">
-                          {formatSnoozeUntilTag(task.userMarks.snoozedUntil, locale)}
-                        </span>
-                      ) : tick ? (
-                        <span
-                          className={`quiet-pool-time tabular-nums${tick.tone === 'overdue' ? ' is-overdue' : ''}`}
+                    <Icon size={16} aria-hidden="true" />
+                    <span id={labelId}>{title}</span>
+                    <span className="pool-count tabular-nums">{items.length}</span>
+                    <span className="pool-head-hint">{hint}</span>
+                    {open ? <ChevronDown size={15} aria-hidden="true" /> : <ChevronRight size={15} aria-hidden="true" />}
+                  </button>
+                </h2>
+                {open && (
+                  <div className="quiet-pool-body">
+                    {key === 'queue' && primaryEmpty && !searching && (
+                      <div className="quiet-pool-empty-hint">{tr(locale, 'quietPoolEmptyHint')}</div>
+                    )}
+                    {items.map((task) => {
+                      const snoozed = isTaskSnoozed(task, now)
+                      const wsBadge = formatWorkspaceBadge(task, '')
+                      const at = nextAttentionAt(task, now)
+                      const tick = at !== undefined ? formatTimelineTick(at, now, locale) : null
+                      const createdStamp = formatCreatedStamp(task.createdAt, now, locale)
+                      return (
+                        <div
+                          key={task.id}
+                          className="quiet-pool-row"
+                          {...row(task)}
+                          onClick={() => onOpenTask(task.id)}
+                          data-testid={`quiet-pool-row-${task.id}`}
                         >
-                          {tick.primary}
-                          {tick.secondary ? ` ${tick.secondary}` : ''}
-                        </span>
-                      ) : (
-                        <span
-                          className="quiet-pool-time tabular-nums"
-                          title={createdStamp.full}
-                          data-testid={`created-stamp-${task.id}`}
-                        >
-                          {createdStamp.label}
-                        </span>
-                      )}
-                    </div>
-                    <div className="quiet-pool-actions" onClick={(e) => e.stopPropagation()}>
-                      {task.phase === 'todo' && task.subPhase === 'draft' && onApproveDraft && (
-                        <button
-                          type="button"
-                          className="quiet-pool-action-btn is-approve"
-                          data-testid={`quiet-approve-draft-${task.id}`}
-                          title={`${tr(locale, 'approveDraft')} (A)`}
-                          onClick={() => onApproveDraft(task)}
-                        >
-                          <Check size={11} />
-                          <span>{locale === 'zh' ? '通过' : 'Approve'}</span>
-                        </button>
-                      )}
-                      {snoozed ? (
-                        <button
-                          type="button"
-                          className="quiet-pool-action-btn is-primary-slot"
-                          onClick={() => onSnoozeTask(task.id, null)}
-                        >
-                          {tr(locale, 'unsnooze')}
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          className="quiet-pool-action-btn is-primary-slot"
-                          title={tr(locale, 'pinToFocus')}
-                          onClick={() => onTogglePin(task.id, true)}
-                        >
-                          <Star size={11} />
-                          <span>{locale === 'zh' ? '置顶' : 'Pin'}</span>
-                        </button>
-                      )}
-                    </div>
+                          <div className="quiet-pool-row-main">
+                            <StatusGlyph phase={task.phase} subPhase={task.subPhase} size={13} />
+                            <span className="quiet-pool-row-title" title={task.title}>
+                              {task.title}
+                            </span>
+                            {task.phase === 'todo' && task.subPhase === 'idea' && <span className="badge">💡</span>}
+                            {task.phase === 'todo' && task.subPhase === 'draft' && (
+                              <span className="badge badge-warn quiet-pool-draft-pill">{tr(locale, 'draftBadge')}</span>
+                            )}
+                          </div>
+                          <div className={`quiet-pool-meta${at !== undefined ? ' has-time' : ''}`}>
+                            {wsBadge.label && (
+                              <span className="quiet-pool-ws" title={task.workspacePath || wsBadge.label}>
+                                {wsBadge.label}
+                              </span>
+                            )}
+                            {snoozed && task.userMarks?.snoozedUntil ? (
+                              <span className="quiet-pool-time is-snoozed tabular-nums">
+                                {formatSnoozeUntilTag(task.userMarks.snoozedUntil, locale)}
+                              </span>
+                            ) : tick ? (
+                              <span
+                                className={`quiet-pool-time tabular-nums${tick.tone === 'overdue' ? ' is-overdue' : ''}`}
+                              >
+                                {tick.primary}
+                                {tick.secondary ? ` ${tick.secondary}` : ''}
+                              </span>
+                            ) : (
+                              <span
+                                className="quiet-pool-time tabular-nums"
+                                title={createdStamp.full}
+                                data-testid={`created-stamp-${task.id}`}
+                              >
+                                {createdStamp.label}
+                              </span>
+                            )}
+                          </div>
+                          <div className="quiet-pool-actions" onClick={(e) => e.stopPropagation()}>
+                            {task.phase === 'todo' && task.subPhase === 'draft' && key !== 'later' && onApproveDraft && (
+                              <button
+                                type="button"
+                                className="quiet-pool-action-btn is-approve"
+                                aria-label={tr(locale, 'approveDraft')}
+                                data-testid={`quiet-approve-draft-${task.id}`}
+                                title={`${tr(locale, 'approveDraft')} (A)`}
+                                onClick={() => onApproveDraft(task)}
+                              >
+                                <Check size={11} />
+                                <span>{locale === 'zh' ? '通过' : 'Approve'}</span>
+                              </button>
+                            )}
+                            {key === 'later' ? <ReturnToQueue task={task} /> : snoozed ? (
+                              <button
+                                type="button"
+                                className="quiet-pool-action-btn is-primary-slot"
+                                onClick={() => onSnoozeTask(task.id, null)}
+                              >
+                                {tr(locale, 'unsnooze')}
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                className="quiet-pool-action-btn is-primary-slot pool-pin"
+                                title={tr(locale, 'pinToFocus')}
+                                aria-label={tr(locale, 'pinToFocus')}
+                                onClick={() => onTogglePin(task.id, true)}
+                              >
+                                <Star size={11} />
+                                <span>{locale === 'zh' ? '置顶' : 'Pin'}</span>
+                              </button>
+                            )}
+                            <CardTools task={task} />
+                          </div>
+                        </div>
+                      )
+                    })}
                   </div>
-                )
-              })}
-            </div>
-          )}
+                )}
+              </section>
+            )
+          })}
         </div>
       )}
 
@@ -903,7 +996,10 @@ export function FocusView({
           </button>
           {openIgnored &&
             ignored.map((task) => (
-              <div key={task.id} className="ignored-row">
+              <div key={task.id} className="ignored-row" {...row(task)} onClick={(e) => {
+                if (e.target === e.currentTarget) onOpenTask(task.id)
+              }}>
+                <CardTools task={task} />
                 <span
                   style={{
                     cursor: 'pointer',
