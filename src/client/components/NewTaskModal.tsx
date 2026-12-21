@@ -7,6 +7,7 @@ import {
   CURATED_BOARD_TAGS,
   type DiscoveredConversation,
   type HumanSubKind,
+  type RunnerMode,
   type TaskKind,
   type TaskPermission,
   type TaskPriority,
@@ -15,6 +16,7 @@ import {
   type WriteGateMode,
 } from '../../core/types.ts'
 import { isPathEqualOrInside, matchWorkspaceForPath, pathComparisonKey } from '../../core/workspace.ts'
+import { RunnerSelect } from './RunnerControls.tsx'
 import type { ScheduleMutationPatch } from '../api.ts'
 import { formatPriorityLabel, tr, type Locale } from '../i18n.ts'
 import {
@@ -31,6 +33,8 @@ export interface NewTaskPayload {
   prompt?: string
   priority: TaskPriority
   taskKind?: TaskKind
+  subPhase?: 'idea'
+  runnerMode?: RunnerMode
   humanSubKind?: HumanSubKind
   timeSlot?: string
   trackName?: string
@@ -137,6 +141,8 @@ export function NewTaskModal({
 
   const [title, setTitle] = useState(defaultTitle ?? '')
   const [taskKind, setTaskKind] = useState<TaskKind>('agent')
+  const [idea, setIdea] = useState(false)
+  const [runnerMode, setRunnerMode] = useState<RunnerMode>('goal_continuous')
   const [timeSlot, setTimeSlot] = useState('')
   const [trackName, setTrackName] = useState(defaultTrackName ?? '')
   const [dueAtRaw, setDueAtRaw] = useState('')
@@ -191,7 +197,9 @@ export function NewTaskModal({
       const dueAt = dateTimeLocalToEpoch(dueAtRaw)
       const hasBoundWorkspace = Boolean(customPath.trim() || workspaceId)
       let schedule: NewTaskPayload['schedule']
-      if (scheduleModeChoice === 'tonight') {
+      if (idea) {
+        schedule = undefined
+      } else if (scheduleModeChoice === 'tonight') {
         schedule = {
           enabled: true,
           mode: 'once',
@@ -216,7 +224,7 @@ export function NewTaskModal({
         schedule = customSchedulePatch
       }
 
-      const parsedSubgoals = subgoalsRaw.trim()
+      const parsedSubgoals = !idea && subgoalsRaw.trim()
         ? parseSubgoalLines(subgoalsRaw, taskKind === 'human' ? 'human' : 'agent').map((s) => ({
             title: s.title,
             required: s.required,
@@ -226,6 +234,8 @@ export function NewTaskModal({
       const payload: NewTaskPayload = {
         title: title.trim(),
         taskKind,
+        ...(idea ? { subPhase: 'idea' as const } : {}),
+        ...(taskKind !== 'human' ? { runnerMode } : {}),
         ...(timeSlot.trim() ? { timeSlot: timeSlot.trim() } : {}),
         ...(trackName.trim() ? { trackName: trackName.trim() } : {}),
         description: description.trim() || undefined,
@@ -240,7 +250,7 @@ export function NewTaskModal({
         ...(writeGate !== 'unlocked' ? { writeGate } : {}),
         ...(mode.trim() ? { mode: mode.trim() } : {}),
         ...(model.trim() ? { model: model.trim() } : {}),
-        ...(useWorktree ? { useWorktree: true } : {}),
+        ...(useWorktree && runnerMode !== 'parallel' ? { useWorktree: true } : {}),
         tags: tags.length > 0 ? tags : undefined,
         ...(parsedSubgoals.length > 0 ? { subgoals: parsedSubgoals } : {}),
         ...(defaultRefs && defaultRefs.length > 0 ? { refs: defaultRefs } : {}),
@@ -300,21 +310,33 @@ export function NewTaskModal({
             <div className="seg-track" role="group" aria-label={locale === 'zh' ? '执行模式' : 'Task Mode'}>
               {(
                 [
-                  { id: 'agent', zh: 'AI 任务 (Agent)', en: 'AI Task' },
-                  { id: 'human', zh: '本人事项 (Human)', en: 'Human Reminder' },
-                  { id: 'relay', zh: '人机接力 (Relay)', en: 'Human-AI Relay' },
+                  { id: 'agent', zh: 'AI 任务', en: 'AI Task' },
+                  { id: 'human', zh: '本人事项', en: 'Human Reminder' },
+                  { id: 'relay', zh: '人机接力', en: 'Human-AI Relay' },
                 ] as const
               ).map((opt) => (
                 <button
                   key={opt.id}
                   type="button"
-                  className={`seg-btn seg-btn-compact${taskKind === opt.id ? ' active' : ''}`}
-                  onClick={() => setTaskKind(opt.id)}
+                  className={`seg-btn seg-btn-compact${!idea && taskKind === opt.id ? ' active' : ''}`}
+                  onClick={() => { setTaskKind(opt.id); setIdea(false) }}
                 >
                   {locale === 'zh' ? opt.zh : opt.en}
                 </button>
               ))}
             </div>
+            <div className="row-wrap runner-create">
+              <button type="button" data-role="new-idea" aria-pressed={idea}
+                className={'choice-chip' + (idea ? ' is-on' : '')}
+                onClick={() => { setIdea(!idea); setTaskKind('agent') }}>
+                {locale === 'zh' ? '💡 记个想法' : '💡 Capture idea'}
+              </button>
+              {taskKind !== 'human' && <RunnerSelect mode={runnerMode} locale={locale} onChange={setRunnerMode} />}
+            </div>
+            {idea && <span className="step-hint-subtle">
+              {locale === 'zh' ? '先记下来。打开详情后可让 AI 只读拆计划，审校后再执行。'
+                : 'Save now. Request a read-only plan in details and approve it before execution.'}
+            </span>}
           </div>
 
           <label className="form-label">
@@ -448,6 +470,7 @@ export function NewTaskModal({
             />
           </label>
 
+          {!idea && <>
           <label className="form-label">
             <span>{tr(locale, 'subgoals')}</span>
             <textarea
@@ -510,6 +533,7 @@ export function NewTaskModal({
           </div>
 
           {/* Collapsed More Options */}
+          </>}
           <details className="fold-section" data-testid="new-task-more-options">
             <summary className="fold-summary">
               <span>{tr(locale, 'moreOptions')}</span>
@@ -710,7 +734,8 @@ export function NewTaskModal({
               <label className="row-wrap" style={{ fontSize: 12 }}>
                 <input
                   type="checkbox"
-                  checked={useWorktree}
+                  disabled={runnerMode === 'parallel'}
+                  checked={runnerMode === 'parallel' || useWorktree}
                   onChange={(e) => setUseWorktree(e.target.checked)}
                 />
                 <span>{tr(locale, 'useWorktree')}</span>
@@ -788,7 +813,7 @@ export function NewTaskModal({
               {tr(locale, 'cancel')}
             </button>
             <button type="submit" className="btn btn-primary" disabled={submitting}>
-              {tr(locale, 'save')}
+              {idea ? (locale === 'zh' ? '保存想法' : 'Save idea') : tr(locale, 'save')}
             </button>
           </div>
         </form>

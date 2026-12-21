@@ -132,6 +132,7 @@ async function listenLoopbackWithFallback(server: Server, preferredPort: number)
 
 export async function startCompanionHttpServer(options: {
   service: BoardService
+  scheduler?: BoardScheduler
   publicDir: string
   preferredPort: number
   routes?: RouteDef[]
@@ -182,7 +183,10 @@ export async function startCompanionHttpServer(options: {
   revPollTimer.unref?.()
 
   let actualPort = options.preferredPort
-  const routes = options.routes ?? buildBoardApiRoutes(options.service, { getStandaloneUrl: () => `http://127.0.0.1:${actualPort}` })
+  const routes = options.routes ?? buildBoardApiRoutes(options.service, {
+    getStandaloneUrl: () => `http://127.0.0.1:${actualPort}`,
+    wakeBaton: (id) => options.scheduler?.wake(id) ?? false,
+  })
   const routeMap = new Map<string, RouteDef['handler']>()
   for (const r of routes) {
     routeMap.set(`${r.method} ${r.path}`, r.handler)
@@ -352,7 +356,6 @@ export async function startStandaloneServer(options: {
   })
   lastBroadcastFocusNonce = service.getFocusRequest()?.nonce ?? null
   const scheduler = new BoardScheduler(service, options.schedulerIntervalMs ?? 15_000)
-  scheduler.start()
 
   // Poll SQLite revision & focus_request every 900ms so cross-process MCP/Hook updates reach SSE clients cleanly
   const revPollTimer = setInterval(() => {
@@ -369,7 +372,7 @@ export async function startStandaloneServer(options: {
   }, 900)
   revPollTimer.unref?.()
 
-  const routes = buildBoardApiRoutes(service)
+  const routes = buildBoardApiRoutes(service, { wakeBaton: (id) => scheduler.wake(id) })
   const routeMap = new Map<string, (data: Record<string, unknown>) => Promise<unknown> | unknown>()
   for (const r of routes) {
     routeMap.set(`${r.method} ${r.path}`, r.handler)
@@ -468,6 +471,7 @@ export async function startStandaloneServer(options: {
   })
   const addr = server.address()
   const actualPort = typeof addr === 'object' && addr ? addr.port : requestedPort
+  scheduler.start(actualPort)
 
   return {
     server,

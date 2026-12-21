@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { samplePath } from './fixture-paths.ts'
 import '@testing-library/jest-dom/vitest'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -32,14 +33,14 @@ function buildReceiptSnapshot(): BoardSnapshot {
       {
         id: 'ws-1',
         name: 'Board Repo',
-        rootPath: 'E:\\workspace\\agy-board',
-        folderPaths: ['E:\\workspace\\agy-board'],
+        rootPath: samplePath('workspace/agy-board'),
+        folderPaths: [samplePath('workspace/agy-board')],
         antigravityProjectId: 'ws-1',
         source: 'antigravity',
         createdAt: now - 10_000,
       },
     ],
-    activeWorkspacePaths: ['E:\\workspace\\agy-board'],
+    activeWorkspacePaths: [samplePath('workspace/agy-board')],
     activeProjectId: 'ws-1',
     recentConversations: [],
     counts: { needs_you: 2, active: 0, on_hold: 0, todo: 0, closed: 0, archived: 0, dueReminders: 0 },
@@ -54,11 +55,11 @@ function buildReceiptSnapshot(): BoardSnapshot {
         status: 'in_progress',
         priority: 'high',
         workspaceId: 'ws-1',
-        workspacePath: 'E:\\workspace\\agy-board',
+        workspacePath: samplePath('workspace/agy-board'),
         workspaceLabel: 'Board Repo',
         blockedReason: 'All required subgoals complete — ready for review',
         useWorktree: true,
-        worktreePath: 'E:\\workspace\\agy-board\\.worktrees\\agy-board-t-code-review',
+        worktreePath: samplePath('workspace/agy-board/.worktrees/agy-board-t-code-review'),
         worktreeBranch: 'agy-board/t-code-review',
         dueAt: now + 3_600_000,
         sortOrder: 0,
@@ -146,7 +147,7 @@ function buildReceiptSnapshot(): BoardSnapshot {
         status: 'in_progress',
         priority: 'normal',
         workspaceId: 'ws-1',
-        workspacePath: 'E:\\workspace\\agy-board',
+        workspacePath: samplePath('workspace/agy-board'),
         workspaceLabel: 'Board Repo',
         blockedReason: 'All required subgoals complete — ready for review',
         dueAt: now + 7_200_000,

@@ -68,7 +68,7 @@ describe('compiled MCP server (dist/mcp.mjs) & Hook handler (dist/hook.mjs)', ()
     rmSync(tmpRoot, { recursive: true, force: true })
   })
 
-  it('serves all 15 MCP tools and ui://agy-board/card.html MCP App resource over stdio and omits confirm_permission', async () => {
+  it('serves all 16 MCP tools and ui://agy-board/card.html MCP App resource over stdio and omits confirm_permission', async () => {
     const transport = new StdioClientTransport({
       command: process.execPath,
       args: [MCP_BUNDLE],
@@ -97,6 +97,7 @@ describe('compiled MCP server (dist/mcp.mjs) & Hook handler (dist/hook.mjs)', ()
         'board_ref_add',
         'board_schedule',
         'board_subgoal_update',
+        'board_subgoal_verdict',
         'board_transition',
         'board_update',
         'board_workspaces',
@@ -116,6 +117,7 @@ describe('compiled MCP server (dist/mcp.mjs) & Hook handler (dist/hook.mjs)', ()
         'board_app_approve_and_dispatch',
         'board_app_approve_draft',
         'board_app_confirm_permission',
+        'board_app_human_step',
         'board_app_save_user_notes',
       ])
 
@@ -257,13 +259,15 @@ describe('compiled MCP server (dist/mcp.mjs) & Hook handler (dist/hook.mjs)', ()
         name: 'plan_to_board',
         arguments: {
           title: 'Planned Priority Task',
+          description: 'Logs are incomplete → add a summary → verify the saved output',
+          nextAction: 'Check input logs',
           workspaceId: 'ws-sample',
           priority: 'urgent',
           tags: ['alpha'],
           refs: [{ kind: 'file', target: 'README.md' }],
           subgoals: [
-            { id: 'p-1', title: 'Step A', required: true },
-            { id: 'p-2', title: 'Step B', required: true, dependencies: ['p-1'] },
+            { id: 'p-1', title: 'Step A', required: true, expectedRefs: ['report.txt'] },
+            { id: 'p-2', title: 'Step B', required: true, dependencies: ['p-1'], verifyCmd: 'node --version' },
           ],
         },
       })
@@ -283,7 +287,7 @@ describe('compiled MCP server (dist/mcp.mjs) & Hook handler (dist/hook.mjs)', ()
         name: 'plan_to_board',
         arguments: {
           taskId: plannedId,
-          description: 'Updated plan description',
+          description: 'Logs remain incomplete → create a new summary → check the saved report',
           priority: 'high',
           refs: [{ kind: 'doc', target: 'docs/plan.md' }],
         },
@@ -310,6 +314,12 @@ describe('compiled MCP server (dist/mcp.mjs) & Hook handler (dist/hook.mjs)', ()
       const summaryTasks = (summaryCardRes.structuredContent as { tasks?: Array<{ id: string }> } | undefined)?.tasks ?? []
       expect(summaryTasks.some((t) => t.id === plannedId)).toBe(true)
 
+      const preApproval = await client.callTool({ name: 'next_ready_task', arguments: { workspaceId: 'ws-sample' } })
+      expect(JSON.parse((preApproval.content as Array<{ text: string }>)[0].text).task).toBeNull()
+      const approvalDigest = (cardRes.structuredContent as { task: { approvalDigest: string } }).task.approvalDigest
+      expect(approvalDigest).toMatch(/^[0-9a-f]{64}$/)
+      const approved = await client.callTool({ name: 'board_app_approve_draft', arguments: { taskId: plannedId, approvalDigest } })
+      expect(approved.isError).not.toBe(true)
       const nextRes = await client.callTool({
         name: 'next_ready_task',
         arguments: { workspaceId: 'ws-sample' },
@@ -582,6 +592,8 @@ describe('compiled MCP server (dist/mcp.mjs) & Hook handler (dist/hook.mjs)', ()
     expect(existsSync(missingDir)).toBe(false)
   })
 
+  // This integration case starts 31 independent hook processes and two MCP servers on Windows.
+  // Budget process startup here without relaxing the separate Stop and wakeup latency checks.
   it('enforces Dual Write Gate in both PreToolUse hook and MCP handler and protects board.db*, taskspace/, and handover.references even when unlocked', async () => {
     const paths = resolveHostPaths({
       dbPath: envVars.AGY_BOARD_DB_PATH,
@@ -749,7 +761,7 @@ describe('compiled MCP server (dist/mcp.mjs) & Hook handler (dist/hook.mjs)', ()
       )
       expect(out).toEqual({ decision: 'allow' })
     }
-  })
+  }, 45_000)
 
   it('extracts CORTEX_STEP_TYPE_PLANNER_RESPONSE on Stop, enforces strict openExec conversationId match, and handles ask_question PreToolUse/PostToolUse including errors', async () => {
     const paths = resolveHostPaths({

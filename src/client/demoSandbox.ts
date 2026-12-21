@@ -95,8 +95,8 @@ function buildInitialData(now: number, locale: Locale): {
     {
       id: 'demo-ws-board',
       name: 'agy-board',
-      rootPath: 'E:\\demo\\agy-board',
-      folderPaths: ['E:\\demo\\agy-board'],
+      rootPath: 'demo/agy-board',
+      folderPaths: ['demo/agy-board'],
       antigravityProjectId: 'demo-ws-board',
       source: 'antigravity',
       pinned: true,
@@ -106,8 +106,8 @@ function buildInitialData(now: number, locale: Locale): {
     {
       id: 'demo-ws-research',
       name: 'ferro-lab',
-      rootPath: 'E:\\demo\\ferro-lab',
-      folderPaths: ['E:\\demo\\ferro-lab', 'E:\\demo\\ferro-lab\\papers'],
+      rootPath: 'demo/ferro-lab',
+      folderPaths: ['demo/ferro-lab', 'demo/ferro-lab/papers'],
       antigravityProjectId: 'demo-ws-research',
       source: 'antigravity',
       lastUsedAt: now - 25 * 60_000,
@@ -116,8 +116,8 @@ function buildInitialData(now: number, locale: Locale): {
     {
       id: 'demo-ws-codespace',
       name: 'phase-field-sim',
-      rootPath: 'E:\\demo\\phase-field-sim',
-      folderPaths: ['E:\\demo\\phase-field-sim'],
+      rootPath: 'demo/phase-field-sim',
+      folderPaths: ['demo/phase-field-sim'],
       antigravityProjectId: 'demo-ws-codespace',
       source: 'antigravity',
       lastUsedAt: now - 18 * 60_000,
@@ -126,8 +126,8 @@ function buildInitialData(now: number, locale: Locale): {
     {
       id: 'demo-ws-infra',
       name: 'AtomisticSkills',
-      rootPath: 'E:\\demo\\AtomisticSkills',
-      folderPaths: ['E:\\demo\\AtomisticSkills'],
+      rootPath: 'demo/AtomisticSkills',
+      folderPaths: ['demo/AtomisticSkills'],
       antigravityProjectId: 'demo-ws-infra',
       source: 'custom',
       lastUsedAt: now - 2 * 3600_000,
@@ -141,7 +141,7 @@ function buildInitialData(now: number, locale: Locale): {
       title: zh ? 'PR #42 卡片视觉收口与单元测试' : 'PR #42 card polish & unit tests',
       preview: zh ? '已完成所有必达子目标，请确认验收。' : 'All required subgoals completed and ready for review.',
       projectId: 'demo-ws-board',
-      workspacePaths: ['E:\\demo\\agy-board'],
+      workspacePaths: ['demo/agy-board'],
       status: 'IDLE',
       isIdle: true,
       stepCount: 14,
@@ -152,7 +152,7 @@ function buildInitialData(now: number, locale: Locale): {
       title: zh ? '重构调度队列并发控制' : 'Refactor scheduler concurrency pool',
       preview: zh ? '正在执行调度器边界用例测试...' : 'Running scheduler edge-case tests...',
       projectId: 'demo-ws-board',
-      workspacePaths: ['E:\\demo\\agy-board'],
+      workspacePaths: ['demo/agy-board'],
       status: 'RUNNING',
       isIdle: false,
       stepCount: 9,
@@ -163,7 +163,7 @@ function buildInitialData(now: number, locale: Locale): {
       title: zh ? '确认指数退避重试策略' : 'Clarify exponential backoff retry policy',
       preview: zh ? '请确认最大重试次数取 3 次还是 5 次。' : 'Please confirm max retries: 3 or 5 attempts.',
       projectId: 'demo-ws-infra',
-      workspacePaths: ['E:\\demo\\cloud-gateway'],
+      workspacePaths: ['demo/cloud-gateway'],
       status: 'IDLE',
       isIdle: true,
       stepCount: 6,
@@ -174,7 +174,7 @@ function buildInitialData(now: number, locale: Locale): {
       title: zh ? '执行生产索引迁移预演' : 'Run production index migration dry-run',
       preview: zh ? '需要高权限终端执行迁移脚本校验。' : 'Elevated permission required to run migration verification.',
       projectId: 'demo-ws-infra',
-      workspacePaths: ['E:\\demo\\cloud-gateway'],
+      workspacePaths: ['demo/cloud-gateway'],
       status: 'IDLE',
       isIdle: true,
       stepCount: 3,
@@ -392,7 +392,7 @@ function buildInitialData(now: number, locale: Locale): {
       status: 'in_progress',
       priority: 'high',
       workspaceId: 'demo-ws-board',
-      workspacePath: 'E:\\demo\\agy-board',
+      workspacePath: 'demo/agy-board',
       workspaceLabel: 'Agy Board',
       nextAction: zh ? '确认后即可延后 1 小时或直接开始会话' : 'Snooze 1h, acknowledge, or start session',
       dueAt: now + 2 * 3600_000,
@@ -422,7 +422,7 @@ function buildInitialData(now: number, locale: Locale): {
       status: 'in_progress',
       priority: 'urgent',
       workspaceId: 'demo-ws-infra',
-      workspacePath: 'E:\\demo\\cloud-gateway',
+      workspacePath: 'demo/cloud-gateway',
       workspaceLabel: 'Cloud Gateway',
       blockedReason: zh
         ? '请求 danger-full-access 权限以执行迁移脚本预演'
@@ -482,7 +482,7 @@ function buildInitialData(now: number, locale: Locale): {
       status: 'in_progress',
       priority: 'high',
       workspaceId: 'demo-ws-board',
-      workspacePath: 'E:\\demo\\agy-board',
+      workspacePath: 'demo/agy-board',
       workspaceLabel: 'agy-board',
       trackName: 'v0.1.1 Workbench',
       nextAction: zh ? '预览交付物引用或点击「验收通过」' : 'Inspect deliverables or click Approve',
@@ -580,7 +580,7 @@ function buildInitialData(now: number, locale: Locale): {
       status: 'in_progress',
       priority: 'high',
       workspaceId: 'demo-ws-infra',
-      workspacePath: 'E:\\demo\\cloud-gateway',
+      workspacePath: 'demo/cloud-gateway',
       workspaceLabel: 'Cloud Gateway',
       blockedReason: zh
         ? '请确认上游 504 超时最大重试次数（3 次 vs 5 次）及是否包含 POST'
@@ -622,7 +622,7 @@ function buildInitialData(now: number, locale: Locale): {
       status: 'in_progress',
       priority: 'normal',
       workspaceId: 'demo-ws-research',
-      workspacePath: 'E:\\demo\\research-lab\\papers',
+      workspacePath: 'demo/research-lab/papers',
       workspaceLabel: 'Research Lab / papers',
       nextAction: zh ? '点击「验收本轮」自动排期下一轮' : 'Click Accept Round to schedule next cycle',
       sortOrder: 4,
@@ -685,10 +685,10 @@ function buildInitialData(now: number, locale: Locale): {
       status: 'in_progress',
       priority: 'high',
       workspaceId: 'demo-ws-board',
-      workspacePath: 'E:\\demo\\agy-board',
+      workspacePath: 'demo/agy-board',
       workspaceLabel: 'Agy Board',
       useWorktree: true,
-      worktreePath: 'E:\\demo\\.worktrees\\demo-active',
+      worktreePath: 'demo/.worktrees/demo-active',
       worktreeBranch: 'agy/demo-active',
       dueAt: now + 6 * 3600_000,
       sortOrder: 0,
@@ -746,7 +746,7 @@ function buildInitialData(now: number, locale: Locale): {
       status: 'in_progress',
       priority: 'normal',
       workspaceId: 'demo-ws-board',
-      workspacePath: 'E:\\demo\\agy-board',
+      workspacePath: 'demo/agy-board',
       workspaceLabel: 'agy-board',
       trackName: 'v0.1.1 Workbench',
       blockedReason: zh
@@ -789,7 +789,7 @@ function buildInitialData(now: number, locale: Locale): {
       status: 'pending',
       priority: 'urgent',
       workspaceId: 'demo-ws-board',
-      workspacePath: 'E:\\demo\\agy-board',
+      workspacePath: 'demo/agy-board',
       workspaceLabel: 'Agy Board',
       dueAt: now - 2 * 3600_000,
       sortOrder: 0,
@@ -817,7 +817,7 @@ function buildInitialData(now: number, locale: Locale): {
       status: 'pending',
       priority: 'high',
       workspaceId: 'demo-ws-board',
-      workspacePath: 'E:\\demo\\agy-board',
+      workspacePath: 'demo/agy-board',
       workspaceLabel: 'Agy Board',
       dueAt: now + 4 * 3600_000,
       sortOrder: 1,
@@ -850,7 +850,7 @@ function buildInitialData(now: number, locale: Locale): {
       status: 'pending',
       priority: 'normal',
       workspaceId: 'demo-ws-infra',
-      workspacePath: 'E:\\demo\\cloud-gateway',
+      workspacePath: 'demo/cloud-gateway',
       workspaceLabel: 'Cloud Gateway',
       sortOrder: 2,
       writeGate: 'unlocked',
@@ -895,7 +895,7 @@ function buildInitialData(now: number, locale: Locale): {
       status: 'pending',
       priority: 'low',
       workspaceId: 'demo-ws-research',
-      workspacePath: 'E:\\demo\\research-lab',
+      workspacePath: 'demo/research-lab',
       workspaceLabel: 'Research Lab',
       sortOrder: 3,
       writeGate: 'unlocked',
@@ -922,7 +922,7 @@ function buildInitialData(now: number, locale: Locale): {
       status: 'done',
       priority: 'normal',
       workspaceId: 'demo-ws-board',
-      workspacePath: 'E:\\demo\\agy-board',
+      workspacePath: 'demo/agy-board',
       workspaceLabel: 'agy-board',
       trackName: 'v0.1.1 Workbench',
       sortOrder: 0,
@@ -965,7 +965,7 @@ function buildInitialData(now: number, locale: Locale): {
       timeSlot: '14:00–17:00',
       trackName: 'BTO-H2O 相图计算',
       workspaceId: 'demo-ws-research',
-      workspacePath: 'E:\\demo\\ferro-lab',
+      workspacePath: 'demo/ferro-lab',
       workspaceLabel: 'ferro-lab',
       nextAction: zh ? '去 302 实验台称量 Ba(OH)2·8H2O 与 TiO2 溶胶配比' : 'Weigh precursors at Bench 302 and log firing temp',
       dueAt: now + 4 * 3600_000,
@@ -1008,7 +1008,7 @@ function buildInitialData(now: number, locale: Locale): {
       timeSlot: '15:30–17:00',
       trackName: '科研与机时日程',
       workspaceId: 'demo-ws-research',
-      workspacePath: 'E:\\demo\\ferro-lab',
+      workspacePath: 'demo/ferro-lab',
       workspaceLabel: 'ferro-lab',
       reminderAt: now + 3 * 3600_000,
       sortOrder: 4,
@@ -1038,7 +1038,7 @@ function buildInitialData(now: number, locale: Locale): {
       taskKind: 'agent',
       trackName: 'BTO-H2O 相图计算',
       workspaceId: 'demo-ws-codespace',
-      workspacePath: 'E:\\demo\\phase-field-sim',
+      workspacePath: 'demo/phase-field-sim',
       workspaceLabel: 'phase-field-sim',
       worktreeBranch: 'runs/bto-phase-03',
       sortOrder: 1,
@@ -1086,7 +1086,7 @@ function buildInitialData(now: number, locale: Locale): {
       sessionDefaultPermission: 'read-only',
       maxConcurrentLaunches: 3,
       workspaces,
-      activeWorkspacePaths: ['E:\\demo\\agy-board'],
+      activeWorkspacePaths: ['demo/agy-board'],
       activeProjectId: 'demo-ws-board',
       tasks,
       recentConversations,
@@ -1378,6 +1378,7 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
         status,
         priority: input.priority ?? 'normal',
         taskKind: input.taskKind ?? 'agent',
+        runnerMode: input.runnerMode ?? 'goal_continuous',
         ...(input.humanSubKind ? { humanSubKind: input.humanSubKind } : {}),
         ...(input.timeSlot ? { timeSlot: input.timeSlot } : {}),
         ...(input.trackName ? { trackName: input.trackName } : {}),
@@ -1439,6 +1440,7 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
         if (patch.permission !== undefined) {
           next.permission = patch.permission ? (patch.permission as TaskPermission) : undefined
         }
+        if (patch.runnerMode !== undefined) next.runnerMode = patch.runnerMode as TaskRecord['runnerMode']
         if (patch.reuseSession !== undefined) next.reuseSession = Boolean(patch.reuseSession)
         if (patch.useWorktree !== undefined) next.useWorktree = Boolean(patch.useWorktree)
         if (patch.mode !== undefined) next.mode = patch.mode ? String(patch.mode) : undefined
@@ -1478,6 +1480,16 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
       return { task: updated }
     },
 
+    async planIdea(taskId) {
+      const { task } = await api.transitionTask(taskId, 'todo', { subPhase: 'draft' })
+      return { task, conversationId: nextId('demo-plan') }
+    },
+    async confirmStepReview(taskId, subgoalId, pass) {
+      return api.updateSubgoal(taskId, subgoalId, { status: pass ? 'done' : 'open' })
+    },
+    async mergeAcceptedWork() {
+      throw new Error(locale === 'zh' ? '演示沙箱不执行 Git 操作' : 'Git is disabled in the demo.')
+    },
     async transitionTask(taskId, targetPhase, options = {}) {
       const now = Date.now()
       const updated = updateTaskInPlace(taskId, (cur) => {
@@ -1761,6 +1773,10 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
                 ...sg,
                 ...(patch.title !== undefined ? { title: patch.title } : {}),
                 ...(patch.detail !== undefined ? { detail: patch.detail } : {}),
+                ...(patch.dependencies ? { dependencies: patch.dependencies } : {}),
+                ...(patch.verifyCmd !== undefined ? { verifyCmd: patch.verifyCmd } : {}),
+                ...(patch.gateMode !== undefined ? { gateMode: patch.gateMode } : {}),
+                ...(patch.expectedRefs ? { expectedRefs: patch.expectedRefs } : {}),
                 ...(patch.required !== undefined ? { required: patch.required } : {}),
                 ...(patch.status !== undefined
                   ? {
@@ -1893,7 +1909,7 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
         refId: ref.id,
         kind: ref.kind,
         target: ref.target,
-        resolvedPath: isUrl ? undefined : `${task.workspacePath ?? 'E:\\demo'}\\${ref.target}`,
+        resolvedPath: isUrl ? undefined : `${task.workspacePath ?? 'demo'}/${ref.target}`,
         isUrl,
         isBinary: false,
         language: isUrl ? 'text' : ref.target.endsWith('.css') ? 'css' : 'typescript',
@@ -2278,7 +2294,7 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
         clean: false,
         hasChanges: true,
         ahead: 1,
-        worktreePath: task.worktreePath ?? `E:\\demo\\.worktrees\\${task.id}`,
+        worktreePath: task.worktreePath ?? `demo/.worktrees/${task.id}`,
         branch: task.worktreeBranch ?? `agy/${task.id}`,
         baseBranch: 'main',
         stat: ' 2 files changed, 42 insertions(+), 7 deletions(-)',

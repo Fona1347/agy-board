@@ -12,6 +12,7 @@ import { installEpipeGuard } from './server-core.ts'
 export function processHookInput(
   rawInput: string,
   pathOverrides?: HostPathOverrides,
+  emitDecision?: (decision: Record<string, unknown>) => void,
 ): Record<string, unknown> {
   const trimmed = rawInput.trim()
   if (!trimmed) return { decision: 'allow' }
@@ -30,9 +31,15 @@ export function processHookInput(
     if (paths.dbPath !== ':memory:' && !existsSync(paths.dbPath)) {
       return { decision: 'allow' }
     }
-    db = new BoardDatabase(paths.dbPath, { recoverOrphans: false })
+    const stopping = payload.hookEventName === 'Stop'
+    db = new BoardDatabase(paths.dbPath, { recoverOrphans: false, hookOnly: stopping })
     const service = new BoardService(db, paths)
-    return service.handleHookEvent(payload)
+    if (!stopping) return service.handleHookEvent(payload)
+    const plan = service.prepareStopHook(payload)
+    emitDecision?.(plan.decision)
+    service.applyStop(plan)
+    service.flushHookEffects()
+    return plan.decision
   } catch {
     return { decision: 'allow' }
   } finally {
@@ -55,8 +62,13 @@ async function readAllStdin(): Promise<string> {
 async function main(): Promise<void> {
   installEpipeGuard()
   const input = await readAllStdin()
-  const output = processHookInput(input)
-  process.stdout.write(`${JSON.stringify(output)}\n`)
+  let sent = false
+  const send = (result: Record<string, unknown>) => {
+    if (sent) return
+    sent = true
+    process.stdout.write(`${JSON.stringify(result)}\n`)
+  }
+  send(processHookInput(input, undefined, send))
 }
 
 function isMainHook(): boolean {

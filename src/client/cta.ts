@@ -3,11 +3,14 @@
  * "One Solid CTA per Screen" guardrail across `agent`, `human`, and `relay` tasks.
  */
 import { requiresPermissionConfirmation } from '../core/handover.ts'
-import { resolveReviewReceipt } from '../core/review-receipt.ts'
+import { nextExecutableStep } from '../core/subgoals.ts'
+import { latestReviewState, resolveReviewReceipt } from '../core/review-receipt.ts'
 import type { TaskPermission, TaskRecord } from '../core/types.ts'
 
 export type TaskCtaAction =
   | 'completed'
+  | 'plan_idea'
+  | 'inspect_gate'
   | 'approve_draft'
   | 'confirm_permission'
   | 'complete_human'
@@ -72,6 +75,20 @@ export function resolveTaskCta(
     }
   }
 
+  if (task.phase === 'todo' && task.subPhase === 'idea') {
+    const linked = task.conversations.some((c) => c.role === 'planner')
+    return { action: 'plan_idea', labelZh: linked ? '查看规划会话' : '只读拆计划',
+      labelEn: linked ? 'Open planner' : 'Plan read-only', icon: linked ? 'chat' : 'play', disabled: false }
+  }
+
+  if (task.subgoals.some((s) => s.status === 'verifying')) {
+    const held = task.subgoals.some((s) => s.lastGateReceipt?.reviewState === 'needs_human')
+    return {
+      action: 'inspect_gate', labelZh: held ? '人工复核' : '查看复核', labelEn: held ? 'Check verdict' : 'View review',
+      icon: 'shield', disabled: false,
+    }
+  }
+
   if (task.phase === 'todo' && task.subPhase === 'draft') {
     return {
       action: 'approve_draft',
@@ -106,12 +123,20 @@ export function resolveTaskCta(
     }
   }
 
+  if (task.phase !== 'active' && nextExecutableStep(task)?.gateMode === 'manual') {
+    return { action: 'complete_human_baton', labelZh: '确认本步完成', labelEn: 'Confirm step', icon: 'check', disabled: false }
+  }
+
   const receipt = resolveReviewReceipt(task)
   const hasCodeChanges = Boolean(receipt?.hasCodeChanges)
-  const reviewerHasPass = Boolean(
-    options.reviewerPassed ||
-      task.conversations.some((c) => c.role === 'reviewer' && Boolean(c.summary?.trim())),
-  )
+  const latest = latestReviewState(task)
+  const reviewerHasPass = latest?.passed ?? Boolean(options.reviewerPassed)
+  if (task.phase === 'needs_you' && task.subPhase === 'review' && latest?.current && !latest.passed) {
+    return {
+      action: 'verify_session', labelZh: '查看复核意见', labelEn: 'Inspect review',
+      icon: 'chat', kbd: 'D', disabled: false, earnedVerifyPending: true,
+    }
+  }
   const needsCodeVerify =
     task.phase === 'needs_you' &&
     task.subPhase === 'review' &&
@@ -120,8 +145,7 @@ export function resolveTaskCta(
     !reviewerHasPass
 
   if (kind === 'relay') {
-    const sortedSubgoals = [...task.subgoals].sort((a, b) => a.sortOrder - b.sortOrder)
-    const nextOpen = sortedSubgoals.find((s) => s.status === 'open' || s.status === 'in_progress')
+    const nextOpen = nextExecutableStep(task)
 
     if (
       (task.phase === 'needs_you' && task.subPhase === 'human_turn') ||

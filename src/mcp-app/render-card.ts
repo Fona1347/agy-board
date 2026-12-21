@@ -315,6 +315,11 @@ const CARD_CSS = `
   .bar-fill { height: 100%; background: var(--ok); transition: width 0.2s ease; }
 
   .sg-list { display: flex; flex-direction: column; gap: 3px; }
+  .runner-options { flex-wrap: wrap; gap: 4px; }
+  .runner-options [aria-pressed="true"] { background: var(--s1); color: var(--accent); opacity: 1; }
+  .gate-commands pre, .sg-inspector pre { margin: 0; direction: ltr; unicode-bidi: isolate; }
+  .gate-commands, .sg-inspector, .pre-wrap { overflow-wrap: anywhere; min-width: 0; }
+  .gate-tag { margin-inline-start: 6px; color: var(--accent); font-size: var(--t-micro); }
   .sg-item { display: flex; flex-direction: column; gap: 4px; }
   .sg-row {
     display: flex;

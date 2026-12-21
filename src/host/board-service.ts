@@ -1,10 +1,15 @@
 /**
  * Authoritative Host Board Service shared across Sidecar HTTP API, MCP server, Hooks, and CLI.
  */
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { closeSync, existsSync, mkdirSync, openSync, readSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import {
+  nextExecutableStep,
+  nextStepInstruction,
+  unblockedSubgoals,
+  GATE_MODES,
+  RUNNER_MODES,
   buildAdversarialReviewPrompt,
   buildDispatchPrompt,
   buildReworkPrompt,
@@ -55,11 +60,17 @@ import {
   type BoardSnapshot,
   type CanonicalStatus,
   type ConversationRole,
+  type ConversationReview,
   type ConversationTaskContext,
   type DiscoveredConversation,
   type ExecutionContractSnapshot,
   type ExecutionOutcome,
+  type ExecutionIsolation,
   type FreezeSnapshot,
+  type GateMode,
+  type GateSpec,
+  type RunnerMode,
+  type SubgoalRecord,
   type HandoffTrigger,
   type HumanSubKind,
   type RemindCycle,
@@ -97,6 +108,16 @@ import {
   type UpdateConversationAnnotations,
 } from './agent-bridge.ts'
 import type { BoardDatabase } from './db.ts'
+import { decideReview, recordReviewModel, reviewInstructions, storeReviewDecision, type ReviewDecision, type VerdictInput } from './review-gate.ts'
+import { checkExecutionScope, checkIsolatedTool, isolationInstructions, isolationRoot, prepareStepIsolation, stepIsolation } from './isolation.ts'
+import { compilePlan, plannerPrompt, type PlanInput } from './plan-compiler.ts'
+import { checkReadOnlySession, restrictedSession } from './session-policy.ts'
+import { cleanModelName, modelChanged, planStop, type StopPlan } from './goal-runner.ts'
+import { requestBatonWake } from './baton-wake.ts'
+import { cancelBatons, claimBaton, enqueueBaton, failBaton, reserveBaton, type Baton } from './baton-queue.ts'
+import { approveGates, normalizeGate, revokeGates, storeGate, SubgoalGateVerifier, validateGatePath, type GateClaim } from './subgoal-gate-verifier.ts'
+import { DomainError } from './domain-error.ts'
+export { DomainError } from './domain-error.ts'
 import { LaunchAdmissionQueue } from './launch-admission.ts'
 import { readHostThemeMode, readHostThemeSnapshot, type HostPaths } from './paths.ts'
 import { previewTaskRef, resolveAllowedRefPath, type RefPreviewError, type RefPreviewResult } from './refs-guard.ts'
@@ -114,6 +135,7 @@ import {
   cleanupTaskWorktree as cleanupWorktreeHelper,
   ensureTaskWorktree,
   getTaskWorktreeDiff as getWorktreeDiffHelper,
+  mergeAcceptedBranches,
   type WorktreeDiffResult,
   type WorktreeErrorResult,
 } from './worktree.ts'
@@ -137,7 +159,38 @@ export interface ScheduleInputSpec {
   clear?: boolean
 }
 
-export interface CreateTaskInput {
+export interface RunnerSettings {
+  runnerMode?: RunnerMode
+  defaultGateMode?: GateMode
+  maxSubgoalAttempts?: number
+}
+
+function runnerSettings(input: RunnerSettings, task?: TaskRecord): Required<RunnerSettings> {
+  const runnerMode = input.runnerMode ?? task?.runnerMode ?? 'goal_continuous'
+  const defaultGateMode = input.defaultGateMode ?? task?.defaultGateMode ?? 'auto'
+  const maxSubgoalAttempts = input.maxSubgoalAttempts ?? task?.maxSubgoalAttempts ?? 3
+  if (!RUNNER_MODES.includes(runnerMode) || !GATE_MODES.includes(defaultGateMode) ||
+      !Number.isInteger(maxSubgoalAttempts) || maxSubgoalAttempts < 1 || maxSubgoalAttempts > 3) {
+    throw new DomainError('invalid-runner-settings', 'Choose a supported runner, gate and between one and three attempts.')
+  }
+  return { runnerMode, defaultGateMode, maxSubgoalAttempts }
+}
+
+function humanSource(source: MutationSource): boolean {
+  return source === 'ui' || source === 'cli'
+}
+
+/** Recheck under the dispatch lock as well as before allocating a branch. */
+function executionConflict(task: TaskRecord, step?: SubgoalRecord): boolean {
+  const exclusive = task.runnerMode !== 'parallel' || !step || step.gateMode === 'review'
+  return task.executions.some((e) => e.endedAt === undefined && (
+    exclusive || !e.subgoalId || e.subgoalId === step?.id ||
+    task.subgoals.some((s) => s.id === e.subgoalId && s.gateMode === 'review')
+  ))
+}
+
+export interface CreateTaskInput extends RunnerSettings {
+  parentTaskId?: string
   title: string
   description?: string
   /** Human-exclusive alignment notes (forbidden for MCP/hook sources). */
@@ -168,7 +221,7 @@ export interface CreateTaskInput {
   handover?: TaskHandoverInput
   tags?: Array<TaskTag | string>
   linesText?: string
-  subgoals?: Array<{
+  subgoals?: Array<GateSpec & {
     id?: string
     title: string
     detail?: string
@@ -190,7 +243,7 @@ export interface CreateTaskInput {
     label?: string
   }>
   schedule?: ScheduleInputSpec & { enabled: boolean }
-  /** Explicit author override; defaults to `ai` for MCP/hook sources. */
+  /** Agent sources always create AI drafts. */
   createdBy?: TaskCreator
   /** Conversation that spawned the task. `/btw` ids are validated before binding. */
   originConversationId?: string
@@ -202,7 +255,7 @@ export interface CreateTaskInput {
   discoveredFromTaskId?: string
 }
 
-export interface UpdateTaskPatch {
+export interface UpdateTaskPatch extends RunnerSettings {
   title?: string
   description?: string
   /** Human-exclusive alignment notes (forbidden for MCP/hook sources). */
@@ -230,6 +283,33 @@ export interface UpdateTaskPatch {
   freeze?: FreezeSnapshot | string | null
   handover?: TaskHandoverInput | null
   tags?: Array<TaskTag | string> | null
+}
+
+export interface SubgoalPatch extends GateSpec {
+  title?: string
+  detail?: string
+  kind?: SubgoalKind
+  required?: boolean
+  status?: SubgoalStatus
+  sortOrder?: number
+  dependencies?: string[]
+  summary?: string
+  assignee?: StepAssignee
+  reminderTime?: string | null
+  remindCycle?: RemindCycle | null
+  timeSlot?: string | null
+  stepNote?: string | null
+  stepPrompt?: string | null
+  handoffTrigger?: HandoffTrigger | null
+  sandboxDir?: string | null
+}
+
+export interface DispatchResult {
+  task: TaskRecord
+  executionId: string
+  conversationId: string
+  action: 'new' | 'resume' | 'rework'
+  branches?: { executionId: string; conversationId: string; subgoalId: string }[]
 }
 
 export interface DispatchOptions {
@@ -265,6 +345,8 @@ export interface BatchTasksResult {
 }
 
 export interface BoardServiceOptions {
+  defaultModel?: string
+  gateTimeoutMs?: number
   sessionDefaultPermission?: TaskPermission
   maxConcurrentLaunches?: number
   agentBridge?: AgentBridge
@@ -353,16 +435,6 @@ export function buildDispatchGovernanceAnnotations(
   return annotations
 }
 
-export class DomainError extends Error {
-  constructor(
-    public readonly code: string,
-    message: string,
-  ) {
-    super(`${code}: ${message}`)
-    this.name = 'DomainError'
-  }
-}
-
 function parseFreezeInput(value: FreezeSnapshot | string, frozenBy?: string, now = Date.now()): TaskFreeze {
   if (typeof value === 'string') {
     const parsed = parseFreezeRequest(value)
@@ -385,6 +457,8 @@ function parseFreezeInput(value: FreezeSnapshot | string, frozenBy?: string, now
 }
 
 export class BoardService {
+  private readonly verifier: SubgoalGateVerifier
+  private readonly defaultModel?: string
   readonly db: BoardDatabase
   readonly paths: HostPaths
   readonly agentBridge: AgentBridge
@@ -403,6 +477,8 @@ export class BoardService {
     this.maxConcurrentLaunches = Math.min(Math.max(options.maxConcurrentLaunches ?? 3, 1), 8)
     this.agentBridge = options.agentBridge ?? new DefaultAgentBridge(paths)
     this.nowFn = options.now ?? (() => Date.now())
+    this.verifier = new SubgoalGateVerifier(db, { now: this.nowFn, timeoutMs: options.gateTimeoutMs })
+    this.defaultModel = options.defaultModel?.trim() || process.env.AGY_BOARD_DEFAULT_MODEL?.trim() || undefined
     this.onFocusRequested = options.onFocusRequested
     this.onChanged = options.onChanged
     this.admissionQueue = new LaunchAdmissionQueue(() => this.maxConcurrentLaunches)
@@ -671,6 +747,7 @@ export class BoardService {
   getSnapshot(
     options: { includeArchived?: boolean; activeWorkspacePaths?: string[]; conversationId?: string } = {},
   ): BoardSnapshot {
+    this.flushHookEffects()
     const now = this.now()
     const workspaces = this.listWorkspaces()
     const activeWorkspacePaths = (options.activeWorkspacePaths ?? []).map(normalizeFsPath).filter(Boolean)
@@ -785,6 +862,7 @@ export class BoardService {
   }
 
   getTask(taskId: string): TaskRecord | undefined {
+    this.flushHookEffects()
     const task = this.db.getTask(taskId)
     if (!task) return undefined
     const linkedIds = task.conversations.map((c) => c.conversationId)
@@ -1095,21 +1173,17 @@ export class BoardService {
     const ws = this.resolveWorkspaceBinding(input, workspaces)
 
     const priority: TaskPriority = isTaskPriority(input.priority) ? input.priority : 'normal'
-    const initialPhase: TaskPhase = isTaskPhase(input.phase) ? input.phase : 'todo'
-    // Agent-staged cards land in `todo/draft` until a human approves them.
-    // Humans creating from the UI go straight to `ready`; the Backlog pool stays `backlog`.
-    const defaultSubPhase: TaskSubPhase =
-      initialPhase === 'todo' && input.subPhase === undefined && source === 'mcp' ? 'draft' : 'ready'
-    const reconciled = reconcilePhaseStatus(initialPhase, input.subPhase ?? defaultSubPhase)
-    const tags =
-      source === 'mcp' ? this.resolveAgentTagPolicy(input.tags ?? []).applied : normalizeTags(input.tags ?? [])
+    const staged = !humanSource(source) || input.createdBy === 'ai'
+    const initialPhase: TaskPhase = !staged && isTaskPhase(input.phase) ? input.phase : 'todo'
+    const initialSubPhase = staged ? (input.subPhase === 'backlog' ? 'backlog' : 'draft') : input.subPhase
+    const reconciled = reconcilePhaseStatus(initialPhase, initialSubPhase)
+    const tags = staged ? this.resolveAgentTagPolicy(input.tags ?? []).applied : normalizeTags(input.tags ?? [])
     const writeGate: WriteGateMode = input.writeGate === 'locked' ? 'locked' : 'unlocked'
-    const createdBy: TaskCreator =
-      input.createdBy === 'ai' || input.createdBy === 'user'
-        ? input.createdBy
-        : source === 'mcp' || source === 'hook'
-          ? 'ai'
-          : 'user'
+    const createdBy: TaskCreator = staged ? 'ai' : 'user'
+    const runner = runnerSettings(input)
+    if (input.parentTaskId && !this.db.getTask(input.parentTaskId)) {
+      throw new DomainError('parent-task-not-found', 'Choose an existing parent task.')
+    }
 
     if (input.discoveredFromTaskId?.trim()) {
       const parentTask = this.db.getTask(input.discoveredFromTaskId.trim())
@@ -1184,7 +1258,7 @@ export class BoardService {
     }> = rawSubgoals.map((sg, idx) => {
       const sgTitle = sg.title?.trim() ?? ''
       if (!sgTitle) throw new DomainError('invalid-subgoal', 'Subgoal title must not be blank.')
-      const rawSg = sg as Record<string, unknown>
+      const rawSg: Record<string, unknown> = { ...sg }
       const assignee: StepAssignee = isStepAssignee(rawSg.assignee)
         ? rawSg.assignee
         : taskKind === 'human'
@@ -1294,7 +1368,12 @@ export class BoardService {
           trackName ?? null,
         )
 
+      this.db.db.prepare(
+        'UPDATE tasks SET runner_mode=?, default_gate_mode=?, max_subgoal_attempts=?, parent_task_id=? WHERE id=?',
+      ).run(runner.runnerMode, runner.defaultGateMode, runner.maxSubgoalAttempts, input.parentTaskId || null, id)
+
       for (const sg of preparedSubgoals) {
+        if (sg.sandboxDir) validateGatePath(sg.sandboxDir)
         this.db.db
           .prepare(
             `INSERT INTO task_subgoals (
@@ -1322,7 +1401,11 @@ export class BoardService {
             sg.handoffTrigger ?? null,
             sg.sandboxDir ?? null,
           )
+        storeGate(this.db, id, sg.id, normalizeGate(
+          rawSubgoals[sg.sortOrder] as GateSpec, sg.kind, sg.sortOrder === preparedSubgoals.length - 1, runner.defaultGateMode,
+        ))
       }
+      if (!staged && !['idea', 'draft', 'backlog'].includes(reconciled.subPhase)) approveGates(this.db, id, now)
 
       for (const ref of input.refs ?? []) {
         const target = ref.target?.trim()
@@ -1437,6 +1520,16 @@ export class BoardService {
     const nextEffort = patch.reasoningEffort === null ? undefined : (patch.reasoningEffort !== undefined ? patch.reasoningEffort.trim() || undefined : task.reasoningEffort)
     const nextReuse = patch.reuseSession ?? task.reuseSession
     const nextUseWorktree = patch.useWorktree ?? Boolean(task.useWorktree)
+    const runner = runnerSettings(patch, task)
+    const bindingChanged = task.workspaceId !== wsId || task.workspacePath !== wsPath || nextUseWorktree !== Boolean(task.useWorktree)
+    const runnerChanged = runner.runnerMode !== task.runnerMode || runner.defaultGateMode !== task.defaultGateMode ||
+      runner.maxSubgoalAttempts !== task.maxSubgoalAttempts
+    if ((bindingChanged || runnerChanged) && task.executions.some((e) => e.endedAt === undefined && e.isolation)) {
+      throw new DomainError('isolation-running', 'Stop the isolated run before changing its workspace or mode.')
+    }
+    if (bindingChanged && task.worktreePath) {
+      throw new DomainError('worktree-bound', 'Clean up the existing worktree before changing the execution workspace.')
+    }
 
     let nextPermission = task.permission
     let permissionChanged = false
@@ -1551,6 +1644,13 @@ export class BoardService {
           taskId,
         )
 
+      if (runnerChanged) this.db.db.prepare(
+        'UPDATE tasks SET runner_mode=?, default_gate_mode=?, max_subgoal_attempts=? WHERE id=?',
+      ).run(runner.runnerMode, runner.defaultGateMode, runner.maxSubgoalAttempts, taskId)
+      if ((bindingChanged || runnerChanged) && task.approvedAt !== undefined &&
+          (!humanSource(source) || task.subgoals.some((sg) => sg.verifyCmd))) {
+        revokeGates(this.db, taskId, now, true)
+      }
       this.appendEvent(taskId, 'task_updated', source, { fields: Object.keys(patch) }, { createdAt: now })
       this.notifyRevision()
     })
@@ -1612,6 +1712,7 @@ export class BoardService {
       nextAction?: string | null
       summary?: string
       force?: boolean
+      approvalDigest?: string | null
       source?: MutationSource
       sortOrder?: number
     } = {},
@@ -1623,12 +1724,14 @@ export class BoardService {
     const source = options.source ?? 'ui'
     const now = this.now()
     const reconciled = reconcilePhaseStatus(targetPhase, options.subPhase)
+    if (task.subPhase === 'idea' && reconciled.subPhase === 'ready') {
+      throw new DomainError('plan-required', 'Review a draft before approving this idea.')
+    }
 
     if (
-      source === 'mcp' &&
-      task.phase === 'todo' &&
-      task.subPhase === 'draft' &&
-      !(reconciled.phase === 'todo' && reconciled.subPhase === 'draft')
+      !humanSource(source) && source !== 'scheduler' &&
+      task.approvedAt === undefined &&
+      !(reconciled.phase === 'todo' && reconciled.subPhase === task.subPhase)
     ) {
       throw new DomainError(
         'draft-approval-required',
@@ -1636,6 +1739,9 @@ export class BoardService {
       )
     }
 
+    if (!humanSource(source) && options.force) {
+      throw new DomainError('human-override-required', 'Only a human may bypass incomplete steps.')
+    }
     if (reconciled.phase === 'closed' && reconciled.subPhase !== 'cancelled') {
       const gate = canCloseTaskWithSubgoals(task.subgoals, Boolean(options.force))
       if (!gate.allowed) {
@@ -1698,6 +1804,11 @@ export class BoardService {
 
       if (reconciled.phase === 'needs_you') {
         this.clearSnoozeForTask(taskId, now)
+      }
+
+      if (reconciled.phase === 'todo') {
+        if (reconciled.subPhase === 'ready' && humanSource(source)) approveGates(this.db, taskId, now, options.approvalDigest)
+        else if (reconciled.subPhase !== 'ready') revokeGates(this.db, taskId, now)
       }
 
       if (isSettlingToNeedsYou && hasOpenExecution(task)) {
@@ -1964,6 +2075,13 @@ export class BoardService {
               break
             }
             const rec = reconcilePhaseStatus('todo', input.subPhase)
+            if (!humanSource(source) || task.subPhase === 'idea' || (rec.subPhase === 'ready' && task.subgoals.some((sg) => sg.verifyCmd))) {
+              // Commands must be visible for individual review, never approved in bulk.
+              skippedIds.push(task.id)
+              break
+            }
+            if (rec.subPhase === 'ready') approveGates(this.db, task.id, now)
+            else revokeGates(this.db, task.id, now)
             this.db.db
               .prepare('UPDATE tasks SET sub_phase = ?, status = ?, updated_at = ? WHERE id = ?')
               .run(rec.subPhase, rec.status, now, task.id)
@@ -1980,6 +2098,10 @@ export class BoardService {
             break
           }
           case 'set_workspace': {
+            if (task.worktreePath || task.subgoals.some((sg) => sg.verifyCmd)) {
+              skippedIds.push(task.id)
+              break
+            }
             this.db.db
               .prepare('UPDATE tasks SET workspace_id = ?, workspace_path = ?, workspace_label = ?, updated_at = ? WHERE id = ?')
               .run(resolvedWs?.workspaceId ?? null, resolvedWs?.workspacePath ?? null, resolvedWs?.workspaceLabel ?? null, now, task.id)
@@ -2126,6 +2248,78 @@ export class BoardService {
     return 'daily'
   }
 
+  async dispatchPlanner(taskId: string): Promise<{ task: TaskRecord; conversationId: string }> {
+    const task = this.getTask(taskId)
+    if (!task || task.phase !== 'todo' || task.subPhase !== 'idea' || task.archivedAt !== undefined) {
+      throw new DomainError('idea-required', 'Start planning from an unarchived idea.')
+    }
+    const lease = 'planner-launch:' + taskId
+    const now = this.now()
+    const reserved = this.db.db.prepare(
+      'INSERT INTO board_meta(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE CAST(value AS INTEGER)<?',
+    ).run(lease, String(now), now - 120_000)
+    if (!reserved.changes) throw new DomainError('planner-running', 'A planning session is already starting.')
+    try {
+      const { conversationId } = await this.agentBridge.startConversation({
+        title: 'Plan · ' + task.title, prompt: plannerPrompt(task),
+        projectId: matchProjectIdForWorkspace(task.workspaceId, task.workspacePath, this.listWorkspaces()),
+        model: task.model || this.defaultModel,
+      })
+      this.db.inTransaction(() => {
+        this.db.db.prepare(
+          "INSERT INTO task_conversations(task_id, subgoal_id, conversation_id, role, workspace_id, linked_at) VALUES (?, '', ?, 'planner', ?, ?)",
+        ).run(taskId, conversationId, task.workspaceId ?? null, this.now())
+        this.appendEvent(taskId, 'planner_dispatched', 'ui', { conversationId }, { conversationId })
+        this.notifyRevision()
+      })
+      return { task: this.getTask(taskId)!, conversationId }
+    } finally {
+      this.db.db.prepare('DELETE FROM board_meta WHERE key=? AND value=?').run(lease, String(now))
+    }
+  }
+
+  publishPlan(input: PlanInput, caller?: string): TaskRecord {
+    const session = restrictedSession(this.db, caller)
+    checkReadOnlySession(session, caller, 'plan_to_board', { taskId: input.taskId })
+    const id = input.taskId || session?.taskId
+    const task = id ? this.getTask(id) : undefined
+    if (id && !task) throw new DomainError('task-not-found', 'The target card no longer exists.')
+    if (task && (task.phase !== 'todo' || !['idea', 'draft'].includes(task.subPhase) || task.archivedAt !== undefined)) {
+      throw new DomainError('draft-required', 'Plans may be published only to an idea or draft.')
+    }
+    if (task && (task.subPhase === 'idea' || session?.role === 'planner')) {
+      const planner = task.conversations.filter((c) => c.role === 'planner').at(-1)
+      if (!caller || planner?.conversationId !== caller || task.subPhase !== 'idea') {
+        throw new DomainError('planner-mismatch', 'Only the assigned planner may submit the current idea once.')
+      }
+      if ((input.workspaceId && input.workspaceId !== task.workspaceId) ||
+          (input.workspacePath && pathComparisonKey(input.workspacePath) !== pathComparisonKey(task.workspacePath ?? ''))) {
+        throw new DomainError('planner-workspace', 'The planner cannot change the target workspace.')
+      }
+    }
+    const compiled = compilePlan(input, task)
+    if (!task) return this.createTask(compiled, 'mcp')
+    const binding = input.workspaceId || input.workspacePath
+      ? this.resolveWorkspaceBinding(input, this.listWorkspaces()) : task
+    const tags = input.tags ? this.resolveAgentTagPolicy(input.tags).applied : task.tags
+    const freeze = input.freeze !== undefined ? parseFreezeInput(input.freeze, 'mcp', this.now()) : task.freeze
+    return this.planBreakdown({ taskId: task.id, replace: true, subgoals: compiled.subgoals }, 'mcp', () => {
+      const result = this.db.db.prepare(`UPDATE tasks SET title=?, description=?, next_action=?, sub_phase='draft',
+        approved_at=NULL, workspace_id=?, workspace_path=?, workspace_label=?, priority=?, due_at=?, tags_json=?,
+        task_kind=?, freeze_json=?, prompt=? WHERE id=? AND phase='todo' AND sub_phase=? AND plan_revision=?`)
+        .run(compiled.title, compiled.description!, compiled.nextAction!, binding.workspaceId ?? null, binding.workspacePath ?? null,
+          binding.workspaceLabel ?? null, input.priority ?? task.priority, input.dueAt ?? task.dueAt ?? null, JSON.stringify(tags),
+          compiled.taskKind!, freeze ? JSON.stringify(freeze) : null, input.prompt ?? task.prompt, task.id, task.subPhase, task.planRevision)
+      if (!result.changes) throw new DomainError('plan-changed', 'The task changed while planning. Re-read the card.')
+      for (const ref of input.refs ?? []) {
+        this.db.db.prepare(
+          "INSERT OR IGNORE INTO task_refs (id, task_id, kind, target, label, added_by, created_at) VALUES (?, ?, ?, ?, ?, 'mcp', ?)",
+        ).run(randomUUID(), task.id, ref.kind, ref.target.trim(), ref.label?.trim() || null, this.now())
+      }
+      this.appendEvent(task.id, 'plan_compiled', 'mcp', { count: compiled.subgoals?.length }, { conversationId: caller })
+    })
+  }
+
   planBreakdown(
     input: {
       taskId?: string
@@ -2135,7 +2329,7 @@ export class BoardService {
       workspaceId?: string
       replace?: boolean
       linesText?: string
-      subgoals?: Array<{
+      subgoals?: Array<GateSpec & {
         id?: string
         title: string
         detail?: string
@@ -2153,6 +2347,7 @@ export class BoardService {
       }>
     },
     source: MutationSource = 'mcp',
+    applyPlan?: () => void,
   ): TaskRecord {
     let task: TaskRecord
     if (input.taskId) {
@@ -2188,7 +2383,7 @@ export class BoardService {
     const incoming = rawItems.map((sg, idx) => {
       const title = sg.title?.trim() ?? ''
       if (!title) throw new DomainError('invalid-subgoal', 'Subgoal title must not be blank.')
-      const rawSg = sg as Record<string, unknown>
+      const rawSg: Record<string, unknown> = { ...sg }
       const assignee: StepAssignee = isStepAssignee(rawSg.assignee) ? rawSg.assignee : defaultAssignee
       const reminderTime = typeof rawSg.reminderTime === 'string' && rawSg.reminderTime.trim() ? rawSg.reminderTime.trim() : undefined
       const remindCycle = isRemindCycle(rawSg.remindCycle) ? rawSg.remindCycle : reminderTime ? 'once' : undefined
@@ -2234,6 +2429,7 @@ export class BoardService {
       (task.taskKind === 'human' && incoming.some((s) => s.assignee === 'agent'))
 
     this.db.inTransaction(() => {
+      applyPlan?.()
       if (input.replace) {
         this.db.db.prepare('DELETE FROM task_subgoals WHERE task_id = ?').run(task.id)
       }
@@ -2264,7 +2460,13 @@ export class BoardService {
           sg.handoffTrigger ?? null,
           sg.sandboxDir ?? null,
         )
+        if (sg.sandboxDir) validateGatePath(sg.sandboxDir)
+        storeGate(this.db, task.id, sg.id, normalizeGate(
+          rawItems[sg.sortOrder - baseOrder] as GateSpec, sg.kind, sg.sortOrder - baseOrder === incoming.length - 1, task.defaultGateMode,
+        ))
       }
+      if (task.approvedAt !== undefined && (rawItems.some((sg) => (sg as GateSpec).verifyCmd) ||
+          (input.replace && !humanSource(source)))) revokeGates(this.db, task.id, now, true)
       this.db.db
         .prepare(
           `UPDATE tasks SET plan_revision = plan_revision + 1,
@@ -2288,7 +2490,7 @@ export class BoardService {
 
   addSubgoal(
     taskId: string,
-    input: {
+    input: GateSpec & {
       title: string
       detail?: string
       kind?: SubgoalKind
@@ -2371,6 +2573,10 @@ export class BoardService {
           `UPDATE tasks SET task_kind = CASE WHEN ? THEN 'relay' ELSE task_kind END, updated_at = ? WHERE id = ?`,
         )
         .run(promoteToRelay ? 1 : 0, now, taskId)
+      if (sandboxDir) validateGatePath(sandboxDir)
+      const gate = normalizeGate(input, input.kind ?? 'custom', true, task.defaultGateMode)
+      storeGate(this.db, taskId, id, gate)
+      if (gate.verifyCmd && task.approvedAt !== undefined) revokeGates(this.db, taskId, now, true)
       this.appendEvent(taskId, 'subgoal_added', source, { subgoalId: id, title, required: input.required !== false, assignee }, { subgoalId: id, createdAt: now })
       this.notifyRevision()
     })
@@ -2381,37 +2587,39 @@ export class BoardService {
   private updateSubgoalInternal(
     taskId: string,
     subgoalId: string,
-    patch: {
-      title?: string
-      detail?: string
-      kind?: SubgoalKind
-      required?: boolean
-      status?: SubgoalStatus
-      sortOrder?: number
-      dependencies?: string[]
-      summary?: string
-      assignee?: StepAssignee
-      reminderTime?: string | null
-      remindCycle?: RemindCycle | null
-      timeSlot?: string | null
-      stepNote?: string | null
-      stepPrompt?: string | null
-      handoffTrigger?: HandoffTrigger | null
-      sandboxDir?: string | null
-    },
+    patch: SubgoalPatch,
     source: MutationSource = 'ui',
+    claim?: GateClaim,
+    accepted?: ReviewDecision,
   ): { task: TaskRecord; autoDispatchSubgoalId?: string } {
-    const task = this.getTask(taskId)
+    this.flushHookEffects()
+    // Two workers may finish in different MCP processes. Read the graph after taking the writer
+    // lock, so the last writer sees every predecessor and queues exactly one join.
+    const autoDispatchSubgoalId = this.db.inTransaction(() =>
+      this.writeSubgoal(taskId, subgoalId, patch, source, claim, accepted))
+    this.syncTaskSpaceProjection(taskId)
+    return { task: this.getTask(taskId)!, autoDispatchSubgoalId }
+  }
+
+  private writeSubgoal(
+    taskId: string, subgoalId: string, patch: SubgoalPatch, source: MutationSource,
+    claim?: GateClaim, accepted?: ReviewDecision,
+  ): string | undefined {
+    const task = this.db.getTask(taskId)
     if (!task) throw new DomainError('task-not-found', `No task with id '${taskId}'.`)
     const sg = task.subgoals.find((item) => item.id === subgoalId)
     if (!sg) throw new DomainError('subgoal-not-found', `No subgoal '${subgoalId}' on task '${taskId}'.`)
 
+    if (sg.status === 'verifying' && !accepted && !(humanSource(source) && patch.status === 'open')) {
+      throw new DomainError('review-pending', 'Only the assigned reviewer may decide a pending review.')
+    }
+    if (patch.status === 'verifying') throw new DomainError('review-required', 'Submit done to request independent verification.')
     const nextTitle = patch.title !== undefined ? patch.title.trim() : sg.title
     if (!nextTitle) throw new DomainError('invalid-subgoal', 'Subgoal title must not be blank.')
     const nextDetail = patch.detail !== undefined ? patch.detail.trim() : sg.detail
     const nextKind = patch.kind ?? sg.kind
     const nextRequired = patch.required ?? sg.required
-    const nextStatus = patch.status ?? sg.status
+    let nextStatus = patch.status ?? sg.status
     const nextOrder = patch.sortOrder ?? sg.sortOrder
     const nextDeps = patch.dependencies ?? sg.dependencies
     const nextAssignee: StepAssignee =
@@ -2461,6 +2669,33 @@ export class BoardService {
           ? patch.sandboxDir.trim() || undefined
           : sg.sandboxDir
 
+    if (nextSandboxDir) validateGatePath(nextSandboxDir)
+    const gate = normalizeGate({
+      gateMode: patch.gateMode ?? sg.gateMode,
+      verifyCmd: patch.verifyCmd ?? sg.verifyCmd,
+      expectedRefs: patch.expectedRefs ?? sg.expectedRefs,
+    }, nextKind, nextOrder === task.subgoals.length - 1, task.defaultGateMode)
+    const contractChanged = gate.gateMode !== sg.gateMode || gate.verifyCmd !== (sg.verifyCmd ?? '') ||
+      JSON.stringify(gate.expectedRefs) !== JSON.stringify(sg.expectedRefs ?? []) || nextSandboxDir !== sg.sandboxDir
+    const reapprove = contractChanged && Boolean(sg.verifyCmd || gate.verifyCmd || !humanSource(source))
+    if (contractChanged && patch.status === 'done') {
+      throw new DomainError('gate-changed', 'Save and review the changed gate before requesting completion.')
+    }
+    if (contractChanged && sg.status === 'done') nextStatus = 'open'
+    const completing = nextStatus === 'done' && sg.status !== 'done'
+    if (completing && (patch.dependencies || patch.assignee || patch.required !== undefined)) {
+      throw new DomainError('gate-changed', 'Save ownership and prerequisites before requesting completion.')
+    }
+    if (!accepted && (completing || (patch.status === 'in_progress' && sg.status !== patch.status)) && !unblockedSubgoals(task.subgoals).some((s) => s.id === sg.id)) {
+      throw new DomainError('subgoal-blocked', 'Complete all prerequisites before starting this step.')
+    }
+    if (!humanSource(source) && (
+      (sg.assignee === 'human' && (patch.status || patch.assignee)) ||
+      (sg.required && (patch.required === false || patch.status === 'skipped')) ||
+      (patch.dependencies !== undefined && task.approvedAt !== undefined) ||
+      (patch.assignee !== undefined && sg.assignee !== patch.assignee && task.approvedAt !== undefined)
+    )) throw new DomainError('human-override-required', 'Agents cannot bypass human steps or approved dependencies.')
+    if (completing && !accepted) this.checkCompletion(task, sg, source, claim)
     const depCheck = checkSubgoalDependencies(
       task.subgoals.map((item) => (item.id === subgoalId ? { id: item.id, dependencies: nextDeps } : { id: item.id, dependencies: item.dependencies })),
     )
@@ -2528,18 +2763,40 @@ export class BoardService {
           ? 'relay'
           : (task.taskKind ?? 'agent')
 
-    if (
-      effectiveTaskKind === 'relay' &&
-      task.phase !== 'closed' &&
-      (patch.status === 'done' || patch.status === 'skipped')
+    const parallelCompletion = task.runnerMode === 'parallel' && task.approvedAt !== undefined && task.phase !== 'closed' &&
+      (completing || (patch.status === 'skipped' && sg.status !== 'skipped'))
+    const nextBranches: SubgoalRecord[] = []
+    if (parallelCompletion) {
+      const ready = unblockedSubgoals(simulated)
+      const remaining = ready.filter((s) => s.status === 'open' && s.assignee !== 'human' && s.gateMode !== 'manual')
+      const resuming = this.db.db.prepare(
+        "SELECT 1 FROM task_baton_queue WHERE task_id=? AND subgoal_id<>? AND kind='overflow' AND state IN ('pending','claimed')",
+      ).get(taskId, subgoalId)
+      const others = Boolean(resuming) || task.executions.some((e) => e.endedAt === undefined && e.subgoalId !== subgoalId)
+      if (task.subPhase !== 'blocked' && task.phase !== 'on_hold') {
+        if (rollup.readyForReview && !others) {
+          relayPhaseTarget = reconcilePhaseStatus('needs_you', 'review')
+        } else {
+          const work = remaining.filter((s) => s.gateMode !== 'review')
+          if (work.length) nextBranches.push(...work)
+          else if (!others) nextBranches.push(...remaining.slice(0, 1))
+          if (nextBranches.length || others) relayPhaseTarget = reconcilePhaseStatus('active', 'running')
+          else if (ready.some((s) => s.assignee === 'human' || s.gateMode === 'manual')) {
+            relayPhaseTarget = reconcilePhaseStatus('needs_you', 'human_turn')
+          } else if (!rollup.readyForReview) relayPhaseTarget = reconcilePhaseStatus('needs_you', 'blocked')
+        }
+      }
+    } else if (
+      (effectiveTaskKind === 'relay' || sg.gateMode === 'manual' || nextExecutableStep({ subgoals: simulated })?.gateMode === 'manual') &&
+      task.approvedAt !== undefined && task.phase !== 'closed' && task.phase !== 'on_hold' &&
+      !contractChanged && (completing || (patch.status === 'skipped' && sg.status !== 'skipped'))
     ) {
-      const sortedSim = [...simulated].sort((a, b) => a.sortOrder - b.sortOrder)
-      const nextOpen = sortedSim.find((item) => item.status === 'open' || item.status === 'in_progress')
+      const nextOpen = nextExecutableStep({ subgoals: simulated })
       if (!nextOpen) {
         if (rollup.readyForReview) {
           relayPhaseTarget = reconcilePhaseStatus('needs_you', 'review')
         }
-      } else if ((nextOpen.assignee ?? 'agent') === 'human') {
+      } else if (nextOpen.assignee === 'human' || nextOpen.gateMode === 'manual') {
         relayPhaseTarget = reconcilePhaseStatus('needs_you', 'human_turn')
         if (nextOpen.reminderTime) {
           const built = this.buildRemindRuleFromStep(nextOpen.reminderTime, nextOpen.remindCycle ?? 'once', now, task.schedule)
@@ -2552,135 +2809,147 @@ export class BoardService {
       } else {
         // Next baton is an Agent step
         relayPhaseTarget = reconcilePhaseStatus('todo', 'ready')
-        if (nextOpen.handoffTrigger === 'auto') {
+        if (nextOpen.handoffTrigger === 'auto' && task.runnerMode !== 'manual') {
           autoDispatchSubgoalId = nextOpen.id
         }
       }
-    } else if (shouldRollToReview) {
+    } else if ((shouldRollToReview || (accepted && rollup.readyForReview)) && task.approvedAt !== undefined && completing) {
       relayPhaseTarget = reconcilePhaseStatus('needs_you', 'review')
+    } else if (accepted) {
+      const next = nextExecutableStep({ subgoals: simulated })
+      relayPhaseTarget = next?.assignee === 'human' || next?.gateMode === 'manual'
+        ? reconcilePhaseStatus('needs_you', 'human_turn')
+        : reconcilePhaseStatus('todo', 'ready')
+      if (next && task.runnerMode !== 'manual' && relayPhaseTarget.phase === 'todo') autoDispatchSubgoalId = next.id
     }
 
-    this.db.inTransaction(() => {
+    if (accepted) {
+      storeReviewDecision(this.db, taskId, subgoalId, accepted)
+      this.appendEvent(taskId, 'review_verdict', source, { receipt: accepted.receipt, human: accepted.human },
+        { subgoalId, conversationId: accepted.link.conversationId, createdAt: now })
+    }
+    if (claim) this.verifier.record(taskId, subgoalId, claim)
+    if (contractChanged) {
+      storeGate(this.db, taskId, subgoalId, gate)
+      if (reapprove && task.approvedAt !== undefined) revokeGates(this.db, taskId, now, true)
+    }
+    if (!contractChanged && patch.status === 'open' && humanSource(source)) {
+      this.db.db.prepare('UPDATE task_subgoals SET gate_lease=NULL, gate_started_at=NULL, attempt_count=0, last_gate_receipt_json=NULL WHERE task_id=? AND id=?')
+        .run(taskId, subgoalId)
+    }
+    if (parallelCompletion) {
+      const current = task.executions.find((e) => e.endedAt === undefined && e.subgoalId === subgoalId)
+      if (current) {
+        this.db.db.prepare("UPDATE task_executions SET ended_at=?, result='succeeded', summary=COALESCE(?,summary) WHERE id=? AND ended_at IS NULL")
+          .run(now, cleanSummary ?? null, current.id)
+        if (cleanSummary) this.syncExecutionSummaryToConversation(taskId, current.conversationId, subgoalId, cleanSummary, true)
+      }
+      for (const branch of nextBranches) enqueueBaton(this.db, taskId, branch.id, 'parallel', now)
+    }
+    if (autoDispatchSubgoalId) {
+      if (accepted && effectiveTaskKind !== 'relay') enqueueBaton(this.db, taskId, '', 'review_resume', now)
+      else enqueueBaton(this.db, taskId, autoDispatchSubgoalId, 'relay', now)
+    }
+    this.db.db
+      .prepare(
+        `UPDATE task_subgoals SET
+          title = ?, detail = ?, kind = ?, required = ?, status = ?, sort_order = ?, dependencies_json = ?, closed_at = ?,
+          assignee = ?, reminder_time = ?, remind_cycle = ?, time_slot = ?, step_note = ?, step_prompt = ?, handoff_trigger = ?, sandbox_dir = ?
+         WHERE id = ? AND task_id = ?`,
+      )
+      .run(
+        nextTitle,
+        nextDetail,
+        nextKind,
+        nextRequired ? 1 : 0,
+        nextStatus,
+        nextOrder,
+        JSON.stringify(nextDeps),
+        closedAt,
+        nextAssignee,
+        nextReminderTime ?? null,
+        nextRemindCycle ?? null,
+        nextTimeSlot ?? null,
+        nextStepNote ?? null,
+        nextStepPrompt ?? null,
+        nextHandoffTrigger ?? null,
+        nextSandboxDir ?? null,
+        subgoalId,
+        taskId,
+      )
+
+    if (relayPhaseTarget && relayPhaseTarget.phase === 'needs_you' && relayPhaseTarget.subPhase === 'review') {
+      const openExecs = task.executions.filter((e) => e.endedAt === undefined)
       this.db.db
         .prepare(
-          `UPDATE task_subgoals SET
-            title = ?, detail = ?, kind = ?, required = ?, status = ?, sort_order = ?, dependencies_json = ?, closed_at = ?,
-            assignee = ?, reminder_time = ?, remind_cycle = ?, time_slot = ?, step_note = ?, step_prompt = ?, handoff_trigger = ?, sandbox_dir = ?
-           WHERE id = ? AND task_id = ?`,
+          `UPDATE task_executions
+           SET ended_at = ?, result = 'succeeded',
+               summary = CASE WHEN ? IS NOT NULL THEN ? ELSE summary END
+           WHERE task_id = ? AND ended_at IS NULL`,
         )
-        .run(
-          nextTitle,
-          nextDetail,
-          nextKind,
-          nextRequired ? 1 : 0,
-          nextStatus,
-          nextOrder,
-          JSON.stringify(nextDeps),
-          closedAt,
-          nextAssignee,
-          nextReminderTime ?? null,
-          nextRemindCycle ?? null,
-          nextTimeSlot ?? null,
-          nextStepNote ?? null,
-          nextStepPrompt ?? null,
-          nextHandoffTrigger ?? null,
-          nextSandboxDir ?? null,
-          subgoalId,
-          taskId,
-        )
-
-      if (relayPhaseTarget && relayPhaseTarget.phase === 'needs_you' && relayPhaseTarget.subPhase === 'review') {
-        const openExecs = task.executions.filter((e) => e.endedAt === undefined)
-        this.db.db
-          .prepare(
-            `UPDATE task_executions
-             SET ended_at = ?, result = 'succeeded',
-                 summary = CASE WHEN ? IS NOT NULL THEN ? ELSE summary END
-             WHERE task_id = ? AND ended_at IS NULL`,
-          )
-          .run(now, cleanSummary ?? null, cleanSummary ?? null, taskId)
-        if (cleanSummary) {
-          for (const ex of openExecs) {
-            this.syncExecutionSummaryToConversation(taskId, ex.conversationId, ex.subgoalId, cleanSummary, true)
-          }
+        .run(now, cleanSummary ?? null, cleanSummary ?? null, taskId)
+      if (cleanSummary) {
+        for (const ex of openExecs) {
+          this.syncExecutionSummaryToConversation(taskId, ex.conversationId, ex.subgoalId, cleanSummary, true)
         }
-        this.db.db
-          .prepare('UPDATE tasks SET phase = ?, sub_phase = ?, status = ?, blocked_reason = NULL, task_kind = ?, updated_at = ? WHERE id = ?')
-          .run(relayPhaseTarget.phase, relayPhaseTarget.subPhase, relayPhaseTarget.status, effectiveTaskKind, now, taskId)
-        this.clearSnoozeForTask(taskId, now)
-        this.appendEvent(
-          taskId,
-          'subgoals_ready_for_review',
-          source,
-          { requiredDone: rollup.requiredDone, requiredTotal: rollup.requiredTotal, ...(cleanSummary ? { summary: cleanSummary } : {}) },
-          { subgoalId, createdAt: now },
-        )
-      } else if (relayPhaseTarget) {
-        this.db.db
-          .prepare('UPDATE tasks SET phase = ?, sub_phase = ?, status = ?, blocked_reason = NULL, task_kind = ?, updated_at = ? WHERE id = ?')
-          .run(relayPhaseTarget.phase, relayPhaseTarget.subPhase, relayPhaseTarget.status, effectiveTaskKind, now, taskId)
-        if (relayPhaseTarget.phase === 'needs_you') {
-          this.clearSnoozeForTask(taskId, now)
-        }
-      } else {
-        this.db.db.prepare('UPDATE tasks SET task_kind = ?, updated_at = ? WHERE id = ?').run(effectiveTaskKind, now, taskId)
       }
-
-      if (syncedScheduleJson !== undefined) {
-        this.db.db
-          .prepare('UPDATE tasks SET schedule_json = ?, reminded_at = NULL WHERE id = ?')
-          .run(syncedScheduleJson, taskId)
-      }
-      if (syncedReminderAt !== undefined) {
-        this.db.db
-          .prepare('UPDATE tasks SET reminder_at = ?, reminded_at = NULL WHERE id = ?')
-          .run(syncedReminderAt, taskId)
-      }
-      if (syncedTimeSlot !== undefined) {
-        this.db.db.prepare('UPDATE tasks SET time_slot = ? WHERE id = ?').run(syncedTimeSlot, taskId)
-      }
-
+      this.db.db
+        .prepare('UPDATE tasks SET phase = ?, sub_phase = ?, status = ?, blocked_reason = NULL, task_kind = ?, updated_at = ? WHERE id = ?')
+        .run(relayPhaseTarget.phase, relayPhaseTarget.subPhase, relayPhaseTarget.status, effectiveTaskKind, now, taskId)
+      this.clearSnoozeForTask(taskId, now)
       this.appendEvent(
         taskId,
-        'subgoal_updated',
+        'subgoals_ready_for_review',
         source,
-        {
-          subgoalId,
-          status: nextStatus,
-          required: nextRequired,
-          assignee: nextAssignee,
-          ...(nextReminderTime ? { reminderTime: nextReminderTime } : {}),
-        },
+        { requiredDone: rollup.requiredDone, requiredTotal: rollup.requiredTotal, ...(cleanSummary ? { summary: cleanSummary } : {}) },
         { subgoalId, createdAt: now },
       )
-      this.notifyRevision()
-    })
+    } else if (relayPhaseTarget) {
+      this.db.db
+        .prepare('UPDATE tasks SET phase = ?, sub_phase = ?, status = ?, blocked_reason = NULL, task_kind = ?, updated_at = ? WHERE id = ?')
+        .run(relayPhaseTarget.phase, relayPhaseTarget.subPhase, relayPhaseTarget.status, effectiveTaskKind, now, taskId)
+      if (relayPhaseTarget.phase === 'needs_you') {
+        this.clearSnoozeForTask(taskId, now)
+      }
+    } else {
+      this.db.db.prepare('UPDATE tasks SET task_kind = ?, updated_at = ? WHERE id = ?').run(effectiveTaskKind, now, taskId)
+    }
 
-    this.syncTaskSpaceProjection(taskId)
-    return { task: this.getTask(taskId)!, autoDispatchSubgoalId }
+    if (syncedScheduleJson !== undefined) {
+      this.db.db
+        .prepare('UPDATE tasks SET schedule_json = ?, reminded_at = NULL WHERE id = ?')
+        .run(syncedScheduleJson, taskId)
+    }
+    if (syncedReminderAt !== undefined) {
+      this.db.db
+        .prepare('UPDATE tasks SET reminder_at = ?, reminded_at = NULL WHERE id = ?')
+        .run(syncedReminderAt, taskId)
+    }
+    if (syncedTimeSlot !== undefined) {
+      this.db.db.prepare('UPDATE tasks SET time_slot = ? WHERE id = ?').run(syncedTimeSlot, taskId)
+    }
+
+    this.appendEvent(
+      taskId,
+      'subgoal_updated',
+      source,
+      {
+        subgoalId,
+        status: nextStatus,
+        required: nextRequired,
+        assignee: nextAssignee,
+        ...(nextReminderTime ? { reminderTime: nextReminderTime } : {}),
+      },
+      { subgoalId, createdAt: now },
+    )
+    this.notifyRevision()
+    return autoDispatchSubgoalId
   }
 
   updateSubgoal(
     taskId: string,
     subgoalId: string,
-    patch: {
-      title?: string
-      detail?: string
-      kind?: SubgoalKind
-      required?: boolean
-      status?: SubgoalStatus
-      sortOrder?: number
-      dependencies?: string[]
-      summary?: string
-      assignee?: StepAssignee
-      reminderTime?: string | null
-      remindCycle?: RemindCycle | null
-      timeSlot?: string | null
-      stepNote?: string | null
-      stepPrompt?: string | null
-      handoffTrigger?: HandoffTrigger | null
-      sandboxDir?: string | null
-    },
+    patch: SubgoalPatch,
     source: MutationSource = 'ui',
   ): TaskRecord {
     return this.updateSubgoalInternal(taskId, subgoalId, patch, source).task
@@ -2692,30 +2961,188 @@ export class BoardService {
     patch: Parameters<BoardService['updateSubgoal']>[2],
     source: MutationSource = 'ui',
   ): Promise<{ task: TaskRecord; dispatchedConversationId?: string }> {
-    const { task, autoDispatchSubgoalId } = this.updateSubgoalInternal(taskId, subgoalId, patch, source)
-    if (autoDispatchSubgoalId && !hasOpenExecution(task) && (task.workspaceId || task.workspacePath)) {
-      try {
-        const res = await this.dispatchTask(taskId, {
-          subgoalId: autoDispatchSubgoalId,
-          mode: 'new',
-          source,
-        })
-        return { task: res.task, dispatchedConversationId: res.conversationId }
-      } catch {
-        // Keep task in todo/ready if dispatch is blocked (e.g. permission pending)
+    const before = this.getTask(taskId)
+    const step = before?.subgoals.find((item) => item.id === subgoalId)
+    let claim: GateClaim | undefined
+    if (before && step && patch.status === 'done' && step.status !== 'done') {
+      if (patch.verifyCmd !== undefined || patch.expectedRefs !== undefined || patch.sandboxDir !== undefined ||
+          patch.gateMode !== undefined || patch.dependencies || patch.assignee || patch.required !== undefined) {
+        throw new DomainError('gate-changed', 'Save the gate separately before requesting completion.')
+      }
+      this.checkCompletion(before, step, source, undefined, true)
+      if (step.gateMode === 'review' || step.verifyCmd || step.expectedRefs?.length) {
+        claim = await this.verifier.verify(taskId, subgoalId)
+        if (!claim.receipt.passed) this.rejectGate(before, step, claim, source)
       }
     }
-    return { task }
+    try {
+      if (before && step?.gateMode === 'review' && claim) return { task: this.queueStepReview(before, step, claim, source) }
+      const { task, autoDispatchSubgoalId } = this.updateSubgoalInternal(taskId, subgoalId, patch, source, claim)
+      if (task.runnerMode === 'parallel' && patch.status === 'done') requestBatonWake(this.db.dbPath)
+      if (autoDispatchSubgoalId && !hasOpenExecution(task) && !requestBatonWake(this.db.dbPath) && humanSource(source)) {
+        const [dispatchedConversationId] = await this.drainBatons(taskId)
+        return { task: this.getTask(taskId)!, dispatchedConversationId }
+      }
+      return { task }
+    } catch (error) {
+      if (claim) this.verifier.release(taskId, subgoalId, claim.lease)
+      throw error
+    }
+  }
+
+  private checkCompletion(
+    task: TaskRecord, step: SubgoalRecord, source: MutationSource, claim?: GateClaim, beforeVerification = false,
+  ): void {
+    if (task.archivedAt !== undefined || task.phase === 'closed') throw new DomainError('gate-inactive', 'Reopen the task first.')
+    if (!unblockedSubgoals(task.subgoals).some((sg) => sg.id === step.id)) {
+      throw new DomainError('subgoal-blocked', 'Complete the dependencies before submitting this step.')
+    }
+    if ((step.assignee === 'human' || step.gateMode === 'manual') && !humanSource(source)) {
+      throw new DomainError('human-override-required', 'A human must confirm this step.')
+    }
+    if (step.gateMode === 'review' && task.runnerMode === 'parallel' &&
+        task.executions.some((e) => e.endedAt === undefined && e.subgoalId !== step.id)) {
+      throw new DomainError('execution-open', 'Wait for active branches before submitting a review.')
+    }
+    if (step.gateMode === 'review' && !beforeVerification) throw new DomainError('review-required', 'This step requires an independent verdict.')
+    if (step.gateMode === 'review' || step.verifyCmd || step.expectedRefs?.length) {
+      if (task.approvedAt === undefined) throw new DomainError('command-approval-required', 'Approve this draft as Ready before checking files or commands.')
+      if (!claim?.receipt.passed && !beforeVerification) throw new DomainError('gate-required', 'Use the async verification action to complete this step.')
+    }
+  }
+
+  private queueStepReview(task: TaskRecord, step: SubgoalRecord, claim: GateClaim, source: MutationSource): TaskRecord {
+    const now = this.now()
+    this.db.inTransaction(() => {
+      const current = this.db.getTask(task.id)
+      if (!current || current.approvedAt === undefined || current.archivedAt !== undefined || current.phase === 'closed' ||
+          !unblockedSubgoals(current.subgoals).some((sg) => sg.id === step.id && sg.gateMode === 'review')) {
+        throw new DomainError('gate-changed', 'This review no longer matches the approved plan.')
+      }
+      this.verifier.record(task.id, step.id, { ...claim, receipt: {
+        ...claim.receipt, passed: false, reviewState: 'pending', summary: 'Awaiting independent review.',
+      } })
+      this.db.db.prepare("UPDATE task_subgoals SET status='verifying' WHERE task_id=? AND id=?").run(task.id, step.id)
+      this.db.db.prepare("UPDATE tasks SET phase='active', sub_phase='verifying', status='in_progress', blocked_reason=NULL, updated_at=? WHERE id=?")
+        .run(now, task.id)
+      enqueueBaton(this.db, task.id, step.id, 'review', now)
+      this.appendEvent(task.id, 'review_queued', source, { attempt: claim.receipt.attempt }, { subgoalId: step.id, createdAt: now })
+      this.notifyRevision()
+    })
+    this.syncTaskSpaceProjection(task.id)
+    if (!hasOpenExecution(task)) requestBatonWake(this.db.dbPath)
+    return this.getTask(task.id)!
+  }
+
+  submitSubgoalVerdict(taskId: string, subgoalId: string, input: VerdictInput, caller: string): TaskRecord {
+    return this.resolveStepReview(taskId, subgoalId, input, caller, false)
+  }
+
+  confirmStepReview(taskId: string, subgoalId: string, input: VerdictInput): TaskRecord {
+    return this.resolveStepReview(taskId, subgoalId, input, undefined, true)
+  }
+
+  private resolveStepReview(
+    taskId: string, subgoalId: string, input: VerdictInput, caller: string | undefined, human: boolean,
+  ): TaskRecord {
+    const task = this.getTask(taskId)
+    const step = task?.subgoals.find((s) => s.id === subgoalId)
+    if (!task || !step) throw new DomainError('subgoal-not-found', 'Check the task and subgoal IDs.')
+    const now = this.now()
+    const decision = decideReview(task, step, input, caller, human, now)
+    const { receipt } = decision
+    const source = human ? 'ui' : 'mcp'
+    if (receipt.passed) {
+      const result = this.updateSubgoalInternal(taskId, subgoalId, {
+        status: 'done', summary: receipt.summary,
+      }, source, undefined, decision)
+      requestBatonWake(this.db.dbPath)
+      return result.task
+    }
+
+    const hold = receipt.reviewState === 'needs_human'
+    const blocked = !hold && receipt.attempt >= (task.maxSubgoalAttempts ?? 3)
+    const rework = !hold && !blocked && task.runnerMode !== 'manual'
+    const rec = rework ? reconcilePhaseStatus('todo', 'ready') :
+      reconcilePhaseStatus('needs_you', blocked ? 'blocked' : 'needs_input')
+    const message = hold ? 'Reviewer model changed. Please review the evidence.' :
+      (receipt.issues ?? []).join('\n').slice(0, 4000)
+    this.db.inTransaction(() => {
+      storeReviewDecision(this.db, taskId, subgoalId, decision)
+      if (!hold) this.db.db.prepare("UPDATE task_subgoals SET status='open', closed_at=NULL WHERE task_id=? AND id=?")
+        .run(taskId, subgoalId)
+      this.db.db.prepare('UPDATE tasks SET phase=?, sub_phase=?, status=?, blocked_reason=?, updated_at=? WHERE id=?')
+        .run(rec.phase, rec.subPhase, rec.status, message, now, taskId)
+      if (rework) {
+        enqueueBaton(this.db, taskId, subgoalId, 'review_rework', now, {
+          instruction: 'Rework the deliverables for ' + step.title + '. Resolve all defects and resubmit this step for independent review.\n' + message,
+        })
+      } else this.clearSnoozeForTask(taskId, now)
+      this.appendEvent(taskId, 'review_verdict', source, { receipt, blocked, human }, { subgoalId, conversationId: caller, createdAt: now })
+      this.notifyRevision()
+    })
+    if (rework) requestBatonWake(this.db.dbPath)
+    this.syncTaskSpaceProjection(taskId)
+    return this.getTask(taskId)!
+  }
+
+  private rejectGate(task: TaskRecord, step: SubgoalRecord, claim: GateClaim, source: MutationSource): never {
+    const { receipt } = claim
+    const blocked = receipt.attempt >= (task.maxSubgoalAttempts ?? 3)
+    const now = this.now()
+    this.db.inTransaction(() => {
+      this.verifier.record(task.id, step.id, claim)
+      if (blocked) {
+        cancelBatons(this.db, task.id, now)
+        this.db.db.prepare("UPDATE tasks SET phase='needs_you', sub_phase='blocked', status='in_progress', blocked_reason=?, updated_at=? WHERE id=?")
+          .run(step.title + ' · ' + receipt.summary, now, task.id)
+        this.clearSnoozeForTask(task.id, now)
+      } else {
+        this.db.db.prepare('UPDATE tasks SET updated_at=? WHERE id=?').run(now, task.id)
+      }
+      this.appendEvent(task.id, 'gate_failed', source, { attempt: receipt.attempt, blocked, summary: receipt.summary }, { subgoalId: step.id, createdAt: now })
+      this.notifyRevision()
+    })
+    this.syncTaskSpaceProjection(task.id)
+    throw new DomainError(blocked ? 'gate-blocked' : 'gate-failed', [receipt.summary, receipt.outputTail].filter(Boolean).join('\n'))
+  }
+
+  async drainBatons(taskId?: string): Promise<string[]> {
+    const launched: string[] = []
+    for (let index = 0; index < 32; index++) {
+      const baton = claimBaton(this.db, this.now(), taskId)
+      if (!baton) break
+      try {
+        const result = baton.kind === 'review'
+          ? await this.dispatchAdversarialReview(baton.taskId, { source: 'scheduler', subgoalId: baton.subgoalId }, baton)
+          : await this.dispatchTask(baton.taskId, {
+              subgoalId: baton.subgoalId || undefined, mode: 'new', source: 'scheduler', initiatedBy: baton.kind,
+              extraInstruction: baton.payload.instruction,
+            }, baton)
+        launched.push(result.conversationId)
+      } catch (error) {
+        failBaton(this.db, baton, this.now(), error)
+        if (baton.kind === 'review' && !(error instanceof DomainError && error.code === 'baton-expired')) {
+          this.failReviewLaunch(baton.taskId, baton.subgoalId, 'Review could not start. Please retry the step.')
+        }
+        if (error instanceof DomainError && error.code === 'execution-open') break
+      }
+    }
+    return launched
   }
 
   deleteSubgoal(taskId: string, subgoalId: string, source: MutationSource = 'ui'): TaskRecord {
     const task = this.getTask(taskId)
     if (!task) throw new DomainError('task-not-found', `No task with id '${taskId}'.`)
+    if (!humanSource(source) && task.approvedAt !== undefined) {
+      throw new DomainError('human-override-required', 'Only a human can remove an approved step.')
+    }
     const remaining = task.subgoals.filter((sg) => sg.id !== subgoalId)
     const rollup = computeSubgoalRollup(remaining)
     const shouldRollToReview = rollup.readyForReview && task.phase === 'active'
     const now = this.now()
     this.db.inTransaction(() => {
+      cancelBatons(this.db, taskId, now, subgoalId)
       this.db.db.prepare('DELETE FROM task_subgoals WHERE id = ? AND task_id = ?').run(subgoalId, taskId)
       for (const sg of remaining) {
         if (sg.dependencies.includes(subgoalId)) {
@@ -3222,14 +3649,37 @@ export class BoardService {
   }
 
   // --- Dispatch / Resume / Rework ---
+  private async launchParallelGroup(task: TaskRecord, steps: SubgoalRecord[], options: DispatchOptions): Promise<DispatchResult> {
+    const calls = steps.map((step) => this.dispatchTask(task.id, {
+      ...options, mode: 'new', conversationId: undefined, subgoalId: step.id, runGroupId: task.id,
+    }))
+    const launched = await Promise.allSettled(calls)
+    const branches = launched.flatMap((result, i) => result.status === 'fulfilled' ? [{
+      executionId: result.value.executionId, conversationId: result.value.conversationId, subgoalId: steps[i].id,
+    }] : [])
+    const failure = launched.find((entry) => entry.status === 'rejected')
+    if (failure && !branches.length) throw failure.reason
+    if (failure) {
+      this.db.inTransaction(() => {
+        this.db.db.prepare("UPDATE tasks SET phase='needs_you', sub_phase='blocked', blocked_reason=?, updated_at=? WHERE id=?")
+          .run('One or more parallel steps could not start. Check the step directories.', this.now(), task.id)
+        this.appendEvent(task.id, 'parallel_launch_incomplete', options.source ?? 'ui',
+          { launched: branches.length, requested: steps.length })
+        this.notifyRevision()
+      })
+    }
+    return { task: this.getTask(task.id)!, ...branches[0], action: 'new', branches }
+  }
+
   async dispatchTask(
     taskId: string,
     options: DispatchOptions = {},
-  ): Promise<{ task: TaskRecord; executionId: string; conversationId: string; action: 'new' | 'resume' | 'rework' }> {
+    baton?: Baton,
+  ): Promise<DispatchResult> {
     const task = this.getTask(taskId)
     if (!task) throw new DomainError('task-not-found', `No task with id '${taskId}'.`)
     if (task.archivedAt !== undefined) throw new DomainError('task-archived', 'Cannot dispatch an archived task.')
-    if (task.phase === 'todo' && task.subPhase === 'draft') {
+    if (task.approvedAt === undefined || (task.phase === 'todo' && task.subPhase !== 'ready')) {
       throw new DomainError(
         'draft-not-approved',
         'This todo is an AI draft. Review it and approve it to Ready before dispatching.',
@@ -3252,8 +3702,38 @@ export class BoardService {
       )
     }
 
-    const mode = options.mode ?? 'auto'
-    const subgoal = options.subgoalId ? task.subgoals.find((s) => s.id === options.subgoalId) : undefined
+    const parallel = task.runnerMode === 'parallel'
+    const mode = parallel ? 'new' : options.mode ?? 'auto'
+    const legacyRecurring = options.source === 'scheduler' && task.schedule && isRecurringSchedule(task.schedule)
+    if (task.phase === 'closed' && !legacyRecurring) throw new DomainError('task-closed', 'Reopen this task before dispatching.')
+    if (task.subgoals.some((s) => s.status === 'verifying')) throw new DomainError('review-pending', 'Wait for the current review.')
+    if (task.taskKind === 'human') throw new DomainError('human-only', 'Use preparation for human-owned tasks.')
+    if (parallel && !options.subgoalId) {
+      if (hasOpenExecution(task)) throw new DomainError('execution-open', 'This task is already running.')
+      const eligible = unblockedSubgoals(task.subgoals).filter((s) => s.assignee !== 'human' && s.gateMode !== 'manual')
+      if (!eligible.length) throw new DomainError('subgoal-blocked', 'No unblocked agent steps are available.')
+      const steps = eligible.filter((s) => s.gateMode !== 'review')
+      return this.launchParallelGroup(task, steps.length ? steps : eligible.slice(0, 1), options)
+    }
+    const nextStep = nextExecutableStep(task)
+    const subgoal = options.subgoalId ? task.subgoals.find((s) => s.id === options.subgoalId)
+      : task.taskKind === 'relay' ? nextStep : undefined
+    if (subgoal?.assignee === 'human' || subgoal?.gateMode === 'manual' ||
+        (!parallel && (nextStep?.assignee === 'human' || nextStep?.gateMode === 'manual'))) {
+      throw new DomainError('human-turn', 'A human owns the next step.')
+    }
+    if (subgoal && mode !== 'rework' && !unblockedSubgoals(task.subgoals).some((s) => s.id === subgoal.id)) {
+      throw new DomainError('subgoal-blocked', 'Choose an unfinished step with completed prerequisites.')
+    }
+    if (!subgoal && task.subgoalRollup.requiredRemaining > 0 && !nextStep) {
+      throw new DomainError('subgoal-blocked', 'There are no executable steps. Check the prerequisites.')
+    }
+    if (task.subgoals.some((s) => s.status !== 'done' && (s.attemptCount ?? 0) >= (task.maxSubgoalAttempts ?? 3))) {
+      throw new DomainError('gate-blocked', 'Reopen the blocked step to reset its verification attempts.')
+    }
+    if (task.subgoals.some((s) => s.verifyCmd) && options.useWorktree !== undefined && options.useWorktree !== !!task.useWorktree) {
+      throw new DomainError('command-approval-required', 'Review the new execution directory before dispatching.')
+    }
     if (options.subgoalId && !subgoal) {
       throw new DomainError('subgoal-not-found', `No subgoal '${options.subgoalId}' on task '${taskId}'.`)
     }
@@ -3262,7 +3742,7 @@ export class BoardService {
       throw new DomainError('rework-instructions-required', 'Rework requires non-empty reworkInstructions.')
     }
 
-    if (hasOpenExecution(task)) {
+    if (executionConflict(task, subgoal)) {
       throw new DomainError('execution-open', 'Task already has an open running execution.')
     }
 
@@ -3305,8 +3785,7 @@ export class BoardService {
       const candidate =
         options.conversationId?.trim() ||
         reusableSessionId(task, idleSessionIds, { force: true, subgoalId: options.subgoalId }) ||
-        task.conversations.find((c) => (options.subgoalId ? c.subgoalId === options.subgoalId : c.role === 'primary'))?.conversationId ||
-        task.conversations.find((c) => (options.subgoalId ? c.subgoalId === options.subgoalId : true))?.conversationId
+        task.conversations.find((c) => (c.role === 'primary' || c.role === 'worker') && (!subgoal || c.subgoalId === subgoal.id))?.conversationId
       if (!candidate) {
         throw new DomainError('no-conversation-to-rework', 'No existing conversation linked to rework; dispatch a new conversation instead.')
       }
@@ -3320,8 +3799,7 @@ export class BoardService {
       const candidate =
         options.conversationId?.trim() ||
         reusableSessionId(task, idleSessionIds, { force: true, subgoalId: options.subgoalId }) ||
-        task.conversations.find((c) => (options.subgoalId ? c.subgoalId === options.subgoalId : c.role === 'primary'))?.conversationId ||
-        task.conversations.find((c) => (options.subgoalId ? c.subgoalId === options.subgoalId : true))?.conversationId
+        task.conversations.find((c) => (c.role === 'primary' || c.role === 'worker') && (!subgoal || c.subgoalId === subgoal.id))?.conversationId
       if (!candidate) {
         throw new DomainError('no-conversation-to-resume', 'No existing conversation linked to resume.')
       }
@@ -3338,15 +3816,30 @@ export class BoardService {
       }
     }
 
-    const shouldUseWorktree = options.useWorktree ?? Boolean(task.useWorktree)
-    let activeWorktreePath = task.worktreePath
-    let activeWorktreeBranch = task.worktreeBranch
+    // The user can explicitly promote a linked chat for this run. Never infer that intent from provenance.
+    const explicitResume = humanSource(options.source ?? 'ui') && mode === 'resume' && options.conversationId?.trim() === targetConvId
+    if (targetConvId && !explicitResume && task.conversations.some((c) => c.conversationId === targetConvId) &&
+        !task.conversations.some((c) => c.conversationId === targetConvId && (c.role === 'primary' || c.role === 'worker'))) {
+      throw new DomainError('not-execution-conversation', 'Choose a working conversation or start a new one.')
+    }
+    const requestedModel = options.model?.trim() || task.model?.trim() || this.defaultModel
+    const shouldUseWorktree = !parallel && (options.useWorktree ?? Boolean(task.useWorktree))
+    let isolation: ExecutionIsolation | undefined
+    if (subgoal && (parallel || (!shouldUseWorktree && subgoal.sandboxDir))) {
+      isolation = await prepareStepIsolation(task, subgoal)
+    }
+    let activeWorktreePath = isolation?.worktreePath ?? (parallel ? undefined : task.worktreePath)
+    let activeWorktreeBranch = isolation?.worktreeBranch ?? (parallel ? undefined : task.worktreeBranch)
     const source = options.source ?? 'ui'
     if (shouldUseWorktree && task.workspacePath) {
       const wt = await ensureTaskWorktree(task.workspacePath, taskId)
       if (wt.ok) {
         activeWorktreePath = wt.worktreePath
         activeWorktreeBranch = wt.worktreeBranch
+        isolation = {
+          workspacePath: task.workspacePath, runnerMode: task.runnerMode, stepDir: subgoal?.sandboxDir,
+          worktreePath: wt.worktreePath, worktreeBranch: wt.worktreeBranch, baseBranch: wt.baseBranch,
+        }
         const wtNow = this.now()
         this.db.inTransaction(() => {
           this.db.db
@@ -3374,9 +3867,10 @@ export class BoardService {
     const worktreeDirective = activeWorktreePath
       ? `Work strictly inside the isolated git worktree directory: ${activeWorktreePath}${activeWorktreeBranch ? ` (branch: ${activeWorktreeBranch})` : ''}.`
       : undefined
-    const combinedExtraInstruction = [worktreeDirective, options.extraInstruction?.trim()].filter(Boolean).join('\n\n') || undefined
+    const combinedExtraInstruction = [worktreeDirective, isolationInstructions(task, subgoal, isolation), options.extraInstruction?.trim()].filter(Boolean).join('\n\n') || undefined
 
-    const latestTaskForPrompt = activeWorktreePath !== task.worktreePath ? (this.getTask(taskId) ?? task) : task
+    const latestTaskForPrompt = parallel ? { ...task, worktreePath: activeWorktreePath, worktreeBranch: activeWorktreeBranch }
+      : activeWorktreePath !== task.worktreePath ? (this.getTask(taskId) ?? task) : task
     const promptText =
       action === 'rework'
         ? buildReworkPrompt(latestTaskForPrompt, options.reworkInstructions!, subgoal)
@@ -3384,7 +3878,7 @@ export class BoardService {
 
     const executionId = randomUUID()
     const startedAt = this.now()
-    const dispatchPlanRevision = latestTaskForPrompt.planRevision + 1
+    const dispatchPlanRevision = latestTaskForPrompt.planRevision + (parallel && hasOpenExecution(task) ? 0 : 1)
     const promotedHandoff = latestTaskForPrompt.conversations
       .filter((c) => c.includeInHandoff && c.summary?.trim())
       .map((c) => ({
@@ -3440,10 +3934,22 @@ export class BoardService {
 
     // Record open execution immediately with an immutable dispatch Contract snapshot
     this.db.inTransaction(() => {
-      const concurrentOpen = this.db.db
-        .prepare('SELECT 1 FROM task_executions WHERE task_id = ? AND ended_at IS NULL LIMIT 1')
-        .get(taskId)
-      if (concurrentOpen) {
+      const latest = this.db.getTask(taskId)
+      const sameGroup = parallel && latest?.phase === 'active' && latest.subPhase === 'running' &&
+        latest.planRevision === dispatchPlanRevision && latest.runnerMode === 'parallel'
+      if (!latest || latest.approvedAt === undefined || latest.approvedAt !== task.approvedAt ||
+          latest.approvalDigest !== task.approvalDigest || latest.runnerMode !== task.runnerMode ||
+          latest.archivedAt !== undefined || (!sameGroup && (latest.phase !== task.phase || latest.subPhase !== task.subPhase ||
+          latest.planRevision !== task.planRevision)) || latest.workspacePath !== task.workspacePath ||
+          (parallel && !unblockedSubgoals(latest.subgoals).some((s) => s.id === subgoal?.id))) {
+        throw new DomainError('dispatch-changed', 'Task approval or execution settings changed. Review the current card.')
+      }
+      if (targetConvId && this.db.db.prepare('SELECT 1 FROM task_executions WHERE conversation_id=? AND ended_at IS NULL AND task_id<>?').get(targetConvId, taskId)) {
+        throw new DomainError('session-busy', 'This conversation is already executing another task.')
+      }
+      if (baton) reserveBaton(this.db, baton, latest, executionId, startedAt)
+      else cancelBatons(this.db, taskId, startedAt, subgoal?.id)
+      if (executionConflict(latest, subgoal)) {
         throw new DomainError('execution-open', 'Task already has an open running execution.')
       }
       if (dispatchLockPath) {
@@ -3458,8 +3964,8 @@ export class BoardService {
         .prepare(
           `INSERT INTO task_executions (
             id, task_id, subgoal_id, conversation_id, workspace_id, started_at,
-            initiated_by, rework_instructions, frozen_at, plan_revision, contract_snapshot_json
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            initiated_by, rework_instructions, frozen_at, plan_revision, contract_snapshot_json, requested_model, continuation_count, isolation_json
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           executionId,
@@ -3473,6 +3979,9 @@ export class BoardService {
           task.freeze?.frozenAt ?? null,
           dispatchPlanRevision,
           JSON.stringify(contractSnapshot),
+          requestedModel || 'host-default',
+          baton?.payload.continuationCount ?? 0,
+          isolation ? JSON.stringify(isolation) : null,
         )
 
       if (targetConvId) {
@@ -3503,6 +4012,10 @@ export class BoardService {
         groupId: runGroupId,
         start: async () => {
           try {
+            const authorized = this.db.db.prepare(
+              'SELECT 1 FROM tasks t JOIN task_executions e ON t.id=e.task_id WHERE e.id=? AND e.ended_at IS NULL AND t.approved_at=? AND t.archived_at IS NULL',
+            ).get(executionId, task.approvedAt!)
+            if (!authorized) throw new DomainError('dispatch-changed', 'The execution is no longer approved.')
             const governanceConfig = this.getConversationGovernanceConfig()
             const baseTitle = subgoal ? `${task.title} · ${subgoal.title}` : task.title
             const launchTitle = governanceConfig.autoRename
@@ -3519,7 +4032,7 @@ export class BoardService {
                 ? await this.agentBridge.startConversation({
                     prompt: promptText,
                     title: launchTitle,
-                    model: options.model ?? task.model,
+                    model: requestedModel,
                     profile: options.profile ?? task.handover?.mode ?? task.mode,
                     projectId,
                     tags: launchTags,
@@ -3534,6 +4047,9 @@ export class BoardService {
             const convId = launchResult.conversationId
             const now = this.now()
             this.db.inTransaction(() => {
+              if (this.db.db.prepare('SELECT 1 FROM task_executions WHERE conversation_id=? AND ended_at IS NULL AND id<>?').get(convId, executionId)) {
+                throw new DomainError('session-busy', 'The host returned a conversation already assigned to a running step.')
+              }
               this.db.db.prepare('UPDATE task_executions SET conversation_id = ? WHERE id = ?').run(convId, executionId)
               this.db.db
                 .prepare(
@@ -3633,11 +4149,19 @@ export class BoardService {
       reasoningEffort?: string
       extraInstruction?: string
       source?: MutationSource
+      subgoalId?: string
     } = {},
+    baton?: Baton,
   ): Promise<{ ok: true; task: TaskRecord; conversationId: string }> {
     const task = this.getTask(taskId)
     if (!task) throw new DomainError('task-not-found', `No task with id '${taskId}'.`)
     if (task.archivedAt !== undefined) throw new DomainError('task-archived', 'Cannot review an archived task.')
+    if (task.approvedAt === undefined) throw new DomainError('draft-not-approved', 'Approve the draft before launching review.')
+    const step = options.subgoalId ? task.subgoals.find((s) => s.id === options.subgoalId) : undefined
+    if (options.subgoalId && (!baton || !step || step.status !== 'verifying' || step.lastGateReceipt?.reviewState !== 'pending')) {
+      throw new DomainError('review-required', 'Submit this step to the review queue first.')
+    }
+    const requestedModel = options.model?.trim() || task.model?.trim() || this.defaultModel
 
     const source = options.source ?? 'ui'
     const workspaces = this.listWorkspaces()
@@ -3652,7 +4176,13 @@ export class BoardService {
       ...(worktreeDiff && worktreeDiff.ok
         ? { worktreeStatus: worktreeDiff.status, worktreeDiff: worktreeDiff.diff }
         : {}),
-      extraInstruction: options.extraInstruction,
+      extraInstruction: step ? [
+        reviewInstructions(task, step),
+        ...[step.id, ...step.dependencies].flatMap((id) => {
+          const dir = isolationRoot(stepIsolation(task, id))
+          return dir ? ['Read-only evidence for ' + id + ': ' + dir] : []
+        }),
+      ].join('\n') : options.extraInstruction,
     })
 
     const governanceConfig = this.getConversationGovernanceConfig()
@@ -3671,10 +4201,17 @@ export class BoardService {
         groupId: `${taskId}:review`,
         start: async () => {
           try {
+            if (baton) {
+              const current = this.db.getTask(task.id)
+              if (!current || current.phase !== 'active' || current.approvedAt === undefined ||
+                  current.planRevision !== task.planRevision || current.subPhase !== 'verifying') {
+                throw new DomainError('baton-expired', 'The review request is no longer active.')
+              }
+            }
             const launchResult = await this.agentBridge.startConversation({
               prompt: promptText,
               title: launchTitle,
-              model: options.model ?? task.model,
+              model: requestedModel,
               projectId,
               tags: launchTags,
             })
@@ -3691,22 +4228,29 @@ export class BoardService {
 
     const now = this.now()
     this.db.inTransaction(() => {
-      this.db.db
-        .prepare(
-          `INSERT INTO task_conversations (task_id, subgoal_id, conversation_id, role, workspace_id, linked_at, include_in_handoff)
-           VALUES (?, '', ?, 'reviewer', ?, ?, 0)
-           ON CONFLICT(task_id, subgoal_id, conversation_id) DO UPDATE SET
-             role = 'reviewer',
-             linked_at = excluded.linked_at`,
-        )
-        .run(taskId, convId, projectId ?? task.workspaceId ?? null, now)
+      if (this.db.db.prepare('SELECT 1 FROM task_executions WHERE conversation_id=?').get(convId)) {
+        throw new DomainError('reviewer-conflict', 'The reviewer must use a clean session.')
+      }
+      if (baton) reserveBaton(this.db, baton, this.db.getTask(taskId)!, convId, now)
+      const review: ConversationReview = {
+        requestedModel: requestedModel || 'host-default', planRevision: task.planRevision, round: step?.attemptCount,
+      }
+      this.db.db.prepare(
+        `INSERT INTO task_conversations (task_id, subgoal_id, conversation_id, role, workspace_id, linked_at, include_in_handoff, review_json)
+         VALUES (?, ?, ?, 'reviewer', ?, ?, 0, ?)`,
+      ).run(taskId, step?.id ?? '', convId, projectId ?? task.workspaceId ?? null, now, JSON.stringify(review))
+      if (step) {
+        this.db.db.prepare(`UPDATE task_subgoals SET last_gate_receipt_json=? WHERE task_id=? AND id=? AND status='verifying'`)
+          .run(JSON.stringify({ ...step.lastGateReceipt, reviewConversationId: convId, requestedModel: review.requestedModel }),
+            taskId, step.id)
+      }
       this.db.db.prepare('UPDATE tasks SET updated_at = ? WHERE id = ?').run(now, taskId)
       this.appendEvent(
         taskId,
         'review_dispatched',
         source,
-        { conversationId: convId, projectId, worktreePath: task.worktreePath },
-        { conversationId: convId, createdAt: now },
+        { conversationId: convId, projectId, worktreePath: task.worktreePath, requestedModel: review.requestedModel },
+        { conversationId: convId, subgoalId: step?.id, createdAt: now },
       )
       this.notifyRevision()
     })
@@ -3728,6 +4272,47 @@ export class BoardService {
     }
 
     return { ok: true, task: this.getTask(taskId)!, conversationId: convId }
+  }
+
+  private failReviewLaunch(taskId: string, subgoalId: string, reason: string, conversationId?: string): void {
+    this.db.inTransaction(() => {
+      const result = this.db.db.prepare(`UPDATE task_subgoals SET status='open',
+          last_gate_receipt_json=json_set(last_gate_receipt_json, '$.reviewState','rejected', '$.summary',?)
+        WHERE task_id=? AND id=? AND status='verifying' AND json_extract(last_gate_receipt_json,'$.reviewState')='pending'
+          AND COALESCE(json_extract(last_gate_receipt_json,'$.reviewConversationId'),'')=?`)
+        .run(reason, taskId, subgoalId, conversationId ?? '')
+      if (result.changes) {
+        this.db.db.prepare("UPDATE tasks SET phase='needs_you', sub_phase='blocked', status='in_progress', blocked_reason=?, updated_at=? WHERE id=? AND sub_phase='verifying'")
+          .run(reason, this.now(), taskId)
+        this.appendEvent(taskId, 'review_interrupted', 'hook', { reason }, { subgoalId, conversationId })
+        this.notifyRevision()
+      }
+    })
+  }
+
+  async mergeAcceptedWork(taskId: string, includeChanges = false): Promise<{ task: TaskRecord; commit: string; branches: string[] }> {
+    const task = this.getTask(taskId)
+    if (!task || !task.workspacePath || task.phase !== 'closed' || task.subPhase !== 'done' || task.archivedAt !== undefined ||
+        !task.subgoalRollup.allRequiredDone || hasOpenExecution(task) || task.approvedAt === undefined) {
+      throw new DomainError('acceptance-required', 'Accept and close every required step before merging.')
+    }
+    const isolated = new Map<string, ExecutionIsolation>()
+    for (const e of task.executions) {
+      if (e.isolation?.worktreeBranch && e.result === 'succeeded') isolated.set(e.isolation.worktreeBranch, e.isolation)
+    }
+    const result = await mergeAcceptedBranches(task.workspacePath, [...isolated.values()], includeChanges)
+    const now = this.now()
+    this.db.inTransaction(() => {
+      for (const e of task.executions) {
+        if (e.isolation?.worktreeBranch && result.branches.includes(e.isolation.worktreeBranch)) {
+          this.db.db.prepare('UPDATE task_executions SET isolation_json=? WHERE id=?')
+            .run(JSON.stringify({ ...e.isolation, mergedAt: now, mergedCommit: result.commit }), e.id)
+        }
+      }
+      this.appendEvent(taskId, 'worktrees_merged', 'ui', result, { createdAt: now })
+      this.notifyRevision()
+    })
+    return { ...result, task: this.getTask(taskId)! }
   }
 
   async cleanupTaskWorktree(taskId: string, force = false, source: MutationSource = 'ui'): Promise<TaskRecord> {
@@ -3954,6 +4539,9 @@ export class BoardService {
   ): Promise<{ task: TaskRecord; conversationId: string }> {
     const task = this.getTask(taskId)
     if (!task) throw new DomainError('task-not-found', `No task with id '${taskId}'.`)
+    if (task.approvedAt === undefined || task.phase === 'closed' || task.archivedAt !== undefined) {
+      throw new DomainError('draft-not-approved', 'Approve the task before launching preparation.')
+    }
     const cleanPrompt = input.prompt?.trim()
     if (!cleanPrompt) throw new DomainError('invalid-prep-prompt', 'Preparation prompt must not be blank.')
     const workspaces = this.listWorkspaces()
@@ -3975,7 +4563,7 @@ export class BoardService {
       prompt: fullPrompt,
       title: `[Prep] ${task.title}`,
       projectId,
-      model: task.model,
+      model: task.model || this.defaultModel,
       profile: task.mode,
     })
     const now = this.now()
@@ -4149,6 +4737,9 @@ export class BoardService {
       throw new DomainError('execution-open', 'Task already has an open running execution.')
     }
     const schedAction: ScheduleAction = sched.action ?? 'dispatch'
+    if (schedAction === 'dispatch' && (task.approvedAt === undefined || task.taskKind === 'human')) {
+      throw new DomainError('draft-not-approved', 'Only approved agent tasks can be scheduled for execution.')
+    }
     if (schedAction === 'dispatch' && requiresPermissionConfirmation(task, this.sessionDefaultPermission)) {
       throw new DomainError(
         'confirmation-required',
@@ -4247,6 +4838,9 @@ export class BoardService {
       throw new DomainError('execution-open', 'Task already has an open running execution.')
     }
     const schedAction: ScheduleAction = sched.action ?? 'dispatch'
+    if (schedAction === 'dispatch' && (task.approvedAt === undefined || task.taskKind === 'human')) {
+      throw new DomainError('draft-not-approved', 'Only approved agent tasks can be scheduled for execution.')
+    }
     if (schedAction === 'dispatch' && requiresPermissionConfirmation(task, this.sessionDefaultPermission)) {
       throw new DomainError(
         'confirmation-required',
@@ -4333,6 +4927,7 @@ export class BoardService {
   }
 
   async runSchedulerTick(now = this.now()): Promise<{ firedReminders: string[]; firedSchedules: string[] }> {
+    await this.drainBatons()
     const tasks = this.db.listTasks({ includeArchived: false })
     const firedReminders: string[] = []
     const firedSchedules: string[] = []
@@ -4392,6 +4987,10 @@ export class BoardService {
 
       const zone = sched.timeZone ?? resolveHostTimeZone()
       const schedAction: ScheduleAction = sched.action ?? 'dispatch'
+      // Let the existing overlap and retry policies handle approved recurring jobs.
+      if (schedAction === 'dispatch' && (task.approvedAt === undefined || task.taskKind === 'human' ||
+          (task.userMarks?.snoozedUntil ?? 0) > now || task.phase === 'on_hold' ||
+          task.subPhase === 'human_turn' || (task.subPhase === 'blocked' && sched.skippedReason !== 'launch-failed'))) continue
       let caughtUpFrom: number | undefined
 
       // Evaluate misfire (> 5 minutes overdue) according to misfirePolicy
@@ -4745,38 +5344,162 @@ export class BoardService {
   }
 
   // --- Antigravity Hook Integration ---
+  private readonly pendingStopEffects: StopPlan[] = []
+
+  /** The hook entry point sends this response before writing receipts or touching the filesystem. */
+  prepareStopHook(input: Record<string, unknown>): StopPlan {
+    return planStop(this.db, input, this.now())
+  }
+
+  applyStop(plan: StopPlan): void {
+    const { run, now, conversationId, target, model } = plan
+    if (run) {
+      const persisted = this.db.inTransaction(() => {
+        const current = this.db.db.prepare(`SELECT t.phase, t.sub_phase, t.approved_at, t.archived_at FROM tasks t
+          JOIN task_executions e ON t.id=e.task_id WHERE e.id=? AND e.ended_at IS NULL AND e.conversation_id=?`)
+          .get(run.id, conversationId)
+        if (!current) return false
+        const stateUnchanged = run.phase === current.phase && run.sub_phase === current.sub_phase &&
+          run.approved_at === current.approved_at && run.archived_at === current.archived_at
+        if (model) {
+          this.db.db.prepare('UPDATE task_executions SET actual_model=?, model_downgraded=? WHERE id=?')
+            .run(model, modelChanged(run.requested_model ?? undefined, model) ? 1 : 0, run.id)
+        }
+        if (plan.fingerprint && stateUnchanged) {
+          this.db.db.prepare('UPDATE task_executions SET last_progress_fingerprint=?, stalled_count=? WHERE id=?')
+            .run(plan.fingerprint, plan.stalled ?? 0, run.id)
+        }
+        if (plan.decision.decision === 'continue') return false
+        this.db.db.prepare('UPDATE task_executions SET ended_at=?, result=?, error=? WHERE id=? AND ended_at IS NULL')
+          .run(now, plan.result ?? 'failed', plan.result === 'failed' ? plan.blockedReason ?? plan.reason : null, run.id)
+        if (target && stateUnchanged) {
+          this.db.db.prepare(`UPDATE tasks SET phase=?, sub_phase=?, status=?, blocked_reason=?, updated_at=?,
+              freeze_json=COALESCE(?, freeze_json) WHERE id=?`)
+            .run(target.phase, target.subPhase, target.status, plan.blockedReason ?? null, now,
+              plan.freeze ? JSON.stringify(plan.freeze) : null, run.task_id)
+          if (target.phase === 'needs_you') this.clearSnoozeForTask(run.task_id, now)
+          if (plan.freeze) {
+            enqueueBaton(this.db, run.task_id, run.subgoal_id ?? '', 'overflow', now,
+              { continuationCount: run.continuation_count + 1, fromExecutionId: run.id,
+                ...(run.runner_mode === 'parallel' ? { instruction: plan.freeze.next } : {}) })
+          } else if (plan.result !== 'succeeded') cancelBatons(this.db, run.task_id, now)
+        }
+        this.appendEvent(run.task_id, 'hook_stop', 'hook', {
+          terminationReason: plan.reason, outcome: plan.result, executionId: run.id,
+          targetPhase: stateUnchanged && target ? target.phase : current.phase,
+          targetSubPhase: stateUnchanged && target ? target.subPhase : current.sub_phase,
+          ...(plan.freeze ? { continuationCount: run.continuation_count + 1 } : {}),
+        }, { conversationId, createdAt: now })
+        this.notifyRevision()
+        return true
+      })
+      if (!persisted) return
+    } else if (!plan.auxiliary?.length) return
+    this.pendingStopEffects.push(plan)
+  }
+
+  /** Run after the host decision, or when an in-process caller next reads the card. */
+  flushHookEffects(): void {
+    for (const plan of this.pendingStopEffects.splice(0)) {
+      const { run, conversationId, now } = plan
+      const transcript = extractTranscriptReceipt(plan.transcriptPath)
+      const actual = plan.model ?? transcript.model
+      const clean = sanitizeExecutionSummary(transcript.summary, 240)
+      const summary = clean && !isSystemReviewBoilerplate(clean) ? clean : undefined
+      const links = run ? [{
+        taskId: run.task_id, subgoalId: run.subgoal_id ?? '', executionId: run.id, role: 'worker',
+      }] : plan.auxiliary ?? []
+      for (const { taskId, subgoalId, role, executionId } of links) {
+        if (summary || actual || role === 'prep') this.db.inTransaction(() => {
+          if (!executionId && (role === 'reviewer' || role === 'prep')) {
+            if (actual && role === 'reviewer') recordReviewModel(this.db, conversationId, actual, now)
+            if (summary && !(role === 'reviewer' && subgoalId)) {
+              this.syncExecutionSummaryToConversation(taskId, conversationId, subgoalId, summary)
+            }
+            this.appendEvent(taskId, role === 'prep' ? 'hook_prep_stop' : 'hook_reviewer_stop', 'hook',
+              { conversationId, summary, actual }, { conversationId, createdAt: now })
+          } else if (executionId) {
+            const row = this.db.db.prepare('SELECT result, summary, requested_model FROM task_executions WHERE id=? AND conversation_id=?')
+              .get(executionId, conversationId)
+            if (!row) return
+            if (actual) this.db.db.prepare('UPDATE task_executions SET actual_model=?, model_downgraded=? WHERE id=?')
+              .run(actual, modelChanged(String(row.requested_model ?? ''), actual) ? 1 : 0, executionId)
+            if (summary && (!String(row.summary ?? '').trim() || isSystemReviewBoilerplate(String(row.summary)))) {
+              this.db.db.prepare('UPDATE task_executions SET summary=? WHERE id=?').run(summary, executionId)
+              this.syncExecutionSummaryToConversation(taskId, conversationId, subgoalId, summary, row.result === 'succeeded')
+              this.appendEvent(taskId, 'hook_summary_backfilled', 'hook', { executionId, summary }, { conversationId, createdAt: now })
+            }
+          }
+          this.notifyRevision()
+        })
+        if (role === 'reviewer' && subgoalId) {
+          this.failReviewLaunch(taskId, subgoalId, 'The reviewer stopped without a verdict. Please retry this step.', conversationId)
+        }
+        this.syncTaskSpaceProjection(taskId)
+      }
+      if (run && (plan.freeze || run.task_kind === 'relay' || run.sub_phase === 'verifying')) requestBatonWake(this.db.dbPath)
+    }
+  }
+
+  private recordModel(task: TaskRecord, conversationId: string, actual: string, includeRecent = false): void {
+    const execution = [...task.executions].reverse().find((e) => e.conversationId === conversationId &&
+      (e.endedAt === undefined || (includeRecent && this.now() - e.endedAt < 120_000)))
+    if (!execution || execution.actualModel === actual) return
+    this.db.db.prepare('UPDATE task_executions SET actual_model=?, model_downgraded=? WHERE id=?')
+      .run(actual, modelChanged(execution.requestedModel, actual) ? 1 : 0, execution.id)
+  }
+
   handleHookEvent(payload: Record<string, unknown>): Record<string, unknown> {
     const hookEventName = String(payload.hookEventName ?? '')
+    if (hookEventName === 'Stop') {
+      const plan = this.prepareStopHook(payload)
+      this.applyStop(plan)
+      return plan.decision
+    }
     const directConv = typeof payload.conversationId === 'string' ? payload.conversationId.trim() : ''
     let parentConv = typeof payload.parentConversationId === 'string' ? payload.parentConversationId.trim() : ''
     let rootConv = typeof payload.rootConversationId === 'string' ? payload.rootConversationId.trim() : ''
-    let nestingDepth = 0
     let ancestorChain: string[] = []
 
     if (directConv && (!parentConv || !rootConv)) {
       const lineage = resolveConversationLineage(this.paths, directConv)
       if (!parentConv && lineage.parentConversationId) parentConv = lineage.parentConversationId
       if (!rootConv && lineage.rootConversationId) rootConv = lineage.rootConversationId
-      nestingDepth = lineage.nestingDepth
       ancestorChain = lineage.ancestors
     }
 
     const lookupActiveTasks = (convId: string): TaskRecord[] =>
-      convId ? this.db.findTasksByConversationId(convId).filter((t) => t.archivedAt === undefined) : []
+      convId ? this.db.findTasksByConversationId(convId).filter((t) => t.archivedAt === undefined &&
+        (t.conversations.some((link) => link.conversationId === convId && !['origin', 'reference'].includes(link.role)) ||
+         t.executions.some((e) => e.conversationId === convId && e.endedAt === undefined))) : []
 
+    let ownerConversation = directConv
     let linkedTasks = lookupActiveTasks(directConv)
-    const isSubagentInvocation = Boolean(
-      parentConv || nestingDepth > 0 || (rootConv && directConv && rootConv !== directConv),
-    )
-
     // For SessionStart, PreToolUse (Write Gate), and PostToolUse (deliverables),
     // fall back to parent/ancestor/root conversation so spawned subagents cannot bypass a locked Write Gate.
     // For Stop, NEVER fall back to parent/root so a subagent finishing cannot falsely settle the parent task.
-    if (linkedTasks.length === 0 && hookEventName !== 'Stop') {
+    if (linkedTasks.length === 0) {
       const fallbacks = [parentConv, ...ancestorChain, rootConv].filter(Boolean)
       for (const candidate of fallbacks) {
         linkedTasks = lookupActiveTasks(candidate)
-        if (linkedTasks.length > 0) break
+        if (linkedTasks.length > 0) {
+          ownerConversation = candidate
+          break
+        }
+      }
+    }
+
+    if (hookEventName === 'PreToolUse') {
+      const tool = (payload.toolCall ?? {}) as Record<string, unknown>
+      for (const id of new Set([directConv, parentConv, ...ancestorChain, rootConv].filter(Boolean))) {
+        const session = restrictedSession(this.db, id)
+        try {
+          checkExecutionScope(this.db, id, String(tool.name ?? ''), (tool.args ?? {}) as Record<string, unknown>,
+            typeof payload.cwd === 'string' ? payload.cwd : undefined)
+          checkReadOnlySession(session, directConv, String(tool.name ?? ''), (tool.args ?? {}) as Record<string, unknown>)
+        } catch (error) {
+          return { decision: 'deny', reason: error instanceof Error ? error.message : 'Read-only conversation.' }
+        }
       }
     }
 
@@ -4805,14 +5528,22 @@ export class BoardService {
     }
 
     if (linkedTasks.length === 0) {
-      if (hookEventName === 'PreToolUse' || hookEventName === 'Stop') {
+      if (hookEventName === 'PreToolUse') {
         return { decision: 'allow' }
       }
       return {}
     }
 
     const conversationId = directConv || parentConv || rootConv
-    const primaryTask = linkedTasks[0]
+    const owners = linkedTasks.filter((t) =>
+      t.executions.some((e) => e.conversationId === ownerConversation && e.endedAt === undefined))
+    const primaryTask = owners[0] ?? linkedTasks[0]
+    const hookModel = cleanModelName(payload.modelName)
+    if (hookModel && directConv === ownerConversation) {
+      for (const task of owners) this.recordModel(task, directConv, hookModel)
+      if (recordReviewModel(this.db, directConv, hookModel, this.now())) this.notifyRevision()
+    }
+    if (hookEventName === 'PostToolUse' && owners.length === 0) return {}
 
     if (hookEventName === 'SessionStart') {
       const lines = [
@@ -4830,6 +5561,11 @@ export class BoardService {
             ]
           : []),
       ]
+      const active = primaryTask.executions.find((e) => !e.endedAt && e.conversationId === ownerConversation)
+      const instruction = active && nextStepInstruction(primaryTask, active.subgoalId)
+      if (instruction) lines.push(instruction)
+      if (active?.isolation) lines.push(isolationInstructions(primaryTask,
+        primaryTask.subgoals.find((s) => s.id === active.subgoalId), active.isolation))
       return {
         injectSteps: [{ systemMessage: { systemMessage: lines.join('\n') } }],
       }
@@ -4846,8 +5582,8 @@ export class BoardService {
         const updatedTaskIds: string[] = []
         this.db.inTransaction(() => {
           let changed = false
-          for (const task of linkedTasks) {
-            if (task.phase === 'closed') continue
+          for (const task of owners) {
+            if (task.phase !== 'active') continue
             this.db.db
               .prepare('UPDATE tasks SET phase = ?, sub_phase = ?, status = ?, blocked_reason = ?, updated_at = ? WHERE id = ?')
               .run(rec.phase, rec.subPhase, rec.status, 'Waiting for user answer (ask_question)', now, task.id)
@@ -4980,7 +5716,7 @@ export class BoardService {
         const updatedTaskIds: string[] = []
         this.db.inTransaction(() => {
           let changed = false
-          for (const task of linkedTasks) {
+          for (const task of owners) {
             if (task.phase === 'needs_you' && task.subPhase === 'needs_input') {
               this.db.db
                 .prepare('UPDATE tasks SET phase = ?, sub_phase = ?, status = ?, blocked_reason = NULL, updated_at = ? WHERE id = ?')
@@ -5022,12 +5758,22 @@ export class BoardService {
           const cwdStr = typeof payload.cwd === 'string' && payload.cwd.trim() ? payload.cwd.trim() : undefined
           const resolvedFile = !isAbsolute(rawFile) && cwdStr ? resolve(cwdStr, rawFile) : rawFile
           const target = normalizeFsPath(resolvedFile)
+          const assigned = primaryTask.executions.find((e) => e.endedAt === undefined && e.conversationId === ownerConversation)
+          const assignedDir = isolationRoot(assigned?.isolation)
+          if (assignedDir && checkIsolatedTool(assignedDir, lowerName, { path: target }, cwdStr)) return
           this.db.db
             .prepare(
-              `INSERT OR IGNORE INTO task_refs (id, task_id, kind, target, label, added_by, created_at)
-               VALUES (?, ?, 'file', ?, ?, 'hook', ?)`,
+              `INSERT OR IGNORE INTO task_refs (id, task_id, subgoal_id, kind, target, label, added_by, created_at)
+               VALUES (?, ?, ?, 'file', ?, ?, 'hook', ?)`,
             )
-            .run(randomUUID(), primaryTask.id, target, `${toolName}`, now)
+            .run(randomUUID(), primaryTask.id, primaryTask.executions.find((e) =>
+              e.endedAt === undefined && e.conversationId === ownerConversation)?.subgoalId ?? null, target, toolName, now)
+          const digest = fileProgress(resolvedFile, assignedDir || primaryTask.worktreePath || primaryTask.workspacePath)
+          if (digest) {
+            this.db.db.prepare(`INSERT INTO board_meta(key, value)
+                SELECT 'file_progress:' || id, ? FROM task_refs WHERE task_id=? AND kind='file' AND target=?
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value`).run(digest, primaryTask.id, target)
+          }
           this.appendEvent(
             primaryTask.id,
             'hook_deliverable_captured',
@@ -5043,224 +5789,27 @@ export class BoardService {
       return {}
     }
 
-    if (hookEventName === 'Stop') {
-      if (payload.fullyIdle === false) return { decision: 'allow' }
-      if (isSubagentInvocation && linkedTasks.every((t) => !t.conversations.some((c) => c.conversationId === directConv))) {
-        return { decision: 'allow' }
-      }
-      const reason = String(payload.terminationReason ?? 'NO_TOOL_CALL')
-      const isLimitStop =
-        reason === 'MAX_INVOCATIONS' || reason === 'MAX_FORCED_INVOCATIONS' || reason === 'MAX_TOKEN_BUDGET_EXCEEDED'
-      const now = this.now()
-      const rawTranscriptSummary = extractLastPlannerSummary(
-        typeof payload.transcriptPath === 'string' ? payload.transcriptPath : undefined,
-      )
-      const cleanedTranscript = sanitizeExecutionSummary(rawTranscriptSummary, 240)
-      const transcriptSummary =
-        cleanedTranscript && !isSystemReviewBoilerplate(cleanedTranscript) ? cleanedTranscript : undefined
-
-      for (const task of linkedTasks) {
-        const isPrepConv =
-          Boolean(directConv) &&
-          task.conversations.some((c) => c.conversationId === directConv && c.role === 'prep') &&
-          !task.executions.some((e) => e.endedAt === undefined && e.conversationId === directConv)
-        if (isPrepConv) {
-          this.db.inTransaction(() => {
-            if (transcriptSummary) {
-              this.syncExecutionSummaryToConversation(task.id, directConv, '', transcriptSummary, false)
-            }
-            this.appendEvent(
-              task.id,
-              'hook_prep_stop',
-              'hook',
-              { conversationId: directConv, ...(transcriptSummary ? { summary: transcriptSummary } : {}) },
-              { conversationId: directConv, createdAt: now },
-            )
-            this.notifyRevision()
-          })
-          this.syncTaskSpaceProjection(task.id)
-          continue
-        }
-
-        // Independent read-only reviewer session: capture review conclusion on the reviewer conversation
-        // without overwriting primary execution summary or changing task phase.
-        const isReviewerConv =
-          Boolean(directConv) &&
-          task.conversations.some((c) => c.conversationId === directConv && c.role === 'reviewer') &&
-          !task.executions.some((e) => e.endedAt === undefined && e.conversationId === directConv)
-        if (isReviewerConv) {
-          if (transcriptSummary) {
-            this.db.inTransaction(() => {
-              this.syncExecutionSummaryToConversation(task.id, directConv, '', transcriptSummary, false)
-              this.appendEvent(
-                task.id,
-                'hook_reviewer_stop',
-                'hook',
-                { conversationId: directConv, summary: transcriptSummary },
-                { conversationId: directConv, createdAt: now },
-              )
-              this.notifyRevision()
-            })
-            this.syncTaskSpaceProjection(task.id)
-          }
-          continue
-        }
-
-        // Race-safe backfill: if updateSubgoal / board_transition recently settled the execution
-        // without an explicit summary (or with legacy placeholder), backfill transcript summary without altering phase.
-        if (task.phase !== 'active' && !hasOpenExecution(task)) {
-          if (
-            directConv &&
-            transcriptSummary &&
-            task.phase === 'needs_you' &&
-            (task.subPhase === 'review' || task.subPhase === 'needs_input')
-          ) {
-            const recentSettled = [...task.executions]
-              .reverse()
-              .find(
-                (e) =>
-                  e.endedAt !== undefined &&
-                  e.conversationId === directConv &&
-                  now - e.endedAt <= 120_000 &&
-                  (!e.summary?.trim() || isSystemReviewBoilerplate(e.summary)),
-              )
-            if (recentSettled) {
-              this.db.inTransaction(() => {
-                this.db.db
-                  .prepare(
-                    `UPDATE task_executions
-                     SET summary = ?
-                     WHERE id = ?
-                       AND (summary IS NULL OR TRIM(summary) = '' OR LOWER(TRIM(summary)) IN (
-                         'all required subgoals completed',
-                         'all required subgoals complete — ready for review',
-                         'execution settled — ready for review',
-                         'execution settled — awaiting next instruction'
-                       ))`,
-                  )
-                  .run(transcriptSummary, recentSettled.id)
-                this.syncExecutionSummaryToConversation(
-                  task.id,
-                  recentSettled.conversationId,
-                  recentSettled.subgoalId,
-                  transcriptSummary,
-                  recentSettled.result === 'succeeded',
-                )
-                this.appendEvent(
-                  task.id,
-                  'hook_stop_backfill',
-                  'hook',
-                  { executionId: recentSettled.id, summary: transcriptSummary },
-                  { conversationId: directConv, createdAt: now },
-                )
-                this.notifyRevision()
-              })
-              this.syncTaskSpaceProjection(task.id)
-            }
-          }
-          continue
-        }
-
-        const openExec = [...task.executions]
-          .reverse()
-          .find((e) => e.endedAt === undefined && e.conversationId === directConv)
-        const hasOtherOpenExec = task.executions.some(
-          (e) => e.endedAt === undefined && e.conversationId !== directConv,
-        )
-        const outcome: ExecutionOutcome =
-          reason === 'USER_CANCELED' ? 'cancelled' : reason === 'ERROR' ? 'failed' : 'succeeded'
-        const targetPhase: TaskPhase = outcome === 'cancelled' ? 'on_hold' : 'needs_you'
-        const targetSubPhase: TaskSubPhase =
-          outcome === 'cancelled'
-            ? 'paused'
-            : outcome === 'failed'
-              ? 'blocked'
-              : isLimitStop
-                ? 'needs_input'
-                : task.subgoalRollup.readyForReview
-                  ? 'review'
-                  : 'needs_input'
-        const rec = reconcilePhaseStatus(targetPhase, targetSubPhase)
-        const errText = payload.error ? String(payload.error) : outcome === 'failed' ? reason : null
-        const blockedText =
-          errText ??
-          (outcome === 'cancelled'
-            ? 'Paused after user cancellation'
-            : isLimitStop
-              ? `Turn stopped at limit (${reason}) — awaiting instruction`
-              : null)
-
-        this.db.inTransaction(() => {
-          const existingIsPlaceholder = !openExec?.summary?.trim() || isSystemReviewBoilerplate(openExec.summary)
-          if (openExec) {
-            const summaryToWrite = existingIsPlaceholder
-              ? (transcriptSummary ?? (isSystemReviewBoilerplate(openExec.summary) ? null : openExec.summary ?? null))
-              : openExec.summary!
-            this.db.db
-              .prepare('UPDATE task_executions SET ended_at = ?, result = ?, error = ?, summary = ? WHERE id = ?')
-              .run(now, outcome, errText, summaryToWrite, openExec.id)
-            if (transcriptSummary && existingIsPlaceholder) {
-              this.syncExecutionSummaryToConversation(
-                task.id,
-                openExec.conversationId,
-                openExec.subgoalId,
-                transcriptSummary,
-                outcome === 'succeeded',
-              )
-            }
-          } else {
-            const targetConv = directConv || conversationId
-            this.db.db
-              .prepare(
-                `INSERT INTO task_executions (id, task_id, conversation_id, workspace_id, started_at, ended_at, result, error, summary, plan_revision, initiated_by)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'hook')`,
-              )
-              .run(
-                randomUUID(),
-                task.id,
-                targetConv,
-                task.workspaceId ?? null,
-                now,
-                now,
-                outcome,
-                errText,
-                transcriptSummary ?? null,
-                task.planRevision,
-              )
-            if (transcriptSummary) {
-              this.syncExecutionSummaryToConversation(task.id, targetConv, '', transcriptSummary, outcome === 'succeeded')
-            }
-          }
-          if (!hasOtherOpenExec) {
-            this.db.db
-              .prepare('UPDATE tasks SET phase = ?, sub_phase = ?, status = ?, blocked_reason = ?, updated_at = ? WHERE id = ?')
-              .run(rec.phase, rec.subPhase, rec.status, blockedText, now, task.id)
-            if (rec.phase === 'needs_you') {
-              this.clearSnoozeForTask(task.id, now)
-            }
-          }
-          this.appendEvent(
-            task.id,
-            'hook_stop',
-            'hook',
-            {
-              terminationReason: reason,
-              outcome,
-              targetPhase: hasOtherOpenExec ? task.phase : rec.phase,
-              targetSubPhase: hasOtherOpenExec ? task.subPhase : rec.subPhase,
-              ...(transcriptSummary ? { summary: transcriptSummary } : {}),
-            },
-            { conversationId, createdAt: now },
-          )
-          this.notifyRevision()
-        })
-        this.syncTaskSpaceProjection(task.id)
-      }
-      return { decision: 'allow' }
-    }
-
     return {}
   }
+}
+
+/** Sample file contents on a successful write, never from the Stop decision. */
+function fileProgress(path: string, workspace?: string): string | undefined {
+  try {
+    if (!workspace || !isAbsolute(path)) return undefined
+    const actual = realpathSync(path)
+    if (!isPathEqualOrInside(actual, realpathSync(workspace))) return undefined
+    const stat = statSync(actual)
+    if (!stat.isFile()) return undefined
+    const fd = openSync(actual, 'r')
+    try {
+      const digest = createHash('sha256').update(String(stat.size))
+      const bytes = Buffer.alloc(Math.min(stat.size, 65536))
+      digest.update(bytes.subarray(0, readSync(fd, bytes, 0, bytes.length, 0)))
+      if (stat.size > bytes.length) digest.update(bytes.subarray(0, readSync(fd, bytes, 0, bytes.length, stat.size - bytes.length)))
+      return digest.digest('hex')
+    } finally { closeSync(fd) }
+  } catch { return undefined }
 }
 
 function extractTextFromPlannerContent(value: unknown): string | undefined {
@@ -5296,11 +5845,12 @@ function extractTextFromPlannerContent(value: unknown): string | undefined {
   return undefined
 }
 
-function extractLastPlannerSummary(transcriptPath: string | undefined): string | undefined {
-  if (!transcriptPath) return undefined
+export function extractTranscriptReceipt(transcriptPath: string | undefined): { summary?: string; model?: string } {
+  const receipt: { summary?: string; model?: string } = {}
+  if (!transcriptPath) return receipt
   try {
     const stat = statSync(transcriptPath)
-    if (!stat.isFile() || stat.size <= 0) return undefined
+    if (!stat.isFile() || stat.size <= 0) return receipt
     const maxTail = 524_288
     const offset = Math.max(0, stat.size - maxTail)
     const length = stat.size - offset
@@ -5318,9 +5868,13 @@ function extractLastPlannerSummary(transcriptPath: string | undefined): string |
             type?: string
             content?: unknown
             plannerResponse?: { response?: unknown; modifiedResponse?: unknown }
-            step?: { plannerResponse?: { response?: unknown; modifiedResponse?: unknown } }
+            modelName?: string
+            model?: string
+            metadata?: { modelName?: string }
+            step?: { modelName?: string; plannerResponse?: { response?: unknown; modifiedResponse?: unknown } }
             response?: unknown
           }
+          receipt.model ??= cleanModelName(parsed.modelName ?? parsed.step?.modelName ?? parsed.metadata?.modelName ?? parsed.model)
           if (parsed.type === 'PLANNER_RESPONSE' || parsed.type === 'CORTEX_STEP_TYPE_PLANNER_RESPONSE') {
             const summary =
               extractTextFromPlannerContent(parsed.content) ??
@@ -5329,7 +5883,8 @@ function extractLastPlannerSummary(transcriptPath: string | undefined): string |
               extractTextFromPlannerContent(parsed.step?.plannerResponse?.modifiedResponse) ??
               extractTextFromPlannerContent(parsed.step?.plannerResponse?.response) ??
               extractTextFromPlannerContent(parsed.response)
-            if (summary) return summary.slice(0, 2000)
+            if (summary) receipt.summary ??= summary.slice(0, 2000)
+            if (receipt.model && receipt.summary) return receipt
           }
         } catch {
           // ignore partial first line
@@ -5339,8 +5894,8 @@ function extractLastPlannerSummary(transcriptPath: string | undefined): string |
       closeSync(fd)
     }
   } catch {
-    return undefined
+    return receipt
   }
-  return undefined
+  return receipt
 }
 

@@ -76,7 +76,7 @@ import { StatusGlyph } from './components/StatusGlyph.tsx'
 import { PopoverMenu, type PopoverMenuOption } from './components/PopoverMenu.tsx'
 import { TaskDetailDrawer, TaskDetailView } from './components/TaskDetailDrawer.tsx'
 import { ThemeStudioPopover, getPresetBadgeLabel } from './components/ThemeStudioPopover.tsx'
-import { tr, type Locale } from './i18n.ts'
+import { readInitialLocale, tr, type Locale } from './i18n.ts'
 import {
   collectWorkspaceFolders,
   isInsideSidecarIframe,
@@ -103,16 +103,6 @@ const HOST_CSS_VAR_KEYS = [
 ] as const
 
 const HOST_CSS_VAR_SET = new Set<string>(HOST_CSS_VAR_KEYS)
-
-function readInitialLocale(): Locale {
-  try {
-    const saved = globalThis.localStorage?.getItem('agy-board:locale')
-    if (saved === 'zh' || saved === 'en') return saved
-  } catch {
-    // ignore
-  }
-  return typeof navigator !== 'undefined' && navigator.language.toLowerCase().startsWith('zh') ? 'zh' : 'en'
-}
 
 function readInitialThemeSelection(): ThemeSelection {
   try {
@@ -3142,7 +3132,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
               try {
                 await boardApi.linkConversation(task.id, {
                   conversationId: linkConversationId,
-                  role: 'primary',
+                  role: task.subPhase === 'idea' ? 'origin' : 'primary',
                 })
               } catch (err) {
                 showToast(`Task created, link failed: ${err instanceof Error ? err.message : String(err)}`)
@@ -3152,6 +3142,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
             }
             showToast(locale === 'zh' ? '已新建待办' : 'Todo created')
             await fetchSnapshot()
+            if (task.subPhase === 'idea') openTaskDetail(task.id)
           }}
         />
       )}

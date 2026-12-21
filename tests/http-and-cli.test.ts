@@ -1067,12 +1067,27 @@ describe('HTTP Sidecar API, SSE live sync, CDP Jump, and CLI', () => {
     expect(batchJson.affectedIds).toHaveLength(2)
     expect(batchJson.tasks.every((t) => t.subPhase === 'backlog')).toBe(true)
 
-    // Batch delete returns 409 when one task has an open running execution
-    await fetch(`${base}/api/tasks/dispatch`, {
+    const dispatchBacklog = await fetch(`${base}/api/tasks/dispatch`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ taskId: t1.task.id, mode: 'new' }),
     })
+    expect(dispatchBacklog.ok).toBe(false)
+    expect(await dispatchBacklog.text()).toContain('draft-not-approved')
+    const promoted = await fetch(`${base}/api/tasks/transition`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ taskId: t1.task.id, phase: 'todo', subPhase: 'ready' }),
+    })
+    expect(promoted.ok).toBe(true)
+
+    // Batch delete returns 409 when one task has an open running execution
+    const dispatched = await fetch(`${base}/api/tasks/dispatch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ taskId: t1.task.id, mode: 'new' }),
+    })
+    expect(dispatched.ok).toBe(true)
     const badBatch = await fetch(`${base}/api/tasks/batch`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

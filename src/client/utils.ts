@@ -77,7 +77,7 @@ export function fsPathToFileUri(rawPath: string): string {
     return `file://${encodeURIComponent(host)}/${encodedRest.join('/')}`
   }
 
-  // Windows drive path: C:/dir/file -> file:///C:/dir/file
+  // Windows file URIs use a leading slash before the drive letter.
   if (/^[A-Za-z]:/.test(slashPath)) {
     const drive = `${slashPath[0].toUpperCase()}:`
     const rest = slashPath.slice(2).split('/').filter((s) => s.length > 0).map((s) => encodeURIComponent(s))

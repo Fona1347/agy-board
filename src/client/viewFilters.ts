@@ -271,10 +271,12 @@ export function classifyScheduleBucket(task: TaskRecord): ScheduleBucketKey {
   return 'unscheduled'
 }
 
-export type StatusBucketKey = 'needs_you' | 'active' | 'on_hold' | 'todo_ready' | 'todo_backlog' | 'closed'
+export type StatusBucketKey = 'needs_you' | 'active' | 'on_hold' | 'todo_idea' | 'todo_draft' | 'todo_ready' | 'todo_backlog' | 'closed'
 
 export function classifyStatusBucket(task: TaskRecord): StatusBucketKey {
   if (task.phase === 'todo') {
+    if (task.subPhase === 'idea') return 'todo_idea'
+    if (task.subPhase === 'draft') return 'todo_draft'
     return task.subPhase === 'backlog' ? 'todo_backlog' : 'todo_ready'
   }
   return task.phase

@@ -89,6 +89,7 @@ export async function main(): Promise<void> {
     try {
       companion = await startCompanionHttpServer({
         service,
+        scheduler,
         publicDir,
         preferredPort: Number.isFinite(companionPort) ? companionPort : 17910,
       })
@@ -111,7 +112,7 @@ export async function main(): Promise<void> {
       }
     }
 
-    for (const route of buildBoardApiRoutes(service, { getStandaloneUrl: () => companionUrl })) {
+    for (const route of buildBoardApiRoutes(service, { getStandaloneUrl: () => companionUrl, wakeBaton: (id) => scheduler.wake(id) })) {
       app.api(
         route.path,
         async (data: Record<string, unknown>) => {
@@ -181,7 +182,7 @@ export async function main(): Promise<void> {
       'POST',
     )
 
-    scheduler.start()
+    scheduler.start(companion?.port)
 
     const shutdown = async () => {
       scheduler.stop()

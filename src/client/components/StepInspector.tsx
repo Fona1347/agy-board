@@ -21,8 +21,9 @@ import type {
   TaskRecord,
 } from '../../core/types.ts'
 import type { Locale } from '../i18n.ts'
+import { GateControls, type GateControlProps, type StepGatePatch } from './RunnerControls.tsx'
 
-export interface StepInspectorProps {
+export interface StepInspectorProps extends GateControlProps {
   taskId: string
   subgoal: SubgoalRecord
   index: number
@@ -34,7 +35,7 @@ export interface StepInspectorProps {
   busy?: boolean
   disabledDispatch?: boolean
   onUpdateSubgoal: (
-    patch: {
+    patch: StepGatePatch & {
       title?: string
       required?: boolean
       assignee?: StepAssignee
@@ -81,6 +82,9 @@ const HANDOFF_TRIGGER_OPTIONS: ReadonlyArray<{ value: HandoffTrigger; zh: string
 ]
 
 export function StepInspector({
+  steps,
+  maxAttempts,
+  onVerdict,
   subgoal,
   index,
   total,
@@ -266,6 +270,9 @@ export function StepInspector({
           </div>
         </div>
       </div>
+
+      <GateControls step={subgoal} steps={steps} locale={locale} busy={busy} save={onUpdateSubgoal}
+        maxAttempts={maxAttempts} onVerdict={onVerdict} />
 
       {assignee === 'human' ? (
         <div className="step-inspector-body">
@@ -457,7 +464,7 @@ export function StepInspector({
                   void onUpdateSubgoal({ stepPrompt: stepPromptDraft.trim() || null })
                 }
               }}
-              placeholder={isZh ? '补充本步专属执行提示词或校验命令…' : 'Instructions or verification commands for this step…'}
+              placeholder={isZh ? '补充本步专属执行提示词…' : 'Instructions for this step…'}
             />
           </div>
 

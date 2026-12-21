@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { samplePath } from './fixture-paths.ts'
 import '@testing-library/jest-dom/vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -32,7 +33,7 @@ function makeCardTask(overrides: Partial<CardTask> = {}): CardTask {
     subPhase: 'draft',
     priority: 'high',
     workspaceId: 'ws-board',
-    workspacePath: 'E:\\Projects\\agy-board',
+    workspacePath: samplePath('Projects/agy-board'),
     workspaceLabel: 'agy-board',
     nextAction: 'Review draft in sidebar',
     writeGate: 'unlocked',
@@ -60,14 +61,14 @@ function makeBoardSnapshot(tasks: TaskRecord[]): BoardSnapshot {
       {
         id: 'ws-board',
         name: 'agy-board',
-        rootPath: 'E:\\Projects\\agy-board',
-        folderPaths: ['E:\\Projects\\agy-board'],
+        rootPath: samplePath('Projects/agy-board'),
+        folderPaths: [samplePath('Projects/agy-board')],
         antigravityProjectId: 'ws-board',
         source: 'antigravity',
         createdAt: now - 10_000,
       },
     ],
-    activeWorkspacePaths: ['E:\\Projects\\agy-board'],
+    activeWorkspacePaths: [samplePath('Projects/agy-board')],
     activeProjectId: 'ws-board',
     recentConversations: [],
     counts: {
@@ -96,7 +97,7 @@ function makeDomainTask(id: string, title: string): TaskRecord {
     status: 'pending',
     priority: 'normal',
     workspaceId: 'ws-board',
-    workspacePath: 'E:\\Projects\\agy-board',
+    workspacePath: samplePath('Projects/agy-board'),
     workspaceLabel: 'agy-board',
     sortOrder: 0,
     writeGate: 'unlocked',

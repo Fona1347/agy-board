@@ -1,3 +1,4 @@
+import { sampleFileUri } from './fixture-paths.ts'
 import { execFile, spawn } from 'node:child_process'
 import { generateKeyPairSync, sign } from 'node:crypto'
 import { existsSync, mkdtempSync, mkdirSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -470,7 +471,7 @@ describe('host/BoardService integration', () => {
         'noise',
         1,
         new Date(baseMs + i * 1000).toISOString(),
-        JSON.stringify(['file:///e%3A/other/ws']),
+        JSON.stringify([sampleFileUri('other/ws', true)]),
         'CASCADE_RUN_STATUS_IDLE',
         'proj-other',
       )
@@ -573,10 +574,11 @@ describe('host/BoardService integration', () => {
   it('cleans sibling dependencies on deleteSubgoal, rejects duplicate planBreakdown IDs, skips closed schedules, and refunds failed maxRuns=1', async () => {
     let fakeNow = Date.UTC(2026, 5, 1, 10, 0, 0)
     let failLaunch = true
+    let recoveredSessions = 0
     const flakyBridge: AgentBridge = {
       async startConversation() {
         if (failLaunch) throw new Error('agentapi transient failure')
-        return { conversationId: 'conv-recovered-1', raw: {} }
+        return { conversationId: 'conv-recovered-' + ++recoveredSessions, raw: {} }
       },
       async sendMessage(req) {
         return { conversationId: req.conversationId, raw: {} }
@@ -641,6 +643,7 @@ describe('host/BoardService integration', () => {
     failLaunch = false
     fakeNow += 61_000
     const tick2 = await service.runSchedulerTick(fakeNow)
+    expect(recoveredSessions).toBe(2)
     expect(tick2.firedSchedules).toContain(capped.id)
     expect(tick2.firedSchedules).toContain(closedCron.id)
     expect(service.getTask(closedCron.id)?.phase).toBe('active')

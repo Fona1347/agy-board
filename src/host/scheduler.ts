@@ -19,6 +19,7 @@ import { dirname, join } from 'node:path'
 import type { BoardService } from './board-service.ts'
 
 export interface SchedulerOwnerRecord {
+  wakePort?: number
   ownerId: string
   pid: number
   acquiredAt: number
@@ -37,6 +38,7 @@ function isProcessAlive(pid: number): boolean {
 }
 
 export class SidecarOwner {
+  wakePort?: number
   readonly ownerId: string
   readonly lockFile: string | undefined
   readonly ttlMs: number
@@ -64,6 +66,7 @@ export class SidecarOwner {
       ) {
         return {
           ownerId: parsed.ownerId,
+          wakePort: typeof parsed.wakePort === 'number' ? parsed.wakePort : undefined,
           pid: parsed.pid,
           acquiredAt: typeof parsed.acquiredAt === 'number' ? parsed.acquiredAt : parsed.heartbeatAt,
           heartbeatAt: parsed.heartbeatAt,
@@ -112,6 +115,7 @@ export class SidecarOwner {
         const fd = openSync(this.lockFile, 'wx')
         const rec: SchedulerOwnerRecord = {
           ownerId: this.ownerId,
+          wakePort: this.wakePort,
           pid: process.pid,
           acquiredAt: now,
           heartbeatAt: now,
@@ -134,6 +138,7 @@ export class SidecarOwner {
     if (current && current.ownerId === this.ownerId) {
       this.writeRecord({
         ...current,
+        wakePort: this.wakePort,
         pid: process.pid,
         heartbeatAt: now,
         ttlMs: this.ttlMs,
@@ -147,6 +152,7 @@ export class SidecarOwner {
 
     this.writeRecord({
       ownerId: this.ownerId,
+      wakePort: this.wakePort,
       pid: process.pid,
       acquiredAt: now,
       heartbeatAt: now,
@@ -179,10 +185,12 @@ export class BoardScheduler {
   readonly owner: SidecarOwner
   private timer: NodeJS.Timeout | undefined
   private ticking = false
+  private waking = false
+  private pendingWake = false
 
   constructor(
     private readonly service: BoardService,
-    private readonly intervalMs = 60_000,
+    private readonly intervalMs = 15_000,
     options: { ttlMs?: number; now?: () => number; ownerId?: string } = {},
   ) {
     this.owner = new SidecarOwner(service.db.dbPath, {
@@ -192,11 +200,30 @@ export class BoardScheduler {
     })
   }
 
-  start(): void {
+  wake(ownerId: string): boolean {
+    if (!this.timer || ownerId !== this.owner.ownerId || !this.owner.isOwner()) return false
+    this.pendingWake = true
+    if (!this.waking) {
+      this.waking = true
+      setImmediate(async () => {
+        try {
+          while (this.timer && this.pendingWake && this.owner.isOwner()) {
+            this.pendingWake = false
+            await this.service.drainBatons()
+          }
+        } catch { /* retry durable entries on the next tick */ }
+        finally { this.waking = false }
+      })
+    }
+    return true
+  }
+
+  start(wakePort?: number): void {
     if (this.timer) return
+    this.owner.wakePort = wakePort
     this.owner.tryAcquireOrRenew()
     this.timer = setInterval(() => {
-      void this.tick()
+      void this.tick().catch(() => { /* retry on the next heartbeat */ })
     }, this.intervalMs)
     this.timer.unref?.()
   }
@@ -206,6 +233,7 @@ export class BoardScheduler {
       clearInterval(this.timer)
       this.timer = undefined
     }
+    this.pendingWake = false
     this.owner.release()
   }
 

@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { sampleFileUri, samplePath } from './fixture-paths.ts'
 import '@testing-library/jest-dom/vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -54,8 +55,8 @@ function buildSampleSnapshot(): BoardSnapshot {
       {
         id: 'ws-alpha',
         name: 'Alpha Repo',
-        rootPath: 'E:\\workspace\\Projects\\alpha',
-        folderPaths: ['E:\\workspace\\Projects\\alpha'],
+        rootPath: samplePath('workspace/Projects/alpha'),
+        folderPaths: [samplePath('workspace/Projects/alpha')],
         antigravityProjectId: 'ws-alpha',
         source: 'antigravity',
         createdAt: now - 1000,
@@ -63,14 +64,14 @@ function buildSampleSnapshot(): BoardSnapshot {
       {
         id: 'ws-beta',
         name: 'Beta Research',
-        rootPath: 'E:\\workspace\\research\\beta',
-        folderPaths: ['E:\\workspace\\research\\beta'],
+        rootPath: samplePath('workspace/research/beta'),
+        folderPaths: [samplePath('workspace/research/beta')],
         antigravityProjectId: 'ws-beta',
         source: 'antigravity',
         createdAt: now - 2000,
       },
     ],
-    activeWorkspacePaths: ['E:\\workspace\\Projects\\alpha'],
+    activeWorkspacePaths: [samplePath('workspace/Projects/alpha')],
     activeProjectId: 'ws-alpha',
     recentConversations: [],
     counts: { needs_you: 1, active: 0, on_hold: 0, todo: 1, closed: 0, archived: 0, dueReminders: 0 },
@@ -85,7 +86,7 @@ function buildSampleSnapshot(): BoardSnapshot {
         status: 'in_progress',
         priority: 'high',
         workspaceId: 'ws-alpha',
-        workspacePath: 'E:\\workspace\\Projects\\alpha',
+        workspacePath: samplePath('workspace/Projects/alpha'),
         workspaceLabel: 'Alpha Repo',
         blockedReason: 'Waiting for permission confirmation',
         dueAt: now + 3_600_000,
@@ -138,7 +139,7 @@ function buildSampleSnapshot(): BoardSnapshot {
         status: 'pending',
         priority: 'normal',
         workspaceId: 'ws-beta',
-        workspacePath: 'E:\\workspace\\research\\beta',
+        workspacePath: samplePath('workspace/research/beta'),
         workspaceLabel: 'Beta Research',
         sortOrder: 0,
         writeGate: 'unlocked',
@@ -513,8 +514,8 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
       {
         id: 'ws-multi',
         name: 'Mono Repo',
-        rootPath: 'E:\\mono\\core',
-        folderPaths: ['E:\\mono\\core', 'E:\\mono\\web'],
+        rootPath: samplePath('mono/core'),
+        folderPaths: [samplePath('mono/core'), samplePath('mono/web')],
         antigravityProjectId: 'ws-multi',
         source: 'antigravity',
         createdAt: now - 1000,
@@ -522,8 +523,8 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
       {
         id: 'ws-gamma',
         name: 'Gamma Empty',
-        rootPath: 'E:\\workspace\\research\\gamma',
-        folderPaths: ['E:\\workspace\\research\\gamma'],
+        rootPath: samplePath('workspace/research/gamma'),
+        folderPaths: [samplePath('workspace/research/gamma')],
         antigravityProjectId: 'ws-gamma',
         source: 'antigravity',
         createdAt: now - 500,
@@ -536,7 +537,7 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
         title: 'Web Checkout Investigation',
         preview: 'Checked cart reducer',
         projectId: 'ws-multi',
-        workspacePaths: ['E:\\mono\\web'],
+        workspacePaths: [samplePath('mono/web')],
         status: 'CASCADE_RUN_STATUS_IDLE',
         isIdle: true,
         stepCount: 4,
@@ -554,7 +555,7 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
         status: 'pending',
         permission: undefined,
         workspaceId: 'ws-multi',
-        workspacePath: 'E:\\mono\\core',
+        workspacePath: samplePath('mono/core'),
         workspaceLabel: 'Mono Repo',
       },
       {
@@ -566,7 +567,7 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
         status: 'pending',
         permission: undefined,
         workspaceId: 'ws-multi',
-        workspacePath: 'E:\\mono\\web',
+        workspacePath: samplePath('mono/web'),
         workspaceLabel: 'web',
       },
       {
@@ -578,7 +579,7 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
         status: 'pending',
         permission: undefined,
         workspaceId: 'ws-multi',
-        workspacePath: 'E:\\mono\\web\\apps\\portal',
+        workspacePath: samplePath('mono/web/apps/portal'),
         workspaceLabel: 'portal',
       },
     ]
@@ -611,18 +612,18 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
     const wsListbox = screen.getByRole('listbox', { name: /Workspace/i })
     const optionValues = [...wsListbox.querySelectorAll('[role="option"]')].map((o) => o.getAttribute('data-value'))
     expect(optionValues).toContain('ws-multi')
-    expect(optionValues).toContain('path:E:\\mono\\core')
-    expect(optionValues).toContain('path:E:\\mono\\web')
+    expect(optionValues).toContain('path:' + samplePath('mono/core'))
+    expect(optionValues).toContain('path:' + samplePath('mono/web'))
 
-    fireEvent.click(wsListbox.querySelector('[role="option"][data-value="path:E:\\\\mono\\\\web"]')!)
+    fireEvent.click(wsListbox.querySelectorAll('[role="option"]')[optionValues.indexOf('path:' + samplePath('mono/web'))]!)
     fireEvent.click(within(popover).getByRole('button', { name: /Close|关闭/i }))
     expect(screen.queryByText('Core API Task')).not.toBeInTheDocument()
     expect(screen.getByText('Web Root Task')).toBeInTheDocument()
     expect(screen.getByText('Web Portal Subfolder Task')).toBeInTheDocument()
 
-    // Clicking subfolder micro-tag filters strictly to E:\mono\web\apps\portal
+    // Subfolder filtering must not include tasks bound to the web root.
     const portalCard = screen.getByTestId('task-card-t-web-sub')
-    const portalWsBadge = within(portalCard).getByTitle('E:\\mono\\web\\apps\\portal')
+    const portalWsBadge = within(portalCard).getByTitle(samplePath('mono/web/apps/portal'))
     fireEvent.click(portalWsBadge)
     expect(screen.queryByText('Web Root Task')).not.toBeInTheDocument()
     expect(screen.getByText('Web Portal Subfolder Task')).toBeInTheDocument()
@@ -630,7 +631,7 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
     // NewTaskModal opened while filtered to subfolder preserves exact subfolder path even with More Options collapsed
     fireEvent.click(screen.getByRole('button', { name: /New Todo|新建待办/i }))
     const modal = screen.getByTestId('new-task-modal')
-    expect(within(modal).getByDisplayValue('E:\\mono\\web\\apps\\portal')).toBeInTheDocument()
+    expect(within(modal).getByDisplayValue(samplePath('mono/web/apps/portal'))).toBeInTheDocument()
     fireEvent.click(within(modal).getByRole('button', { name: /Close|关闭/i }))
 
     // Clear filter and switch to List Master-Detail view
@@ -671,7 +672,7 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
     const convListbox = screen.getByRole('listbox', { name: /Link existing session|关联已有会话/i })
     fireEvent.click(convListbox.querySelector('[role="option"][data-value="conv-recent-web-1"]')!)
     expect(within(convModal).getByDisplayValue('Web Checkout Investigation')).toBeInTheDocument()
-    expect(within(convModal).getByDisplayValue('E:\\mono\\web')).toBeInTheDocument()
+    expect(within(convModal).getByDisplayValue(samplePath('mono/web'))).toBeInTheDocument()
 
     fireEvent.click(within(convModal).getByRole('button', { name: /^Save$|^保存$/i }))
     await waitFor(() => {
@@ -680,7 +681,7 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
       expect(createCall).toBeTruthy()
       expect(linkCall).toBeTruthy()
       const createBody = JSON.parse(String(createCall![1]?.body))
-      expect(createBody.workspacePath).toBe('E:\\mono\\web')
+      expect(createBody.workspacePath).toBe(samplePath('mono/web'))
       expect(typeof createBody.dueAt).toBe('number')
       expect(createBody.subgoals).toEqual([
         { title: 'Step A', required: true },
@@ -990,7 +991,7 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
           ok: true,
           kind: 'file',
           target: 'docs/notes #1?.md',
-          resolvedPath: 'E:\\my repo\\docs\\notes #1?.md',
+          resolvedPath: samplePath('my repo/docs/notes #1?.md'),
           language: 'markdown',
           sizeBytes: 24,
           content: '# Note',
@@ -1003,14 +1004,14 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
     fireEvent.click(within(fileModal).getByRole('button', { name: /Open in File View/i }))
     expect(toggleAuxPane).toHaveBeenCalledWith({
       tabType: 'fileView',
-      uri: 'file:///E:/my%20repo/docs/notes%20%231%3F.md',
+      uri: sampleFileUri('my%20repo/docs/notes%20%231%3F.md'),
     })
     fireEvent.change(within(fileModal).getByPlaceholderText(/Add read-only artifact comment/i), {
       target: { value: 'Review line 1' },
     })
     fireEvent.click(within(fileModal).getByRole('button', { name: /Comment to Agent/i }))
     expect(addArtifactComment).toHaveBeenCalledWith({
-      uri: 'file:///E:/my%20repo/docs/notes%20%231%3F.md',
+      uri: sampleFileUri('my%20repo/docs/notes%20%231%3F.md'),
       comment: 'Review line 1',
       pageTitle: 'docs/notes #1?.md',
     })
@@ -1267,7 +1268,7 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
           phase: 'todo',
           subPhase: 'ready',
           workspaceId: 'ws-alpha',
-          workspacePath: 'E:\\workspace\\Projects\\alpha',
+          workspacePath: samplePath('workspace/Projects/alpha'),
         },
         {
           ...base,
@@ -1527,7 +1528,7 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
     rerender(
       <ScheduleComposer
         locale="zh"
-        workspacePath="E:\\repo\\demo"
+        workspacePath={samplePath('repo/demo')}
         onSave={onSave}
         onCancel={() => {}}
       />,

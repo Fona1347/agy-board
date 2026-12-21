@@ -1,10 +1,16 @@
-export interface CardSubgoal {
+import { latestReviewState } from '../core/review-receipt.ts'
+import { RUNNER_MODES, type ConversationReview, type GateReceipt, type GateSpec, type RunnerMode } from '../core/types.ts'
+import { commandDetails, gateLabel, modelLabel, runnerLabel } from '../client/runner-display.ts'
+
+export interface CardSubgoal extends GateSpec {
+  lastGateReceipt?: GateReceipt
+  dependencies?: string[]
   id: string
   title: string
   detail?: string
   kind?: string
   required?: boolean
-  status: 'open' | 'in_progress' | 'done' | 'skipped'
+  status: 'open' | 'in_progress' | 'verifying' | 'done' | 'skipped'
   assignee?: 'agent' | 'human'
   reminderTime?: string
   remindCycle?: string
@@ -73,7 +79,11 @@ export interface CardTask {
   subgoalRollup?: CardSubgoalRollup
   refs?: CardRef[]
   freeze?: CardFreeze
-  conversations?: Array<{ conversationId: string; role?: string; title?: string }>
+  runnerMode?: RunnerMode
+  approvalDigest?: string
+  useWorktree?: boolean
+  executions?: Array<{ startedAt?: number; modelDowngraded?: boolean; requestedModel?: string; actualModel?: string }>
+  conversations?: Array<{ conversationId: string; role?: string; title?: string; linkedAt?: number; summary?: string; review?: ConversationReview }>
   hasUserNotes?: boolean
   updatedAt?: number
 }
@@ -166,7 +176,7 @@ export function isTaskDispatchable(
   task: Pick<CardTask, 'phase' | 'subPhase' | 'workspaceId' | 'workspacePath' | 'taskKind'>,
 ): boolean {
   if (task.taskKind === 'human') return false
-  if (isTaskDraft(task)) return false
+  if (isTaskDraft(task) || task.subPhase === 'idea' || task.subPhase === 'backlog' || task.phase === 'active') return false
   if (isTaskPermissionPending(task)) return false
   if (task.phase === 'closed') return false
   return Boolean(task.workspaceId || task.workspacePath)
@@ -440,6 +450,8 @@ function btnWithIcon(
 
 export function formatPhaseBadge(phase: string, subPhase: string | undefined, locale: CardLocale): string {
   const isZh = locale === 'zh'
+  if (phase === 'todo' && subPhase === 'idea') return isZh ? '想法' : 'Idea'
+  if (phase === 'active' && subPhase === 'verifying') return isZh ? '复核中' : 'Reviewing'
   if (phase === 'todo' && subPhase === 'draft') return isZh ? 'AI 草稿' : 'AI Draft'
   if (phase === 'todo' && subPhase === 'backlog') return isZh ? '储备池' : 'Backlog'
   if (phase === 'todo') return isZh ? '待启动' : 'Ready'
@@ -528,6 +540,7 @@ export function createCardAppController(options: CardControllerOptions): CardApp
   let draftPrompt = ''
   let draftUserNotes = ''
   let newSubgoalDraft = ''
+  let seenCommands: string | undefined
 
   const c = () => COPY[locale]
 
@@ -642,7 +655,7 @@ export function createCardAppController(options: CardControllerOptions): CardApp
     if (!currentTask) return
     const taskId = currentTask.id
     await runAction('approve-draft', async () => {
-      const res = await callTool('board_app_approve_draft', { taskId })
+      const res = await callTool('board_app_approve_draft', { taskId, approvalDigest: currentTask?.approvalDigest })
       await applyTaskResponse(res, taskId, 'Failed to approve draft')
       feedback = { kind: 'ok', text: c().approvedDraftToast }
     })
@@ -652,7 +665,7 @@ export function createCardAppController(options: CardControllerOptions): CardApp
     if (!currentTask) return
     const taskId = currentTask.id
     await runAction('approve-dispatch', async () => {
-      const res = await callTool('board_app_approve_and_dispatch', { taskId, mode: 'auto' })
+      const res = await callTool('board_app_approve_and_dispatch', { taskId, mode: 'auto', approvalDigest: currentTask?.approvalDigest })
       if (res.isError) throw new Error(extractErrorMessage(res, 'Failed to approve & dispatch'))
       const payload = extractPayloadFromToolResult(res)
       const convId = typeof payload?.conversationId === 'string' ? payload.conversationId : ''
@@ -681,7 +694,8 @@ export function createCardAppController(options: CardControllerOptions): CardApp
     const taskId = currentTask.id
     const nextStatus = sg.status === 'done' ? 'open' : 'done'
     await runAction(`sg:${sg.id}`, async () => {
-      const res = await callTool('board_subgoal_update', {
+      const tool = sg.assignee === 'human' || sg.gateMode === 'manual' ? 'board_app_human_step' : 'board_subgoal_update'
+      const res = await callTool(tool, {
         taskId,
         subgoalId: sg.id,
         status: nextStatus,
@@ -764,7 +778,7 @@ export function createCardAppController(options: CardControllerOptions): CardApp
     if (!currentTask) return
     const taskId = currentTask.id
     await runAction('complete-baton', async () => {
-      const res = await callTool('board_subgoal_update', {
+      const res = await callTool('board_app_human_step', {
         taskId,
         subgoalId,
         status: 'done',
@@ -798,6 +812,11 @@ export function createCardAppController(options: CardControllerOptions): CardApp
     const interactive = canCallTools()
     const taskKind = task.taskKind ?? 'agent'
     const draft = isTaskDraft(task)
+    const zh = locale === 'zh'
+    const commands = commandDetails(task, zh)
+    const canApprove = !commands || Boolean(task.approvalDigest && seenCommands === task.approvalDigest)
+    const review = latestReviewState(task)
+    const held = task.subgoals?.some((sg) => sg.status === 'verifying')
     const permPending = isTaskPermissionPending(task)
     const dispatchable = isTaskDispatchable(task)
     const hasWorkspace = Boolean(task.workspaceId || task.workspacePath)
@@ -944,6 +963,49 @@ export function createCardAppController(options: CardControllerOptions): CardApp
       card.appendChild(metaRow)
     }
 
+    if (taskKind !== 'human' && task.subPhase !== 'idea') {
+      const modes = el('div', 'row runner-options')
+      const mode = task.runnerMode ?? 'goal_continuous'
+      if (interactive && task.phase === 'todo') {
+        for (const value of RUNNER_MODES) {
+          const btn = el('button', 'btn btn-ghost btn-xs', runnerLabel(value, zh))
+          btn.type = 'button'
+          btn.dataset.runner = value
+          btn.setAttribute('aria-pressed', String(mode === value))
+          btn.disabled = Boolean(busyAction) || mode === value
+          btn.addEventListener('click', () => void runAction('runner', async () => {
+            const result = await callTool('board_update', { taskId: task.id, runnerMode: value })
+            await applyTaskResponse(result, task.id, 'Unable to change execution mode')
+          }))
+          modes.appendChild(btn)
+        }
+      } else {
+        modes.appendChild(el('span', 'meta-chip', runnerLabel(mode, zh)))
+      }
+      card.appendChild(modes)
+    }
+    for (const label of new Set(task.executions?.map((run) => modelLabel(run, zh)).filter(Boolean))) {
+      card.appendChild(el('div', 'pre-wrap gate-warn', label))
+    }
+    if (draft && commands) {
+      const container = el('div', 'section gate-commands')
+      container.appendChild(el('div', 'sec-title', zh ? '将允许执行以下本地命令' : 'Local commands to approve'))
+      container.appendChild(el('pre', 'pre-wrap', commands))
+      const label = el('label', 'row')
+      const check = el('input', 'sg-check')
+      check.type = 'checkbox'
+      check.dataset.role = 'review-commands'
+      check.checked = canApprove
+      check.disabled = !interactive || !task.approvalDigest || Boolean(busyAction)
+      check.addEventListener('change', () => {
+        seenCommands = check.checked ? task.approvalDigest : undefined
+        render()
+      })
+      label.append(check, document.createTextNode(zh ? '已核对命令和工作区' : 'I checked the commands and workspace'))
+      container.appendChild(label)
+      card.appendChild(container)
+    }
+
     // Direct Human-Gate Notice (Calm Quiet Workbench surface with IN-PLACE app action)
     if (draft) {
       const banner = el('div', 'gate-banner gate-warn')
@@ -954,7 +1016,7 @@ export function createCardAppController(options: CardControllerOptions): CardApp
       if (interactive) {
         const approveBtn = btnWithIcon('check', strings.approveDraftBtn, 'btn btn-accent-outline btn-sm')
         approveBtn.dataset.action = 'approve-draft'
-        approveBtn.disabled = Boolean(busyAction)
+        approveBtn.disabled = !canApprove || Boolean(busyAction)
         approveBtn.addEventListener('click', () => {
           void handleApproveDraft()
         })
@@ -1200,7 +1262,7 @@ export function createCardAppController(options: CardControllerOptions): CardApp
           const check = el('input', 'sg-check')
           check.type = 'checkbox'
           check.checked = sg.status === 'done'
-          check.disabled = !interactive || Boolean(busyAction)
+          check.disabled = !interactive || Boolean(busyAction) || sg.status === 'verifying'
           check.setAttribute('aria-label', sg.title)
           check.addEventListener('change', () => {
             void handleToggleSubgoalStatus(sg)
@@ -1217,6 +1279,8 @@ export function createCardAppController(options: CardControllerOptions): CardApp
             expandedSubgoalId = expandedSubgoalId === sg.id ? null : sg.id
             render()
           })
+          const gate = gateLabel(sg, zh)
+          if (gate) titleBtn.appendChild(el('span', 'gate-tag', gate))
           row.appendChild(titleBtn)
 
           if (sg.assignee === 'human' || taskKind === 'relay') {
@@ -1256,6 +1320,44 @@ export function createCardAppController(options: CardControllerOptions): CardApp
             if (infoParts.length > 0) insp.appendChild(el('div', '', infoParts.join(' · ')))
             if (sg.stepNote) insp.appendChild(el('div', 'pre-wrap', sg.stepNote))
             if (sg.detail) insp.appendChild(el('div', 'pre-wrap', sg.detail))
+            if (sg.expectedRefs?.length) insp.appendChild(el('div', 'pre-wrap', sg.expectedRefs.join('\n')))
+            if (sg.lastGateReceipt) {
+              const model = modelLabel(sg.lastGateReceipt, zh)
+              if (model) insp.appendChild(el('div', 'pre-wrap gate-warn', model))
+              insp.appendChild(el('div', 'pre-wrap', sg.lastGateReceipt.summary))
+            }
+            if (interactive && task.phase === 'todo' && task.subPhase !== 'idea') {
+              const modeRow = el('div', 'row runner-options')
+              let gateMode = sg.gateMode ?? 'auto'
+              for (const mode of ['auto', 'review', 'manual'] as const) {
+                const btn = el('button', 'btn btn-xs btn-ghost', mode === 'auto'
+                  ? (zh ? '自动' : 'Auto') : mode === 'review' ? (zh ? '独立复核' : 'Review') : (zh ? '人工' : 'Manual'))
+                btn.type = 'button'
+                btn.disabled = Boolean(busyAction)
+                btn.setAttribute('aria-pressed', String(mode === gateMode))
+                btn.addEventListener('click', () => {
+                  gateMode = mode
+                  for (const other of modeRow.children) other.setAttribute('aria-pressed', String(other === btn))
+                })
+                modeRow.appendChild(btn)
+              }
+              const cmd = el('textarea', 'field-input')
+              cmd.value = sg.verifyCmd ?? ''
+              cmd.rows = 2
+              cmd.maxLength = 4096
+              cmd.placeholder = zh ? '验证命令 · 修改后需重新审校' : 'Command · changes require approval'
+              cmd.setAttribute('aria-label', cmd.placeholder)
+              const save = el('button', 'btn btn-sm', zh ? '保存关卡' : 'Save check')
+              save.type = 'button'
+              save.disabled = Boolean(busyAction)
+              save.addEventListener('click', () => void runAction('gate', async () => {
+                const res = await callTool('board_subgoal_update', {
+                  taskId: task.id, subgoalId: sg.id, gateMode, verifyCmd: cmd.value.trim(),
+                })
+                await applyTaskResponse(res, task.id, 'Failed to update check')
+              }))
+              insp.append(modeRow, cmd, save)
+            } else if (sg.verifyCmd) insp.appendChild(el('pre', 'pre-wrap', sg.verifyCmd))
             if (insp.childNodes.length === 0) {
               insp.appendChild(el('div', '', locale === 'zh' ? '点击左侧复选框完成此步骤。' : 'Use the left checkbox to mark this step complete.'))
             }
@@ -1394,10 +1496,18 @@ export function createCardAppController(options: CardControllerOptions): CardApp
     if (interactive) {
       const openHumanBaton =
         taskKind === 'relay'
-          ? subgoals.find((sg) => sg.assignee === 'human' && sg.status !== 'done' && sg.status !== 'skipped')
+          ? subgoals.find((sg) => (sg.assignee === 'human' || sg.gateMode === 'manual') &&
+              (sg.status === 'open' || sg.status === 'in_progress') && (sg.dependencies ?? []).every((id) =>
+                subgoals.some((s) => s.id === id && (s.status === 'done' || (s.required === false && s.status === 'skipped')))))
           : undefined
 
-      if (taskKind === 'human' && task.phase !== 'closed') {
+      if (held || task.subPhase === 'idea' || (task.subPhase === 'review' && review?.current && !review.passed)) {
+        const label = task.subPhase === 'idea' ? (zh ? '在看板拆计划' : 'Plan in board') : (zh ? '查看复核' : 'Inspect review')
+        const inspect = el('button', 'btn btn-sm', label)
+        inspect.type = 'button'
+        inspect.addEventListener('click', () => void handleFocusInBoard(task.id))
+        rightBtns.appendChild(inspect)
+      } else if (taskKind === 'human' && task.phase !== 'closed' && !draft) {
         const doneBtn = btnWithIcon('check', strings.completeHumanBtn, 'btn btn-primary btn-sm')
         doneBtn.dataset.action = 'complete-human'
         doneBtn.disabled = Boolean(busyAction)
@@ -1426,7 +1536,7 @@ export function createCardAppController(options: CardControllerOptions): CardApp
           'btn btn-primary btn-sm',
         )
         approveRunBtn.dataset.action = 'approve-and-dispatch'
-        approveRunBtn.disabled = !hasWorkspace || Boolean(busyAction)
+        approveRunBtn.disabled = !canApprove || !hasWorkspace || Boolean(busyAction)
         if (!hasWorkspace) approveRunBtn.title = strings.noWorkspaceDispatchTip
         approveRunBtn.addEventListener('click', () => {
           void handleApproveAndDispatch()

@@ -91,6 +91,8 @@ const STATUS_GROUPS: ReadonlyArray<{
   { key: 'needs_you', phase: 'needs_you', labelEn: 'Needs Attention', labelZh: '需要你确认' },
   { key: 'active', phase: 'active', labelEn: 'In Progress', labelZh: '在做' },
   { key: 'on_hold', phase: 'on_hold', labelEn: 'Paused', labelZh: '停住了' },
+  { key: 'todo_idea', phase: 'todo', subPhase: 'idea', labelEn: 'Ideas', labelZh: '待拆计划' },
+  { key: 'todo_draft', phase: 'todo', subPhase: 'draft', labelEn: 'Drafts', labelZh: '待审校' },
   { key: 'todo_ready', phase: 'todo', subPhase: 'ready', labelEn: 'Ready', labelZh: '待启动 Ready' },
   { key: 'todo_backlog', phase: 'todo', subPhase: 'backlog', labelEn: 'Backlog', labelZh: '想法池 Backlog' },
   { key: 'closed', phase: 'closed', labelEn: 'Completed', labelZh: '已收尾' },
@@ -139,7 +141,8 @@ function resolveListStatusMeta(
   locale: Locale,
 ): { cls: string; label: string } | null {
   if (task.phase === 'active') {
-    return { cls: 'is-active', label: locale === 'zh' ? '运行中' : 'Running' }
+    return { cls: 'is-active', label: task.subPhase === 'verifying' ? formatPhaseSubPhaseLabel(task.phase, task.subPhase, locale)
+      : locale === 'zh' ? '运行中' : 'Running' }
   }
   if (task.phase === 'needs_you') {
     if (task.subPhase === 'review') {
@@ -661,7 +664,12 @@ export function ListView({
               {listStatusMeta.label}
             </span>
           )}
-          {task.phase === 'todo' && onToggleTodoSubPhase && (
+          {task.phase === 'todo' && task.subPhase === 'idea' && (
+            <button type="button" className="list-subphase-pill is-draft" onClick={() => onSelectTask(task.id)}>
+              {locale === 'zh' ? '💡 想法' : '💡 Idea'}
+            </button>
+          )}
+          {task.phase === 'todo' && task.subPhase !== 'idea' && onToggleTodoSubPhase && (
             <button
               type="button"
               className={`list-subphase-pill${

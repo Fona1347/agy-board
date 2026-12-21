@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { samplePath } from './fixture-paths.ts'
 import '@testing-library/jest-dom/vitest'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -30,7 +31,7 @@ function makeTask(overrides: Partial<TaskRecord> & { id: string; title: string }
     status: 'pending',
     priority: 'normal',
     workspaceId: 'ws-1',
-    workspacePath: 'E:\\workspace\\agy-board',
+    workspacePath: samplePath('workspace/agy-board'),
     workspaceLabel: 'agy-board',
     sortOrder: 0,
     writeGate: 'unlocked',
@@ -108,14 +109,14 @@ function buildLineageSnapshot(): BoardSnapshot {
       {
         id: 'ws-1',
         name: 'agy-board',
-        rootPath: 'E:\\workspace\\agy-board',
-        folderPaths: ['E:\\workspace\\agy-board'],
+        rootPath: samplePath('workspace/agy-board'),
+        folderPaths: [samplePath('workspace/agy-board')],
         antigravityProjectId: 'ws-1',
         source: 'antigravity',
         createdAt: now - 20_000,
       },
     ],
-    activeWorkspacePaths: ['E:\\workspace\\agy-board'],
+    activeWorkspacePaths: [samplePath('workspace/agy-board')],
     activeProjectId: 'ws-1',
     recentConversations: [],
     counts: { needs_you: 1, active: 0, on_hold: 0, todo: 1, closed: 0, archived: 0, dueReminders: 0 },

@@ -1,7 +1,7 @@
 /**
  * Lightweight subgoal rollup, dependency cycle validation, and close-gating.
  */
-import type { StepAssignee, SubgoalRecord, SubgoalRollup } from './types.ts'
+import type { StepAssignee, SubgoalRecord, SubgoalRollup, TaskRecord } from './types.ts'
 
 export interface ParsedSubgoalLine {
   title: string
@@ -53,7 +53,7 @@ export function computeSubgoalRollup(subgoals: readonly SubgoalRecord[]): Subgoa
 
   for (const sg of subgoals) {
     if (sg.status === 'done') done += 1
-    else if (sg.status === 'in_progress') inProgress += 1
+    else if (sg.status === 'in_progress' || sg.status === 'verifying') inProgress += 1
     else if (sg.status === 'skipped') skipped += 1
     else open += 1
 
@@ -137,10 +137,23 @@ export function checkSubgoalDependencies(
 }
 
 export function unblockedSubgoals(subgoals: readonly SubgoalRecord[]): SubgoalRecord[] {
-  const doneIds = new Set(subgoals.filter((sg) => sg.status === 'done' || sg.status === 'skipped').map((sg) => sg.id))
+  const doneIds = new Set(subgoals.filter((sg) => sg.status === 'done' || (!sg.required && sg.status === 'skipped')).map((sg) => sg.id))
   return subgoals.filter(
     (sg) =>
       (sg.status === 'open' || sg.status === 'in_progress') &&
       sg.dependencies.every((depId) => doneIds.has(depId)),
-  )
+  ).sort((a, b) => a.sortOrder - b.sortOrder)
+}
+
+/** Automatic entry points also respect the user's quiet and review states. */
+export function allowsAutomaticWork(task: TaskRecord, now: number): boolean {
+  return task.approvedAt !== undefined && task.archivedAt === undefined &&
+    task.taskKind !== 'human' && task.userMarks?.ignoredAt === undefined &&
+    (task.userMarks?.snoozedUntil ?? 0) <= now &&
+    (task.phase === 'active' || (task.phase === 'todo' && task.subPhase === 'ready'))
+}
+
+export function nextExecutableStep(task: Pick<TaskRecord, 'subgoals'>): SubgoalRecord | undefined {
+  const ready = unblockedSubgoals(task.subgoals)
+  return ready.find((sg) => sg.status === 'in_progress') ?? ready[0]
 }

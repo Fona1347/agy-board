@@ -122,6 +122,9 @@ import { DateTimePopover, PopoverMenu } from './PopoverMenu.tsx'
 import { RefPreviewModal, type PreviewData } from './RefPreviewModal.tsx'
 import { isRecurringActiveSchedule, TaskScheduleBar } from './ScheduleComposer.tsx'
 import { StatusGlyph } from './StatusGlyph.tsx'
+import { nextExecutableStep, unblockedSubgoals } from '../../core/subgoals.ts'
+import { gateLabel, modelLabel } from '../runner-display.ts'
+import { RunnerSelect, type GateControlProps } from './RunnerControls.tsx'
 import { StepInspector } from './StepInspector.tsx'
 
 const SUBPHASES_BY_PHASE: Record<TaskPhase, readonly TaskSubPhase[]> = {
@@ -164,7 +167,7 @@ function formatHumanBatonPill(sg: SubgoalRecord, locale: Locale): string {
   return isZh ? '我执行' : 'Human'
 }
 
-interface SortableSubgoalItemProps {
+interface SortableSubgoalItemProps extends GateControlProps {
   taskId: string
   taskKind: TaskKind
   subgoal: SubgoalRecord
@@ -193,6 +196,9 @@ interface SortableSubgoalItemProps {
 }
 
 function SortableSubgoalItem({
+  steps,
+  maxAttempts,
+  onVerdict,
   taskId,
   taskKind,
   subgoal,
@@ -251,6 +257,7 @@ function SortableSubgoalItem({
           aria-checked={isDone}
           aria-label={`${locale === 'zh' ? '勾选完成' : 'Toggle done'} ${subgoal.title}`}
           data-role="subgoal-checkbox"
+          disabled={busy || subgoal.status === 'verifying'}
           data-task-id={taskId}
           data-sub-id={subgoal.id}
           className={`sg-checkbox-btn${isDone ? ' is-checked' : ''}`}
@@ -277,6 +284,12 @@ function SortableSubgoalItem({
         >
           <span className={`sg-body-title${isDone ? ' is-done' : ''}`}>{subgoal.title}</span>
           <span className="sg-body-meta">
+            {gateLabel(subgoal, locale === 'zh') && (
+              <span className="pill gate-label" title={subgoal.lastGateReceipt?.summary}
+                data-attention={subgoal.lastGateReceipt?.passed === false || subgoal.lastGateReceipt?.modelDowngraded}>
+                {gateLabel(subgoal, locale === 'zh')}
+              </span>
+            )}
             {taskKind === 'relay' || isHumanSg ? (
               <span
                 data-role="baton-badge"
@@ -315,6 +328,9 @@ function SortableSubgoalItem({
 
       {expanded && (
         <StepInspector
+          steps={steps}
+          maxAttempts={maxAttempts}
+          onVerdict={onVerdict}
           taskId={taskId}
           subgoal={subgoal}
           index={index}
@@ -325,7 +341,7 @@ function SortableSubgoalItem({
           locale={locale}
           busy={busy}
           disabledDispatch={disabledDispatch}
-          onUpdateSubgoal={(patch, toastMsg) => onUpdateSubgoal(subgoal.id, patch, toastMsg)}
+          onUpdateSubgoal={(patch, toastMsg) => onUpdateSubgoal(subgoal.id, { ...patch }, toastMsg)}
           onMove={(delta) => onMove(subgoal.id, delta)}
           onDelete={() => onDelete(subgoal.id)}
           onDispatchSubgoal={() => onDispatchSubgoal(subgoal)}
@@ -1067,6 +1083,9 @@ export function TaskDetailView({
   )
   const reviewReceipt = useMemo(() => resolveReviewReceipt(task), [task])
   const latestReviewerConv = latestReviewerConversation(task)
+  const modelsChanged = [...new Set(task.executions.map((e) => modelLabel(e, locale === 'zh')).filter(Boolean))]
+  const mergeable = task.phase === 'closed' && task.subPhase === 'done' && task.subgoalRollup.allRequiredDone &&
+    task.executions.some((e) => e.isolation?.worktreeBranch && !e.isolation.mergedAt && e.result === 'succeeded')
   const canApproveReview = Boolean(
     task.phase === 'needs_you' && !needsPerm && !openExecution && task.subgoalRollup.requiredRemaining === 0,
   )
@@ -1130,14 +1149,10 @@ export function TaskDetailView({
     comments.length > 0 ? `${comments.length} ${tr(locale, 'comments')}` : null,
   ].filter(Boolean)
 
-  const reviewerPassed = Boolean(
-    latestReviewerConv?.summary && /\bPASS\b/i.test(latestReviewerConv.summary),
-  )
   const sessionViewed = Boolean(sessionViewedMap[task.id])
   const primaryCta = resolveTaskCta(task, {
     sessionDefaultPermission,
     sessionViewed,
-    reviewerPassed,
   })
 
   const prepConvs = task.conversations.filter((c) => c.role === 'prep')
@@ -1249,6 +1264,23 @@ export function TaskDetailView({
     switch (primaryCta.action) {
       case 'completed':
         return
+      case 'plan_idea': {
+        const planner = [...task.conversations].reverse().find((link) => link.role === 'planner')
+        if (planner) {
+          void jumpFromTask(planner.conversationId).then((r) => onToast(r.message))
+        } else {
+          void runAction(() => boardApi.planIdea(task.id), locale === 'zh' ? '已启动只读规划' : 'Read-only planner started')
+        }
+        return
+      }
+      case 'inspect_gate': {
+        const step = task.subgoals.find((s) => s.status === 'verifying')
+        if (step) {
+          setActiveTab('human')
+          setExpandedStepId(step.id)
+        }
+        return
+      }
       case 'approve_draft':
         void runAction(
           () => boardApi.transitionTask(task.id, 'todo', { subPhase: 'ready' }),
@@ -1267,11 +1299,9 @@ export function TaskDetailView({
         )
         return
       case 'complete_human_baton': {
-        const currentHumanSg =
-          task.subgoals.find((s) => s.status !== 'done' && s.assignee === 'human') ??
-          task.subgoals.find((s) => s.status !== 'done')
+        const currentHumanSg = unblockedSubgoals(task.subgoals).find((s) => s.assignee === 'human' || s.gateMode === 'manual')
         if (!currentHumanSg) {
-          void runAction(() => boardApi.transitionTask(task.id, 'closed', { subPhase: 'done' }))
+          onToast(locale === 'zh' ? '请先完成前置步骤' : 'Complete prerequisites first')
           return
         }
         void runAction(async () => {
@@ -1283,13 +1313,13 @@ export function TaskDetailView({
                 : `Completed baton, dispatched next AI (${res.dispatchedConversationId.slice(0, 8)})`,
             )
           } else {
-            onToast(locale === 'zh' ? '已完成本棒，交下一棒 AI' : 'Baton handed off')
+            onToast(locale === 'zh' ? '本步状态已更新' : 'Step updated')
           }
         })
         return
       }
       case 'dispatch_next_baton': {
-        const nextAgentSg = task.subgoals.find((s) => s.status !== 'done' && (s.assignee ?? 'agent') === 'agent')
+        const nextAgentSg = task.runnerMode === 'parallel' ? undefined : nextExecutableStep(task)
         void runAction(async () => {
           const res = await handleDispatchFromDetail({
             ...(nextAgentSg ? { subgoalId: nextAgentSg.id } : {}),
@@ -1305,6 +1335,10 @@ export function TaskDetailView({
       }
       case 'verify_session':
       case 'open_session':
+        if (primaryCta.action === 'verify_session' && latestReviewerConv) {
+          void jumpFromTask(latestReviewerConv.conversationId).then((r) => onToast(r.message))
+          return
+        }
         if (primaryConv) {
           void jumpFromTask(primaryConv.conversationId).then((r) => onToast(r.message))
         } else {
@@ -1865,6 +1899,20 @@ export function TaskDetailView({
                   <Check size={11} />
                   <span>{tr(locale, 'confirmPermission')}</span>
                 </button>
+              </div>
+            )}
+
+            {modelsChanged.map((label) => <div key={label} className="gate-receipt" data-result="attention">{label}</div>)}
+            {mergeable && (
+              <div className="step-chip-wrap">
+                <button type="button" data-role="merge-accepted" className="btn btn-xs" disabled={busy}
+                  onClick={() => {
+                    const msg = locale === 'zh'
+                      ? '合回已验收分支？分支中尚未提交的改动也会在本地提交。请先核对改动。'
+                      : 'Merge accepted branches? This also commits pending changes on those branches locally. Review the changes first.'
+                    if (window.confirm(msg)) void runAction(() => boardApi.mergeAcceptedWork(task.id, true),
+                      locale === 'zh' ? '已合回本地主线' : 'Merged locally')
+                  }}>{locale === 'zh' ? '合回已验收分支' : 'Merge accepted branches'}</button>
               </div>
             )}
 
@@ -2618,6 +2666,10 @@ export function TaskDetailView({
                           taskId={task.id}
                           taskKind={taskKind}
                           subgoal={sg}
+                          steps={task.subgoals}
+                          maxAttempts={task.maxSubgoalAttempts}
+                          onVerdict={(pass, summary) => runAction(() => boardApi.confirmStepReview(task.id, sg.id, pass, summary),
+                            locale === 'zh' ? '已记录人工复核' : 'Review recorded')}
                           index={idx}
                           total={task.subgoals.length}
                           refs={task.refs}
@@ -2626,14 +2678,15 @@ export function TaskDetailView({
                           locale={locale}
                           busy={busy}
                           expanded={expandedStepId === sg.id}
-                          disabledDispatch={needsPerm || openExecution}
+                          disabledDispatch={needsPerm || openExecution || isDraft || task.phase === 'closed' ||
+                            task.subPhase === 'idea' || !unblockedSubgoals(task.subgoals).some((s) => s.id === sg.id)}
                           onToggleDone={(item, next) =>
                             void runAction(
                               () => boardApi.updateSubgoal(task.id, item.id, { status: next }),
                               next === 'done'
-                                ? locale === 'zh'
-                                  ? `已完成：${item.title}`
-                                  : `Done: ${item.title}`
+                                ? item.gateMode === 'review'
+                                  ? (locale === 'zh' ? '已提交独立复核' : 'Submitted for review')
+                                  : (locale === 'zh' ? `已完成：${item.title}` : `Done: ${item.title}`)
                                 : locale === 'zh'
                                   ? `已重开：${item.title}`
                                   : `Reopened: ${item.title}`,
@@ -3669,6 +3722,10 @@ export function TaskDetailView({
       {/* 3. FLOATING GLASS BOTTOM ACTION ISLAND (Unique Solid Primary CTA Guardrail) */}
       <footer className="detail-bottom-dock" data-role="detail-bottom-dock" data-testid="detail-sticky-footer">
         <div className="detail-dock-left">
+          {taskKind !== 'human' && task.phase !== 'closed' && task.subPhase !== 'idea' && (
+            <RunnerSelect compact mode={task.runnerMode} locale={locale} disabled={busy || openExecution || task.subPhase === 'verifying'}
+              onChange={(runnerMode) => void runAction(() => boardApi.updateTask(task.id, { runnerMode }), tr(locale, 'saveSuccess'))} />
+          )}
           <button
             type="button"
             className={`icon-btn icon-btn-sm focus-pin-btn${task.userMarks?.pinnedAt ? ' is-pinned' : ''}`}

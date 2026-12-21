@@ -36,7 +36,7 @@ export function fileUriToPath(uri: string): string {
   try {
     const parsed = new URL(trimmed)
     let pathname = decodeURIComponent(parsed.pathname)
-    // Windows file:///e%3A/foo -> /E:/foo -> E:\foo
+    // Strip the leading slash before the decoded Windows drive and normalize its case.
     if (/^\/[A-Za-z]:/.test(pathname)) {
       pathname = pathname.slice(1)
       return pathname[0].toUpperCase() + pathname.slice(1).replace(/\//g, '\\')

@@ -1,3 +1,4 @@
+import { sampleFileUri } from './fixture-paths.ts'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -59,6 +60,8 @@ describe('Unbounded workspace conversation history & paginated bridge lookup', (
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     )
 
+    // One fixture transaction avoids a filesystem flush for every synthetic chat.
+    sumDb.exec('BEGIN')
     // Seed 2 older target-workspace conversations buried beneath 1,200 other-workspace chats
     const oldBase = Date.UTC(2025, 0, 1, 0, 0, 0)
     stmt.run(
@@ -90,11 +93,12 @@ describe('Unbounded workspace conversation history & paginated bridge lookup', (
         'noise',
         1,
         new Date(newerBase + i * 1000).toISOString(),
-        JSON.stringify(['file:///e%3A/unrelated/repo']),
+        JSON.stringify([sampleFileUri('unrelated/repo', true)]),
         'CASCADE_RUN_STATUS_IDLE',
         'proj-other',
       )
     }
+    sumDb.exec('COMMIT')
     sumDb.close()
 
     paths = resolveHostPaths({

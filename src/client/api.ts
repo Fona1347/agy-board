@@ -1,5 +1,8 @@
+import { reviewCommands } from './command-review.ts'
 import type {
   BatchTaskAction,
+  GateSpec,
+  RunnerMode,
   BoardFocusRequest,
   BoardSnapshot,
   ConversationRole,
@@ -274,6 +277,7 @@ const realBoardApi = {
     useWorktree?: boolean
     reuseSession?: boolean
     taskKind?: TaskKind
+    runnerMode?: RunnerMode
     humanSubKind?: HumanSubKind
     timeSlot?: string
     trackName?: string
@@ -286,7 +290,9 @@ const realBoardApi = {
     handover?: TaskHandoverInput
     tags?: Array<{ name: string; promptPrefix?: string }>
     freeze?: { goal: string; progress: string; next: string } | string
-    subgoals?: Array<{
+    subgoals?: Array<GateSpec & {
+      id?: string
+      dependencies?: string[]
       title: string
       detail?: string
       kind?: SubgoalKind
@@ -312,14 +318,17 @@ const realBoardApi = {
       body: JSON.stringify({ taskId, patch }),
     })
   },
-  transitionTask(
+  async transitionTask(
     taskId: string,
     phase: TaskPhase,
     options: { subPhase?: TaskSubPhase; blockedReason?: string | null; nextAction?: string | null; force?: boolean } = {},
   ): Promise<{ task: TaskRecord }> {
+    const approvalDigest = phase === 'todo' && (!options.subPhase || options.subPhase === 'ready')
+      ? await reviewCommands((await realBoardApi.getTaskDetail(taskId)).task)
+      : undefined
     return requestJson('/api/tasks/transition', {
       method: 'POST',
-      body: JSON.stringify({ taskId, phase, ...options }),
+      body: JSON.stringify({ taskId, phase, ...options, approvalDigest }),
     })
   },
   reorderTasks(phase: TaskPhase, orderedIds: string[]): Promise<{ ok: true }> {
@@ -395,7 +404,9 @@ const realBoardApi = {
     taskId: string
     replace?: boolean
     linesText?: string
-    subgoals?: Array<{
+    subgoals?: Array<GateSpec & {
+      id?: string
+      dependencies?: string[]
       title: string
       detail?: string
       kind?: SubgoalKind
@@ -418,9 +429,10 @@ const realBoardApi = {
   updateSubgoal(
     taskId: string,
     subgoalId: string,
-    patch: {
+    patch: GateSpec & {
       title?: string
       detail?: string
+      dependencies?: string[]
       required?: boolean
       status?: SubgoalStatus
       sortOrder?: number
@@ -438,6 +450,15 @@ const realBoardApi = {
       method: 'POST',
       body: JSON.stringify({ taskId, subgoalId, patch }),
     })
+  },
+  planIdea(taskId: string): Promise<{ task: TaskRecord; conversationId: string }> {
+    return requestJson('/api/tasks/plan-idea', { method: 'POST', body: JSON.stringify({ taskId }) })
+  },
+  confirmStepReview(taskId: string, subgoalId: string, pass: boolean, summary?: string): Promise<{ task: TaskRecord }> {
+    return requestJson('/api/tasks/review/confirm', { method: 'POST', body: JSON.stringify({ taskId, subgoalId, pass, summary }) })
+  },
+  mergeAcceptedWork(taskId: string, includeChanges: boolean): Promise<{ task: TaskRecord; commit: string; branches: string[] }> {
+    return requestJson('/api/tasks/worktree/merge', { method: 'POST', body: JSON.stringify({ taskId, includeChanges }) })
   },
   dispatchPrepConversation(
     taskId: string,

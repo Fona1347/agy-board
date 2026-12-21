@@ -78,8 +78,8 @@ describe('MCP App interactive card, board_create UI attachment, and cross-proces
         const vis = (t._meta as { ui?: { visibility?: string[] } } | undefined)?.ui?.visibility
         return Array.isArray(vis) && vis.length === 1 && vis[0] === 'app'
       })
-      expect(modelVisible).toHaveLength(15)
-      expect(appOnly).toHaveLength(4)
+      expect(modelVisible).toHaveLength(16)
+      expect(appOnly).toHaveLength(5)
 
       for (const name of ['board_create', 'board_get', 'board_card', 'board_list']) {
         const def = listed.tools.find((t) => t.name === name)
@@ -91,6 +91,7 @@ describe('MCP App interactive card, board_create UI attachment, and cross-proces
         'board_app_approve_draft',
         'board_app_approve_and_dispatch',
         'board_app_confirm_permission',
+        'board_app_human_step',
         'board_app_save_user_notes',
       ]) {
         const def = listed.tools.find((t) => t.name === appName)
@@ -182,11 +183,11 @@ describe('MCP App interactive card, board_create UI attachment, and cross-proces
       const sgStructured = sgUpdated.structuredContent as { task: { subgoalRollup: { done: number } } }
       expect(sgStructured.task.subgoalRollup.done).toBe(1)
 
-      // Verify DB migration is at v6 (0006_task_kind_and_step_inspector)
+      // Verify that the MCP entrypoint uses the same runner schema.
       const maxMig = db.db
         .prepare('SELECT MAX(version) as v FROM schema_migrations')
         .get() as { v: number }
-      expect(maxMig.v).toBe(6)
+      expect(maxMig.v).toBe(7)
 
       // Verify visibility:["app"] direct card actions: userNotes save, approve_draft, approve_and_dispatch, confirm_permission
       const notesRes = await client.callTool({

@@ -665,6 +665,16 @@ const DICT = {
 
 export type DictKey = keyof (typeof DICT)['en']
 
+export function readInitialLocale(): Locale {
+  try {
+    const saved = globalThis.localStorage?.getItem('agy-board:locale')
+    if (saved === 'zh' || saved === 'en') return saved
+  } catch {
+    // ignore
+  }
+  return typeof navigator !== 'undefined' && navigator.language.toLowerCase().startsWith('zh') ? 'zh' : 'en'
+}
+
 export function tr(locale: Locale, key: DictKey): string {
   return DICT[locale][key]
 }
@@ -708,9 +718,10 @@ export function formatPhaseSubPhaseLabel(
           return '待处理'
       }
     }
-    if (phase === 'active') return '在做'
+    if (phase === 'active') return subPhase === 'verifying' ? '独立复核中' : '在做'
     if (phase === 'on_hold') return subPhase === 'waiting' ? '等待中' : '停住了'
     if (phase === 'todo') {
+      if (subPhase === 'idea') return '想法 · 待拆计划'
       if (subPhase === 'backlog') return '备选池'
       if (subPhase === 'draft') return 'AI 草稿 · 待审'
       return '没开始'
@@ -735,10 +746,11 @@ export function formatPhaseSubPhaseLabel(
         return 'Needs Attention'
     }
   }
-  if (phase === 'active') return 'In Progress'
+  if (phase === 'active') return subPhase === 'verifying' ? 'In review' : 'In Progress'
   if (phase === 'on_hold') return subPhase === 'waiting' ? 'Waiting' : 'Paused'
   if (phase === 'todo') {
     if (subPhase === 'backlog') return 'Backlog'
+    if (subPhase === 'idea') return 'Idea · Plan next'
     if (subPhase === 'draft') return 'AI Draft · Needs Review'
     return 'Not Started'
   }

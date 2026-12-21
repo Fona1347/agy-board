@@ -19,8 +19,10 @@ import { requiresPermissionConfirmation } from '../../core/handover.ts'
 import {
   formatObjectiveReceipt,
   isSystemReviewBoilerplate,
+  latestReviewState,
   resolveReviewReceipt,
 } from '../../core/review-receipt.ts'
+import { modelLabel } from '../runner-display.ts'
 import { hasOpenExecution, type TaskPermission, type TaskRecord } from '../../core/types.ts'
 import { formatPhaseSubPhaseLabel, tr, type Locale } from '../i18n.ts'
 import {
@@ -139,6 +141,8 @@ export function TaskCard({
 
   const tintClass = resolveTaskTintClass(task, needsPerm)
   const receipt = resolveReviewReceipt(task)
+  const review = latestReviewState(task)
+  const model = modelLabel(task.executions.at(-1), locale === 'zh')
   const fileCount = receipt ? receipt.fileRefCount : task.refs.filter((r) => r.kind === 'file').length
   const activeSubgoal = task.subgoals.find((s) => s.status === 'in_progress') ?? task.subgoals.find((s) => s.status === 'open')
   const sandboxLabel = task.worktreeBranch || activeSubgoal?.sandboxDir || ''
@@ -192,6 +196,7 @@ export function TaskCard({
           </div>
         </div>
 
+        {model && <div className="truncate text-warn" title={model}>{model}</div>}
         {(rollup.total > 0 || fileCount > 0 || sandboxLabel || task.timeSlot || reminderClock || dueInfo || task.schedule || (showWorkspaceTag && !wsBadge.isUnbound)) && (
           <div className="card-footer-left">
             {rollup.total > 0 && (
@@ -307,7 +312,7 @@ export function TaskCard({
               </span>
             )}
 
-            {!needsPerm && !openExecution && rollup.requiredRemaining === 0 && (
+            {!needsPerm && !openExecution && (!review?.current || review.passed) && rollup.requiredRemaining === 0 && (
               isRecurringActiveSchedule(task) && (onAcceptScheduleCycle || onApproveAndClose) ? (
                 <button
                   type="button"
@@ -384,6 +389,9 @@ export function TaskCard({
               <span>{elapsedText}</span>
             </span>
           )}
+          {!elapsedText && task.phase === 'todo' && task.subPhase === 'idea' && (
+            <span className="badge">{locale === 'zh' ? '💡 想法' : '💡 Idea'}</span>
+          )}
           {!elapsedText && task.phase === 'todo' && task.subPhase === 'draft' && (
             <span className="badge badge-warn" title={tr(locale, 'draftBadge')}>
               {tr(locale, 'draftBadge')}
@@ -403,6 +411,7 @@ export function TaskCard({
         </div>
       </div>
 
+      {model && <div className="truncate text-warn" title={model}>{model}</div>}
       {!compact && receipt ? (
         (() => {
           const receiptDisplayText =

@@ -2,6 +2,7 @@
  * Session reuse resolution and sanitized dispatch/rework prompt assembly.
  */
 import { isSystemReviewBoilerplate, sanitizeExecutionSummary } from './review-receipt.ts'
+import { nextExecutableStep, unblockedSubgoals } from './subgoals.ts'
 import type { ExecutionRecord, SubgoalRecord, TaskRecord } from './types.ts'
 
 /**
@@ -20,7 +21,7 @@ export function reusableSessionId(
 
   // 1. Check subgoal-specific conversation link first if scoped to a subgoal
   if (options.subgoalId) {
-    const subLinks = task.conversations.filter((c) => c.subgoalId === options.subgoalId)
+    const subLinks = task.conversations.filter((c) => c.subgoalId === options.subgoalId && (c.role === 'primary' || c.role === 'worker'))
     for (let i = subLinks.length - 1; i >= 0; i -= 1) {
       if (idleSessionIds.has(subLinks[i].conversationId)) {
         return subLinks[i].conversationId
@@ -48,12 +49,33 @@ export function reusableSessionId(
   // 3. Check primary bound conversation if force rework or reuseSession (never reuse prep/reviewer sessions)
   const primary =
     task.conversations.find((c) => c.role === 'primary') ??
-    task.conversations.find((c) => c.role !== 'prep' && c.role !== 'reviewer' && c.role !== 'origin' && c.role !== 'reference') ??
-    task.conversations.find((c) => c.role !== 'prep' && c.role !== 'reviewer')
+    task.conversations.find((c) => c.role === 'worker')
   if (primary && idleSessionIds.has(primary.conversationId)) {
     return primary.conversationId
   }
   return undefined
+}
+
+export function stepInstruction(step: SubgoalRecord, alreadyShown?: string): string {
+  const lines = [
+    '## Current step (' + step.id + ') ' + step.title,
+    step.detail.trim() !== alreadyShown ? step.detail.trim() : undefined,
+    step.stepPrompt?.trim() !== alreadyShown ? step.stepPrompt?.trim() : undefined,
+    step.sandboxDir ? 'Step directory: ' + step.sandboxDir : undefined,
+    step.expectedRefs?.length ? 'Expected files: ' + step.expectedRefs.join(', ') : undefined,
+    step.verifyCmd ? 'Verification command (the board runs this after approval): ' + step.verifyCmd : undefined,
+    'Gate: ' + (step.gateMode ?? 'auto'),
+    step.assignee === 'human' || step.gateMode === 'manual'
+      ? 'Wait for the human. Do not complete this step on their behalf.'
+      : 'Submit this step with board_subgoal_update, status=done. Follow the returned instructions. Stop on a human handoff or review.',
+  ]
+  return lines.filter(Boolean).join('\n')
+}
+
+export function nextStepInstruction(task: TaskRecord, scopeId?: string): string | undefined {
+  if (task.phase !== 'active' || task.subPhase === 'verifying' || task.approvedAt === undefined) return undefined
+  const step = scopeId ? unblockedSubgoals(task.subgoals).find((sg) => sg.id === scopeId) : nextExecutableStep(task)
+  return step ? stepInstruction(step) : undefined
 }
 
 export function buildDispatchPrompt(
@@ -103,6 +125,11 @@ export function buildDispatchPrompt(
     ? options.subgoal.stepPrompt?.trim() || options.subgoal.detail.trim() || options.subgoal.title
     : task.prompt.trim() || task.title
   sections.push(`## Execution Instruction\n${bodyPrompt}`)
+  const first = options.subgoal ?? nextExecutableStep(task)
+  if (first) sections.push(stepInstruction(first, bodyPrompt))
+  if (options.subgoal && task.prompt.trim() && task.prompt.trim() !== bodyPrompt) {
+    sections.push('## Overall task context\n' + task.prompt.trim())
+  }
 
   if (task.nextAction?.trim()) {
     sections.push(`## Next Action\n${task.nextAction.trim()}`)

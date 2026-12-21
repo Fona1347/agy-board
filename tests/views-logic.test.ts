@@ -225,6 +225,8 @@ describe('Three-view pure filtering, grouping & sorting logic', () => {
     expect(sortListTasks([a, b, c], 'created').map((t) => t.id)).toEqual(['b', 'c', 'a'])
 
     expect(classifyStatusBucket(a)).toBe('todo_ready')
+    expect(classifyStatusBucket({ ...a, subPhase: 'idea' })).toBe('todo_idea')
+    expect(classifyStatusBucket({ ...a, subPhase: 'draft' })).toBe('todo_draft')
     expect(classifyStatusBucket(b)).toBe('todo_backlog')
 
     expect(

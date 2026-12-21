@@ -9,7 +9,7 @@ import { request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import { connect as netConnect } from 'node:net'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { join, parse } from 'node:path'
 import { fileUriToPath, isPathEqualOrInside, normalizeFsPath, type DiscoveredConversation } from '../core/index.ts'
 import { resolveDevToolsPortFileCandidates, type HostPaths } from './paths.ts'
 
@@ -477,7 +477,7 @@ export function resolveAgentApiExecutable(env: NodeJS.ProcessEnv = process.env):
   const candidates: string[] = []
   if (process.platform === 'win32') {
     const localAppData = env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local')
-    const programFiles = env.ProgramFiles || 'C:\\Program Files'
+    const programFiles = env.ProgramFiles || join(parse(env.SystemRoot || homedir()).root, 'Program Files')
     candidates.push(
       join(localAppData, 'Programs', 'antigravity', 'resources', 'bin', 'language_server.exe'),
       join(localAppData, 'Programs', 'Antigravity', 'resources', 'bin', 'language_server.exe'),
@@ -517,44 +517,26 @@ export function resolveAgentApiExecutable(env: NodeJS.ProcessEnv = process.env):
     )
   } else if (process.platform === 'darwin') {
     const home = homedir()
-    candidates.push(
-      '/Applications/Antigravity.app/Contents/Resources/app/extensions/antigravity/bin/language_server_macos_arm',
-      '/Applications/Antigravity.app/Contents/Resources/app/extensions/antigravity/bin/language_server_macos_x64',
-      '/Applications/Antigravity.app/Contents/Resources/bin/language_server',
-      join(
-        home,
-        'Applications',
-        'Antigravity.app',
-        'Contents',
-        'Resources',
-        'app',
-        'extensions',
-        'antigravity',
-        'bin',
-        'language_server_macos_arm',
-      ),
-      join(
-        home,
-        'Applications',
-        'Antigravity.app',
-        'Contents',
-        'Resources',
-        'app',
-        'extensions',
-        'antigravity',
-        'bin',
-        'language_server_macos_x64',
-      ),
-      join(home, 'Applications', 'Antigravity.app', 'Contents', 'Resources', 'bin', 'language_server'),
-    )
+    for (const base of [parse(home).root, home]) {
+      const resources = join(base, 'Applications', 'Antigravity.app', 'Contents', 'Resources')
+      const bin = join(resources, 'app', 'extensions', 'antigravity', 'bin')
+      candidates.push(
+        join(bin, 'language_server_macos_arm'),
+        join(bin, 'language_server_macos_x64'),
+        join(resources, 'bin', 'language_server'),
+      )
+    }
   } else {
     const home = homedir()
+    const root = parse(home).root
+    const shared = join(root, 'usr', 'share', 'antigravity', 'resources')
+    const extensionBin = join('app', 'extensions', 'antigravity', 'bin')
     candidates.push(
-      '/usr/share/antigravity/resources/app/extensions/antigravity/bin/language_server_linux_x64',
-      '/usr/share/antigravity/resources/app/extensions/antigravity/bin/language_server_linux_arm64',
-      '/opt/antigravity/resources/app/extensions/antigravity/bin/language_server_linux_x64',
-      '/usr/lib/antigravity/resources/app/extensions/antigravity/bin/language_server_linux_x64',
-      '/usr/share/antigravity/resources/bin/language_server',
+      join(shared, extensionBin, 'language_server_linux_x64'),
+      join(shared, extensionBin, 'language_server_linux_arm64'),
+      join(root, 'opt', 'antigravity', 'resources', extensionBin, 'language_server_linux_x64'),
+      join(root, 'usr', 'lib', 'antigravity', 'resources', extensionBin, 'language_server_linux_x64'),
+      join(shared, 'bin', 'language_server'),
       join(home, '.local', 'share', 'antigravity', 'resources', 'bin', 'language_server'),
       join(
         home,

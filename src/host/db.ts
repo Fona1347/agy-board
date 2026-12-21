@@ -6,6 +6,7 @@
 import { existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { approvalDigest } from './subgoal-gate-verifier.ts'
 import {
   computeSubgoalRollup,
   normalizeTags,
@@ -16,6 +17,9 @@ import {
   type ExecutionContractSnapshot,
   type ExecutionOutcome,
   type ExecutionRecord,
+  type GateMode,
+  type GateReceipt,
+  type RunnerMode,
   type HandoffTrigger,
   type HumanSubKind,
   type RemindCycle,
@@ -287,6 +291,60 @@ const MIGRATIONS: readonly Migration[] = [
       ALTER TABLE task_subgoals ADD COLUMN sandbox_dir TEXT;
     `,
   },
+  {
+    version: 7,
+    name: '0007_subgoal_goal_runner_and_gates',
+    sql: `
+      ALTER TABLE tasks ADD COLUMN runner_mode TEXT NOT NULL DEFAULT 'goal_continuous';
+      ALTER TABLE tasks ADD COLUMN default_gate_mode TEXT NOT NULL DEFAULT 'auto';
+      ALTER TABLE tasks ADD COLUMN max_subgoal_attempts INTEGER NOT NULL DEFAULT 3;
+      ALTER TABLE tasks ADD COLUMN parent_task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL;
+      ALTER TABLE tasks ADD COLUMN approved_at INTEGER;
+      CREATE INDEX IF NOT EXISTS tasks_parent_idx ON tasks(parent_task_id);
+      -- Do not silently opt an already running conversation into automatic continuation.
+      UPDATE tasks SET runner_mode = 'manual' WHERE phase = 'active';
+      UPDATE tasks SET approved_at = created_at WHERE created_by = 'user' AND sub_phase NOT IN ('draft', 'backlog');
+      UPDATE tasks SET approved_at = (
+        SELECT MAX(e.created_at) FROM task_events e WHERE e.task_id = tasks.id
+        AND e.source IN ('ui', 'cli') AND e.kind = 'phase_changed'
+        AND json_valid(e.payload_json) AND json_extract(e.payload_json, '$.subPhase') = 'ready'
+      ) WHERE created_by = 'ai' AND sub_phase NOT IN ('draft','backlog');
+      UPDATE tasks SET sub_phase = 'draft' WHERE created_by = 'ai' AND phase = 'todo'
+        AND sub_phase = 'ready' AND approved_at IS NULL;
+      ALTER TABLE task_subgoals ADD COLUMN gate_mode TEXT NOT NULL DEFAULT 'auto';
+      ALTER TABLE task_subgoals ADD COLUMN verify_cmd TEXT;
+      ALTER TABLE task_subgoals ADD COLUMN expected_refs_json TEXT NOT NULL DEFAULT '[]';
+      ALTER TABLE task_subgoals ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE task_subgoals ADD COLUMN last_gate_receipt_json TEXT;
+      ALTER TABLE task_subgoals ADD COLUMN approved_command_hash TEXT;
+      ALTER TABLE task_subgoals ADD COLUMN gate_lease TEXT;
+      ALTER TABLE task_subgoals ADD COLUMN gate_started_at INTEGER;
+      ALTER TABLE task_executions ADD COLUMN requested_model TEXT;
+      ALTER TABLE task_executions ADD COLUMN actual_model TEXT;
+      ALTER TABLE task_executions ADD COLUMN model_downgraded INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE task_executions ADD COLUMN continuation_count INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE task_executions ADD COLUMN stalled_count INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE task_executions ADD COLUMN last_progress_fingerprint TEXT;
+      CREATE INDEX IF NOT EXISTS exec_conv_open_idx ON task_executions(conversation_id, ended_at);
+      CREATE TABLE IF NOT EXISTS task_baton_queue (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        subgoal_id TEXT NOT NULL DEFAULT '',
+        kind TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'pending',
+        payload_json TEXT NOT NULL DEFAULT '{}',
+        created_at INTEGER NOT NULL,
+        claimed_at INTEGER,
+        claim_token TEXT,
+        finished_at INTEGER,
+        execution_id TEXT,
+        error TEXT
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS baton_pending_idx ON task_baton_queue(task_id, subgoal_id, kind)
+        WHERE state IN ('pending', 'claimed');
+      CREATE INDEX IF NOT EXISTS baton_ready_idx ON task_baton_queue(state, created_at);
+    `,
+  },
 ]
 
 function parseJsonSafe<T>(raw: string | null | undefined, fallback: T): T {
@@ -312,12 +370,18 @@ export class BoardDatabase {
   readonly db: DatabaseSync
   readonly dbPath: string
 
-  constructor(dbPath: string, options: { recoverOrphans?: boolean } = {}) {
+  constructor(dbPath: string, options: { recoverOrphans?: boolean; hookOnly?: boolean } = {}) {
     this.dbPath = dbPath
     if (dbPath !== ':memory:') {
       mkdirSync(dirname(dbPath), { recursive: true })
     }
     this.db = new DatabaseSync(dbPath)
+    if (options.hookOnly && this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'").get() &&
+        this.db.prepare('SELECT 1 FROM schema_migrations WHERE version=?').get(MIGRATIONS.at(-1)!.version)) {
+      // The Stop reader must not run a schema check that takes a writer lock.
+      this.db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;')
+      return
+    }
     this.db.exec('PRAGMA journal_mode = WAL;')
     this.db.exec('PRAGMA busy_timeout = 5000;')
     this.db.exec('PRAGMA foreign_keys = ON;')
@@ -420,6 +484,9 @@ export class BoardDatabase {
     if (!cols.has('plan_revision')) {
       this.db.exec('ALTER TABLE task_executions ADD COLUMN plan_revision INTEGER;')
     }
+    if (!cols.has('isolation_json')) {
+      this.db.exec('ALTER TABLE task_executions ADD COLUMN isolation_json TEXT;')
+    }
     if (!cols.has('contract_snapshot_json')) {
       this.db.exec('ALTER TABLE task_executions ADD COLUMN contract_snapshot_json TEXT;')
     }
@@ -431,6 +498,9 @@ export class BoardDatabase {
     )
     if (!cols.has('summary')) {
       this.db.exec('ALTER TABLE task_conversations ADD COLUMN summary TEXT;')
+    }
+    if (!cols.has('review_json')) {
+      this.db.exec('ALTER TABLE task_conversations ADD COLUMN review_json TEXT;')
     }
     if (!cols.has('include_in_handoff')) {
       this.db.exec('ALTER TABLE task_conversations ADD COLUMN include_in_handoff INTEGER NOT NULL DEFAULT 0;')
@@ -508,6 +578,8 @@ export class BoardDatabase {
     for (const m of MIGRATIONS) {
       if (applied.has(m.version)) continue
       this.inTransaction(() => {
+        // Recheck under the writer lock when two entrypoints start together.
+        if (this.db.prepare('SELECT 1 FROM schema_migrations WHERE version = ?').get(m.version)) return
         if (m.version === 3) {
           this.ensureUserMarksColumns()
         } else if (m.version === 4) {
@@ -739,6 +811,7 @@ export class BoardDatabase {
         ...(subId ? { subgoalId: subId } : {}),
         conversationId: String(r.conversation_id),
         role: (String(r.role) || 'primary') as ConversationRole,
+        review: parseJsonSafe<ConversationLink['review']>(r.review_json as string, undefined),
         workspaceId: r.workspace_id ? String(r.workspace_id) : undefined,
         linkedAt: Number(r.linked_at),
         ...(r.summary ? { summary: String(r.summary) } : {}),
@@ -777,6 +850,12 @@ export class BoardDatabase {
         ...(r.remind_cycle ? { remindCycle: String(r.remind_cycle) as RemindCycle } : {}),
         ...(r.time_slot ? { timeSlot: String(r.time_slot) } : {}),
         ...(r.step_note ? { stepNote: String(r.step_note) } : {}),
+        gateMode: String(r.gate_mode ?? 'auto') as GateMode,
+        verifyCmd: r.verify_cmd ? String(r.verify_cmd) : undefined,
+        expectedRefs: parseJsonSafe<string[]>(r.expected_refs_json as string, []),
+        attemptCount: Number(r.attempt_count ?? 0),
+        lastGateReceipt: parseJsonSafe<GateReceipt | undefined>(r.last_gate_receipt_json as string, undefined),
+        commandApproved: Boolean(r.approved_command_hash),
         ...(r.step_prompt ? { stepPrompt: String(r.step_prompt) } : {}),
         ...(r.handoff_trigger ? { handoffTrigger: String(r.handoff_trigger) as HandoffTrigger } : {}),
         ...(r.sandbox_dir ? { sandboxDir: String(r.sandbox_dir) } : {}),
@@ -824,6 +903,13 @@ export class BoardDatabase {
         reworkInstructions: r.rework_instructions ? String(r.rework_instructions) : undefined,
         frozenAt: typeof r.frozen_at === 'number' ? r.frozen_at : undefined,
         planRevision: typeof r.plan_revision === 'number' ? r.plan_revision : undefined,
+        isolation: parseJsonSafe<ExecutionRecord['isolation']>(r.isolation_json as string, undefined),
+        requestedModel: r.requested_model ? String(r.requested_model) : undefined,
+        actualModel: r.actual_model ? String(r.actual_model) : undefined,
+        modelDowngraded: Boolean(r.model_downgraded),
+        continuationCount: Number(r.continuation_count ?? 0),
+        stalledCount: Number(r.stalled_count ?? 0),
+        lastProgressFingerprint: r.last_progress_fingerprint ? String(r.last_progress_fingerprint) : undefined,
         contractSnapshot: parseJsonSafe<ExecutionContractSnapshot | undefined>(
           r.contract_snapshot_json as string | null,
           undefined,
@@ -868,7 +954,7 @@ export class BoardDatabase {
       const phase = String(row.phase) as TaskPhase
       const subPhase = String(row.sub_phase) as TaskSubPhase
       const reconciled = reconcilePhaseStatus(phase, subPhase)
-      return {
+      const task: TaskRecord = {
         id,
         title: String(row.title),
         description: String(row.description ?? ''),
@@ -895,6 +981,11 @@ export class BoardDatabase {
         permissionConfirmedAt:
           typeof row.permission_confirmed_at === 'number' ? row.permission_confirmed_at : undefined,
         reuseSession: Boolean(row.reuse_session),
+        runnerMode: String(row.runner_mode) as RunnerMode,
+        defaultGateMode: String(row.default_gate_mode) as GateMode,
+        maxSubgoalAttempts: Number(row.max_subgoal_attempts ?? 3),
+        parentTaskId: row.parent_task_id ? String(row.parent_task_id) : undefined,
+        approvedAt: typeof row.approved_at === 'number' ? row.approved_at : undefined,
         createdBy: row.created_by === 'ai' ? 'ai' : 'user',
         originConversationId: row.origin_conversation_id ? String(row.origin_conversation_id) : undefined,
         originSummary: row.origin_summary ? String(row.origin_summary) : undefined,
@@ -925,6 +1016,8 @@ export class BoardDatabase {
         ...(row.time_slot ? { timeSlot: String(row.time_slot) } : {}),
         ...(row.track_name ? { trackName: String(row.track_name) } : {}),
       }
+      task.approvalDigest = approvalDigest(task)
+      return task
     })
   }
 }

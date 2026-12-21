@@ -28,8 +28,10 @@ import { requiresPermissionConfirmation } from '../../core/handover.ts'
 import {
   formatObjectiveReceipt,
   isSystemReviewBoilerplate,
+  latestReviewState,
   resolveReviewReceipt,
 } from '../../core/review-receipt.ts'
+import { modelLabel } from '../runner-display.ts'
 import { hasOpenExecution, isRecurringSchedule, type TaskPermission, type TaskRecord } from '../../core/types.ts'
 import { formatPhaseSubPhaseLabel, tr, type Locale } from '../i18n.ts'
 import {
@@ -222,6 +224,8 @@ export function FocusView({
     )
     const wsBadge = formatWorkspaceBadge(task, tr(locale, 'unboundBadge'))
     const receipt = resolveReviewReceipt(task)
+    const review = latestReviewState(task)
+    const model = modelLabel(task.executions.at(-1), locale === 'zh')
     const safeBlocked =
       task.blockedReason && !isSystemReviewBoilerplate(task.blockedReason) ? task.blockedReason : ''
     const safeNext =
@@ -332,6 +336,7 @@ export function FocusView({
                     <span className="badge badge-danger">{tr(locale, 'blockedPill')}</span>
                   )}
                 </div>
+                {model && <div className="focus-row-subtitle text-warn" title={model}>{model}</div>}
                 {receipt ? (
                   <div data-testid={`focus-receipt-${task.id}`}>
                     <div
@@ -528,7 +533,7 @@ export function FocusView({
                     </button>
                   </>
                 )}
-                {!needsPerm && !openExecution && task.subgoalRollup.requiredRemaining === 0 && (
+                {!needsPerm && !openExecution && (!review?.current || review.passed) && task.subgoalRollup.requiredRemaining === 0 && (
                   isRecurringActiveSchedule(task) ? (
                     <button
                       type="button"
@@ -806,6 +811,7 @@ export function FocusView({
                       <span className="quiet-pool-row-title" title={task.title}>
                         {task.title}
                       </span>
+                      {task.phase === 'todo' && task.subPhase === 'idea' && <span className="badge">💡</span>}
                       {task.phase === 'todo' && task.subPhase === 'draft' && (
                         <span className="badge badge-warn quiet-pool-draft-pill">{tr(locale, 'draftBadge')}</span>
                       )}

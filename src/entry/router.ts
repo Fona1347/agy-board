@@ -47,11 +47,17 @@ function asNumber(value: unknown): number | undefined {
 }
 
 export interface BoardApiRouterOptions {
+  wakeBaton?: (ownerId: string) => boolean
   getStandaloneUrl?: () => string | undefined
 }
 
 export function buildBoardApiRoutes(service: BoardService, options: BoardApiRouterOptions = {}): RouteDef[] {
   return [
+    {
+      method: 'POST',
+      path: '/api/internal/wake-baton',
+      handler: (data) => ({ ok: options.wakeBaton?.(asString(data.ownerId) ?? '') ?? false }),
+    },
     {
       method: 'GET',
       path: '/api/health',
@@ -240,6 +246,10 @@ export function buildBoardApiRoutes(service: BoardService, options: BoardApiRout
         if (payload.pin !== undefined) {
           payload.pin = asBoolean(payload.pin) ?? Boolean(payload.pin)
         }
+        if (Array.isArray(payload.subgoals) && payload.subgoals.some((s) => s?.verifyCmd)) {
+          payload.phase = 'todo'
+          payload.subPhase = 'draft'
+        }
         const task = service.createTask(payload as never, 'ui')
         return { ok: true, task, revision: service.db.getRevision() }
       },
@@ -273,6 +283,7 @@ export function buildBoardApiRoutes(service: BoardService, options: BoardApiRout
           nextAction: data.nextAction as string | null | undefined,
           summary: asString(data.summary),
           force: asBoolean(data.force),
+          approvalDigest: asString(data.approvalDigest) ?? null,
           sortOrder: asNumber(data.sortOrder),
           source: 'ui',
         })
@@ -535,6 +546,11 @@ export function buildBoardApiRoutes(service: BoardService, options: BoardApiRout
     },
     {
       method: 'POST',
+      path: '/api/tasks/plan-idea',
+      handler: (data) => service.dispatchPlanner(String(data.taskId ?? '')),
+    },
+    {
+      method: 'POST',
       path: '/api/tasks/dispatch',
       handler: async (data) => {
         const res = await service.dispatchTask(String(data.taskId ?? ''), {
@@ -551,6 +567,21 @@ export function buildBoardApiRoutes(service: BoardService, options: BoardApiRout
           source: 'ui',
         })
         return { ok: true, ...res, revision: service.db.getRevision() }
+      },
+    },
+    {
+      method: 'POST',
+      path: '/api/tasks/worktree/merge',
+      handler: (data) => service.mergeAcceptedWork(String(data.taskId ?? ''), data.includeChanges === true),
+    },
+    {
+      method: 'POST',
+      path: '/api/tasks/review/confirm',
+      handler: (data) => {
+        if (typeof data.pass !== 'boolean') throw new DomainError('invalid-verdict', 'A human decision is required.')
+        return { task: service.confirmStepReview(String(data.taskId ?? ''), String(data.subgoalId ?? ''), {
+          pass: data.pass, summary: asString(data.summary),
+        }) }
       },
     },
     {

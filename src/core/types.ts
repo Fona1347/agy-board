@@ -16,6 +16,8 @@ export type TaskSubPhase =
   | 'working'
   | 'paused'
   | 'waiting'
+  | 'idea'
+  | 'verifying'
   | 'draft'
   | 'ready'
   | 'backlog'
@@ -213,10 +215,41 @@ export interface ScheduleRule {
   consecutiveFailures?: number
 }
 
-export type SubgoalKind = 'acceptance' | 'implementation' | 'review' | 'custom'
-export type SubgoalStatus = 'open' | 'in_progress' | 'done' | 'skipped'
+export const RUNNER_MODES = ['goal_continuous', 'manual', 'parallel'] as const
+export type RunnerMode = (typeof RUNNER_MODES)[number]
+export const GATE_MODES = ['auto', 'review', 'manual'] as const
+export type GateMode = (typeof GATE_MODES)[number]
 
-export interface SubgoalRecord {
+export interface GateSpec {
+  gateMode?: GateMode
+  verifyCmd?: string
+  expectedRefs?: string[]
+}
+
+export interface GateReceipt {
+  passed: boolean
+  checkedAt: number
+  attempt: number
+  summary: string
+  exitCode?: number | null
+  timedOut?: boolean
+  outputTail?: string
+  missingRefs?: string[]
+  reviewConversationId?: string
+  reviewState?: 'pending' | 'passed' | 'rejected' | 'needs_human'
+  issues?: string[]
+  requestedModel?: string
+  actualModel?: string
+  modelDowngraded?: boolean
+}
+
+export type SubgoalKind = 'acceptance' | 'implementation' | 'review' | 'custom'
+export type SubgoalStatus = 'open' | 'in_progress' | 'verifying' | 'done' | 'skipped'
+
+export interface SubgoalRecord extends GateSpec {
+  attemptCount?: number
+  lastGateReceipt?: GateReceipt
+  commandApproved?: boolean
   id: string
   taskId: string
   title: string
@@ -254,9 +287,21 @@ export interface TaskRefRecord {
   createdAt: number
 }
 
-export type ConversationRole = 'origin' | 'primary' | 'worker' | 'reviewer' | 'reference' | 'prep'
+export type ConversationRole = 'planner' | 'origin' | 'primary' | 'worker' | 'reviewer' | 'reference' | 'prep'
+
+export interface ConversationReview {
+  humanVerdict?: 'PASS' | 'BLOCKING'
+  requestedModel: string
+  actualModel?: string
+  modelDowngraded?: boolean
+  verdict?: 'PASS' | 'CONCERNS' | 'BLOCKING'
+  issues?: string[]
+  planRevision: number
+  round?: number
+}
 
 export interface ConversationLink {
+  review?: ConversationReview
   taskId: string
   subgoalId?: string
   conversationId: string
@@ -303,7 +348,22 @@ export interface ExecutionContractSnapshot {
   dispatchedPrompt: string
 }
 
+export interface ExecutionIsolation {
+  /** The approved task binding and optional per-step folder when this run started. */
+  workspacePath?: string
+  runnerMode?: RunnerMode
+  stepDir?: string
+  /** Exact root bound at launch. Never inherit another branch's directory. */
+  worktreePath?: string
+  worktreeBranch?: string
+  baseBranch?: string
+  sandboxDir?: string
+  mergedAt?: number
+  mergedCommit?: string
+}
+
 export interface ExecutionRecord {
+  isolation?: ExecutionIsolation
   id: string
   taskId: string
   subgoalId?: string
@@ -318,6 +378,12 @@ export interface ExecutionRecord {
   reworkInstructions?: string
   frozenAt?: number
   planRevision?: number
+  requestedModel?: string
+  actualModel?: string
+  modelDowngraded?: boolean
+  continuationCount?: number
+  stalledCount?: number
+  lastProgressFingerprint?: string
   contractSnapshot?: ExecutionContractSnapshot
 }
 
@@ -398,6 +464,13 @@ export interface SubgoalRollup {
 }
 
 export interface TaskRecord {
+  runnerMode?: RunnerMode
+  defaultGateMode?: GateMode
+  maxSubgoalAttempts?: number
+  parentTaskId?: string
+  /** Independent of the visible phase. Only human actions approve a staged task. */
+  approvedAt?: number
+  approvalDigest?: string
   id: string
   title: string
   /** Concise 1-3 sentence brief summary (<=200 chars recommended) covering Why -> What -> Done. */
@@ -513,9 +586,9 @@ export function reconcilePhaseStatus(
 ): { phase: TaskPhase; subPhase: TaskSubPhase; status: CanonicalStatus } {
   const validSubPhases: Record<TaskPhase, readonly TaskSubPhase[]> = {
     needs_you: ['review', 'blocked', 'needs_input', 'permission_pending', 'reminder_due', 'human_turn'],
-    active: ['running', 'working'],
+    active: ['running', 'working', 'verifying'],
     on_hold: ['paused', 'waiting'],
-    todo: ['draft', 'ready', 'backlog'],
+    todo: ['idea', 'draft', 'ready', 'backlog'],
     closed: ['done', 'cancelled'],
   }
   const resolvedSub =

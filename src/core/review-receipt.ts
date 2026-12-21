@@ -5,6 +5,28 @@
  */
 import type { ExecutionOutcome, TaskRecord } from './types.ts'
 
+export function parseReviewVerdict(summary?: string): 'PASS' | 'CONCERNS' | 'BLOCKING' | undefined {
+  const first = summary?.trim().split(/\r?\n/)[0].replace(/[*#`]/g, '')
+    .replace(/^\s*(?:\d+[.)、]\s*)?(?:(?:verdict|结论|复核结论)\s*[:：]\s*)?/i, '')
+  const verdict = first?.match(/^(PASS|CONCERNS|BLOCKING)(?=$|[\s.,:：，。!！—-])/i)?.[1].toUpperCase()
+  if (verdict === 'BLOCKING' || verdict === 'CONCERNS') return verdict
+  if (verdict === 'PASS' && !/\b(?:BLOCKING|CONCERNS|FAILED)\b/i.test(first!)) return 'PASS'
+  return undefined
+}
+
+export function latestReviewState(task: {
+  conversations?: Array<{ conversationId: string; role?: string; linkedAt?: number; summary?: string; review?: TaskRecord['conversations'][number]['review'] }>
+  executions?: Array<{ startedAt?: number }>
+  planRevision?: number
+}) {
+  const link = task.conversations?.filter((c) => c.role === 'reviewer').sort((a, b) => (a.linkedAt ?? 0) - (b.linkedAt ?? 0)).at(-1)
+  if (!link) return undefined
+  const verdict = link.review?.humanVerdict ?? link.review?.verdict ?? parseReviewVerdict(link.summary)
+  const current = link.review ? link.review.planRevision === task.planRevision : (link.linkedAt ?? 0) >= (task.executions?.at(-1)?.startedAt ?? 0)
+  const confirmed = !link.review?.modelDowngraded || link.review.humanVerdict === 'PASS'
+  return { link, verdict, current, passed: current && verdict === 'PASS' && confirmed }
+}
+
 export interface ReviewReceipt {
   active: boolean
   /** Single-line sanitized receipt (<=240 chars) for card hover / triage. Empty when none/stale/boilerplate. */
