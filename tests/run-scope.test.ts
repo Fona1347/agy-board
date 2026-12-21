@@ -123,7 +123,8 @@ describe('Selected run boundaries on the native runner', () => {
     const args = { taskId: task.id, startSubgoalId: 'b', endSubgoalId: 'b', expectedStepIds: ['b'] }
     await expect(start(args)).rejects.toThrow(/approval-changed/)
     await expect(start({ ...args, approvalDigest: task.approvalDigest, expectedStepIds: [] })).rejects.toThrow(/scope-changed/)
-    await start({ ...args, approvalDigest: task.approvalDigest })
+    await expect(start({ ...args, approvalDigest: task.approvalDigest })).rejects.toThrow(/approval-changed/)
+    await start({ ...args, approvalDigest: task.approvalDigest, planReceipt: task.planReceipt })
     const scoped = fx.get(task.id)
     expect(scoped.subPhase).toBe('human_turn')
     await fx.service.updateSubgoalAndHandoff(task.id, 'b', { status: 'done' })

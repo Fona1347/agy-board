@@ -51,8 +51,11 @@ import { fileUriToPath, isPathEqualOrInside, matchWorkspaceForPath, normalizeFsP
 import { NotificationSettings } from './components/NotificationSettings.tsx'
 import { boardApi, getSidecar, setBoardApiSandbox, type ConversationGovernanceConfig } from './api.ts'
 import { createDemoSandboxController, type DemoSandboxController } from './demoSandbox.ts'
+import { linkPreviousUndo, undoPhase } from './plan-undo.ts'
 import { isUndoChord, resolveReviewShortcut, shouldIgnoreBoardShortcut, type UndoActionEntry } from './shortcuts.ts'
 import { computeSnoozeTarget, isTaskSnoozed } from './viewFilters.ts'
+import { canRequestDispatch, hasPendingPersonalWork, isPersonalRound } from './cta.ts'
+import { acceptedRoundMessage } from './schedule-time.ts'
 import {
   PRESET_BY_ID,
   computeThemeTokens,
@@ -294,6 +297,10 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
   const shellRef = useRef<HTMLDivElement>(null)
   const revisionRef = useRef<number>(initialSnapshot?.revision ?? 0)
   const snapshotRef = useRef<BoardSnapshot | null>(initialSnapshot ?? null)
+  const snapshotReads = useRef({ requested: 0, applied: 0 })
+  const discardPendingReads = useCallback(() => {
+    snapshotReads.current = { requested: 0, applied: 0 }
+  }, [])
   const lastHandledFocusNonceRef = useRef<string | null>(readLastHandledFocusNonce())
 
   const [snapshot, setSnapshot] = useState<BoardSnapshot | null>(initialSnapshot ?? null)
@@ -382,7 +389,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
   const undoStackRef = useRef<UndoActionEntry[]>([])
   undoStackRef.current = undoStack
   const undoInFlightRef = useRef(false)
-  const [dispatchConfirmTaskId, setDispatchConfirmTaskId] = useState<string | null>(null)
+  const [dispatchRequest, setDispatchRequest] = useState<TaskRecord | null>(null)
   const [dispatchConfirmBusy, setDispatchConfirmBusy] = useState(false)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [demoMode, setDemoMode] = useState(false)
@@ -584,15 +591,26 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
   }, [currentConversationId])
 
   const fetchSnapshot = useCallback(async () => {
+    const reads = snapshotReads.current
+    const order = ++reads.requested
+    const previous = reads.applied
     try {
       const next = await boardApi.getSnapshot(activeWorkspacePaths, currentConversationId || undefined)
+      // A poll, a live event and an action can all be fetching at once. Keep
+      // useful responses while a slow request is pending, but never move back.
+      if (reads !== snapshotReads.current || order < reads.applied ||
+          (previous !== reads.applied && next.revision < revisionRef.current)) return
+      reads.applied = order
+      revisionRef.current = next.revision
       setSnapshot(next)
       if (next.hostTheme) setPolledHostTheme(next.hostTheme)
       if (next.hostThemeSnapshot) setPolledHostThemeSnapshot(next.hostThemeSnapshot)
       if (next.standaloneUrl) setStandaloneUrl(next.standaloneUrl)
       setLoadError(null)
     } catch (err) {
-      setLoadError(err instanceof Error ? err.message : String(err))
+      if (reads === snapshotReads.current && order === reads.requested) {
+        setLoadError(err instanceof Error ? err.message : String(err))
+      }
     }
   }, [activeWorkspacePaths, currentConversationId])
 
@@ -609,7 +627,8 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
 
   useEffect(() => {
     if (!initialSnapshot && !demoMode) void fetchSnapshot()
-  }, [fetchSnapshot, initialSnapshot, demoMode])
+    return discardPendingReads
+  }, [fetchSnapshot, initialSnapshot, demoMode, discardPendingReads])
 
   useEffect(() => {
     if (initialSnapshot && !demoMode) return
@@ -629,8 +648,10 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
   useEffect(() => {
     if (initialSnapshot || demoMode) return
     const sidecar = getSidecar()
+    let disposed = false
+    let refreshingRevision: number | undefined
     const applyFocusSignal = (focus: BoardFocusRequest | null | undefined, serverTime?: number) => {
-      if (!focus?.taskId || !focus.nonce) return
+      if (disposed || demoControllerRef.current || !focus?.taskId || !focus.nonce) return
       if (focus.nonce === lastHandledFocusNonceRef.current) return
       const nowRef = typeof serverTime === 'number' && Number.isFinite(serverTime) ? serverTime : Date.now()
       if (focus.conversationId) {
@@ -670,12 +691,17 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
       void boardApi
         .getRevision()
         .then(({ revision, serverTime, hostTheme, hostThemeSnapshot, standaloneUrl: nextStandaloneUrl, focus }) => {
+          if (disposed || demoControllerRef.current) return
           if (hostTheme) setPolledHostTheme(hostTheme)
           if (hostThemeSnapshot) setPolledHostThemeSnapshot(hostThemeSnapshot)
           if (nextStandaloneUrl) setStandaloneUrl(nextStandaloneUrl)
-          if (revision !== revisionRef.current) {
-            revisionRef.current = revision
-            void fetchSnapshot()
+          if (revision !== revisionRef.current && refreshingRevision !== revision) {
+            // Only a successful snapshot acknowledges the revision. Retry on
+            // the next poll if the server went away between the two requests.
+            refreshingRevision = revision
+            void fetchSnapshot().finally(() => {
+              if (refreshingRevision === revision) refreshingRevision = undefined
+            })
           }
           if (focus) {
             applyFocusSignal(focus, serverTime)
@@ -692,7 +718,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
     if (!sidecar && typeof EventSource !== 'undefined') {
       const es = new EventSource('/api/events')
       es.addEventListener('revision', () => {
-        void fetchSnapshot()
+        if (!disposed && !demoControllerRef.current) void fetchSnapshot()
       })
       es.addEventListener('focus', (ev) => {
         try {
@@ -710,6 +736,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
         document.addEventListener('visibilitychange', onVisible)
       }
       return () => {
+        disposed = true
         es.close()
         clearInterval(themePoll)
         if (typeof window !== 'undefined') {
@@ -728,6 +755,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
       document.addEventListener('visibilitychange', onVisible)
     }
     return () => {
+      disposed = true
       clearInterval(poll)
       if (typeof window !== 'undefined') {
         window.removeEventListener('focus', onVisible)
@@ -1239,7 +1267,8 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
           t.phase !== 'closed' &&
           t.userMarks?.ignoredAt === undefined &&
           !isTaskSnoozed(t, now) &&
-          ((t.reminderAt !== undefined &&
+          t.subPhase !== 'paused' &&
+          ((!t.reminderFromSchedule && t.reminderAt !== undefined &&
             t.reminderAt <= now &&
             (t.remindedAt === undefined || t.remindedAt < t.reminderAt)) ||
             (t.phase === 'needs_you' && t.subPhase === 'reminder_due')),
@@ -1261,9 +1290,17 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
   )
 
   const selectedTask = selectedTaskId ? allTasks.find((t) => t.id === selectedTaskId) ?? null : null
-  const dispatchConfirmTask = dispatchConfirmTaskId
-    ? allTasks.find((t) => t.id === dispatchConfirmTaskId) ?? null
-    : null
+  const sessionDefaultPermission = snapshot?.sessionDefaultPermission ?? 'read-only'
+  // A newer snapshot must not turn the user's confirmation into a different action.
+  const dispatchConfirmTask = dispatchRequest && selectedTask?.id === dispatchRequest.id &&
+    selectedTask.updatedAt === dispatchRequest.updatedAt && selectedTask.phase === dispatchRequest.phase &&
+    selectedTask.subPhase === dispatchRequest.subPhase && selectedTask.approvalDigest === dispatchRequest.approvalDigest &&
+    selectedTask.planReceipt === dispatchRequest.planReceipt &&
+    canRequestDispatch(selectedTask, sessionDefaultPermission) ? selectedTask : null
+  const dispatchConfirmTaskId = dispatchConfirmTask?.id
+  useEffect(() => {
+    if (dispatchRequest && !dispatchConfirmTask) setDispatchRequest(null)
+  }, [dispatchRequest, dispatchConfirmTask])
 
   const enterDemoSandbox = useCallback(() => {
     preSandboxStateRef.current = {
@@ -1275,6 +1312,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
       showArchived,
       search,
     }
+    discardPendingReads()
     const ctrl = createDemoSandboxController({ locale })
     demoControllerRef.current = ctrl
     setBoardApiSandbox(ctrl.api)
@@ -1292,10 +1330,11 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
     setSnapshot(ctrl.getSnapshot())
     setShowFilterPopover(false)
     showToast(tr(locale, 'demoSandboxEntered'))
-  }, [locale, onlyScheduled, onlyThisWorkspace, search, selectedTag, showArchived, showToast, snapshot, workspaceFilter])
+  }, [discardPendingReads, locale, onlyScheduled, onlyThisWorkspace, search, selectedTag, showArchived, showToast, snapshot, workspaceFilter])
 
   const resetDemoSandbox = useCallback(() => {
     if (!demoControllerRef.current) return
+    discardPendingReads()
     const next = demoControllerRef.current.reset(Date.now(), locale)
     setUndoStack([])
     undoStackRef.current = []
@@ -1308,9 +1347,10 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
     setShowArchived(false)
     setSearch('')
     showToast(tr(locale, 'demoSandboxResetToast'))
-  }, [locale, showToast])
+  }, [discardPendingReads, locale, showToast])
 
   const exitDemoSandbox = useCallback(() => {
+    discardPendingReads()
     setBoardApiSandbox(null)
     demoControllerRef.current = null
     setUndoStack([])
@@ -1332,7 +1372,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
       }
     }
     showToast(tr(locale, 'demoSandboxExited'))
-  }, [showToast])
+  }, [discardPendingReads, showToast])
 
   const handleJump = async (
     conversationId: string,
@@ -1347,90 +1387,94 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
   }
 
   const handleConfirmPermission = async (taskId: string) => {
+    if (hasPendingEdit(taskId)) return
     try {
-      await boardApi.confirmPermission(taskId)
+      const task = allTasks.find((t) => t.id === taskId)
+      if (!task) return
+      await boardApi.confirmPermission(task)
       showToast(locale === 'zh' ? '权限已确认' : 'Permission confirmed')
       await fetchSnapshot()
     } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err))
+      await handlePlanError(err)
     }
   }
 
   const handleApproveAndClose = async (taskId: string) => {
     const prev = allTasks.find((t) => t.id === taskId)
+    if (!prev || hasPendingEdit(taskId)) return
     try {
-      await boardApi.transitionTask(taskId, 'closed', { subPhase: 'done' })
-      if (prev) {
-        pushUndo({
-          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          labelZh: '验收通过',
-          labelEn: 'Approve & complete',
-          undo: async () => {
-            await boardApi.transitionTask(taskId, prev.phase, {
-              subPhase: prev.subPhase,
-              blockedReason: prev.blockedReason ?? null,
-            })
-          },
-        })
-      }
-      showToast(locale === 'zh' ? '已验收通过' : 'Approved & completed', { canUndo: Boolean(prev) })
+      const result = await boardApi.transitionTask(taskId, 'closed', { subPhase: 'done' }, prev)
+      pushUndo({
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        labelZh: '验收通过',
+        labelEn: 'Approve & complete',
+        ...undoPhase(prev, result.task),
+      })
+      showToast(locale === 'zh' ? '已验收通过' : 'Approved & completed', { canUndo: true })
       await fetchSnapshot()
     } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err))
+      await handlePlanError(err)
     }
+  }
+
+  const handleScheduleError = async (err: unknown) => {
+    if (err instanceof Error && err.message.includes('schedule-changed')) {
+      showToast(tr(locale, 'scheduleChanged'))
+      await fetchSnapshot()
+    } else showToast(err instanceof Error ? err.message : String(err))
   }
 
   const handleAcceptScheduleCycle = async (taskId: string) => {
     try {
-      const { task: updated } = await boardApi.completeScheduleCycle(taskId)
-      const nextAt = updated.schedule?.nextRunAt
-      const nextText = nextAt
-        ? new Date(nextAt).toLocaleString(locale === 'zh' ? 'zh-CN' : 'en-US', {
-            month: '2-digit',
-            day: '2-digit',
-            hour: '2-digit',
-            minute: '2-digit',
-            hour12: false,
-          })
-        : ''
-      showToast(
-        locale === 'zh'
-          ? `已验收本轮${nextText ? ` · 下次：${nextText}` : ''}`
-          : `Accepted round${nextText ? ` · Next: ${nextText}` : ''}`,
-      )
+      const { task: updated } = await boardApi.completeScheduleCycle(taskId, { scheduleReceipt: allTasks.find(t => t.id === taskId)?.scheduleReceipt })
+      showToast(acceptedRoundMessage(locale, updated.schedule))
       await fetchSnapshot()
     } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err))
+      await handleScheduleError(err)
     }
   }
 
   const handleCatchUpRun = async (taskId: string) => {
     try {
-      await boardApi.catchUpSchedule(taskId, 'run')
+      await boardApi.catchUpSchedule(taskId, 'run', allTasks.find(t => t.id === taskId)?.scheduleReceipt)
       showToast(locale === 'zh' ? '已立即补跑' : 'Caught up schedule')
       await fetchSnapshot()
     } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err))
+      await handleScheduleError(err)
     }
   }
 
   const handleCatchUpSkip = async (taskId: string) => {
     try {
-      await boardApi.catchUpSchedule(taskId, 'skip')
+      await boardApi.catchUpSchedule(taskId, 'skip', allTasks.find(t => t.id === taskId)?.scheduleReceipt)
       showToast(locale === 'zh' ? '已跳过本次补跑' : 'Skipped missed slot')
       await fetchSnapshot()
     } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err))
+      await handleScheduleError(err)
     }
   }
 
+  const hasPendingEdit = useCallback((id: string) => {
+    if (!detailDirty || id !== selectedTaskId) return false
+    showToast(tr(locale, 'savePlanFirst'))
+    return true
+  }, [detailDirty, selectedTaskId, showToast, locale])
+
+  const handlePlanError = useCallback(async (err: unknown) => {
+    if (err instanceof Error && /approval-changed|dispatch-changed|step-in-use/.test(err.message)) {
+      showToast(tr(locale, err.message.includes('step-in-use') ? 'stepInUse' : 'approvalChanged'))
+      await fetchSnapshot()
+    } else showToast(err instanceof Error ? err.message : String(err))
+  }, [fetchSnapshot, locale, showToast])
+
   const handleAlertStartSession = async (task: TaskRecord) => {
+    if (hasPendingEdit(task.id)) return
     if (!task.workspacePath && !task.workspaceId) {
       setSelectedTaskId(task.id)
       return
     }
     try {
-      const res = await boardApi.dispatch(task.id, { mode: 'auto' })
+      const res = await boardApi.dispatch(task.id, { mode: 'auto', planReceipt: task.planReceipt })
       if (autoOpenSession && res.conversationId) {
         void boardApi.jumpToConversation(res.conversationId, { taskId: task.id })
       }
@@ -1445,61 +1489,34 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
       )
       await fetchSnapshot()
     } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err))
+      await handlePlanError(err)
     }
   }
 
-  const handleSnoozeReminder = async (task: TaskRecord) => {
+  const handleReminder = async (task: TaskRecord, action: 'ack' | 'snooze') => {
     try {
-      await boardApi.setReminder(task.id, Date.now() + 4 * 60 * 60_000)
-      if (task.schedule && (task.schedule.action ?? 'dispatch') === 'remind' && isMissedSchedule(task.schedule)) {
-        await boardApi.catchUpSchedule(task.id, 'skip')
-      }
-      if (task.phase === 'needs_you' && task.subPhase === 'reminder_due') {
-        await boardApi.transitionTask(task.id, 'todo', { subPhase: 'ready', blockedReason: null })
-      }
-      showToast(locale === 'zh' ? '已延后 4 小时提醒' : 'Snoozed 4h')
-      await fetchSnapshot()
+      await boardApi.respondToReminder(task, action)
+      showToast(tr(locale, action === 'ack' ? 'reminderAcknowledged' : 'reminderSnoozed'))
     } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err))
+      showToast(err instanceof Error && err.message.includes('reminder-changed')
+        ? tr(locale, 'reminderChanged') : err instanceof Error ? err.message : String(err))
     }
-  }
-
-  const handleAckReminder = async (task: TaskRecord) => {
-    try {
-      if (task.reminderAt !== undefined) {
-        await boardApi.setReminder(task.id, null)
-      }
-      if (task.schedule && (task.schedule.action ?? 'dispatch') === 'remind' && isMissedSchedule(task.schedule)) {
-        await boardApi.catchUpSchedule(task.id, 'skip')
-      }
-      if (task.phase === 'needs_you' && task.subPhase === 'reminder_due') {
-        await boardApi.transitionTask(task.id, 'todo', { subPhase: 'ready', blockedReason: null })
-      }
-      showToast(locale === 'zh' ? '已确认提醒' : 'Reminder acknowledged')
-      await fetchSnapshot()
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err))
-    }
+    await fetchSnapshot()
   }
 
   const handleToggleManualComplete = async (task: TaskRecord) => {
+    if (hasPendingEdit(task.id)) return
+    if (hasPendingPersonalWork(task)) return
+    if (isPersonalRound(task)) return handleAcceptScheduleCycle(task.id)
     try {
-      if (task.phase === 'closed') {
-        await boardApi.transitionTask(task.id, 'todo', { subPhase: 'ready' })
-      } else {
-        await boardApi.transitionTask(task.id, 'closed', { subPhase: 'done' })
-      }
+      const result = task.phase === 'closed'
+        ? await boardApi.transitionTask(task.id, 'todo', { subPhase: 'ready' }, task)
+        : await boardApi.transitionTask(task.id, 'closed', { subPhase: 'done' }, task)
       pushUndo({
         id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         labelZh: task.phase === 'closed' ? '恢复未完成' : '标记完成',
         labelEn: task.phase === 'closed' ? 'Reopen' : 'Complete',
-        undo: async () => {
-          await boardApi.transitionTask(task.id, task.phase, {
-            subPhase: task.subPhase,
-            blockedReason: task.blockedReason ?? null,
-          })
-        },
+        ...undoPhase(task, result.task),
       })
       showToast(
         task.phase === 'closed'
@@ -1513,7 +1530,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
       )
       await fetchSnapshot()
     } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err))
+      await handlePlanError(err)
     }
   }
 
@@ -1589,50 +1606,42 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
 
   const handleApproveDraftToReady = useCallback(
     async (task: TaskRecord) => {
+      if (hasPendingEdit(task.id)) return
       try {
-        await boardApi.transitionTask(task.id, 'todo', { subPhase: 'ready' })
+        const result = await boardApi.transitionTask(task.id, 'todo', { subPhase: 'ready' }, task)
         pushUndo({
           id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
           labelZh: '草稿转 Ready',
           labelEn: 'Approve draft',
-          undo: async () => {
-            await boardApi.transitionTask(task.id, task.phase, {
-              subPhase: task.subPhase,
-              blockedReason: task.blockedReason ?? null,
-            })
-          },
+          ...undoPhase(task, result.task),
         })
         showToast(locale === 'zh' ? '已审校，移入 Ready' : 'Approved to Ready', { canUndo: true })
         await fetchSnapshot()
       } catch (err) {
-        showToast(err instanceof Error ? err.message : String(err))
+        await handlePlanError(err)
       }
     },
-    [fetchSnapshot, locale, pushUndo, showToast],
+    [fetchSnapshot, handlePlanError, hasPendingEdit, locale, pushUndo, showToast],
   )
 
   const handleReturnToDraft = useCallback(
     async (task: TaskRecord) => {
+      if (hasPendingEdit(task.id)) return
       try {
-        await boardApi.transitionTask(task.id, 'todo', { subPhase: 'draft' })
+        const result = await boardApi.transitionTask(task.id, 'todo', { subPhase: 'draft' }, task)
         pushUndo({
           id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
           labelZh: '退回 AI 草稿',
           labelEn: 'Return to AI Draft',
-          undo: async () => {
-            await boardApi.transitionTask(task.id, task.phase, {
-              subPhase: task.subPhase,
-              blockedReason: task.blockedReason ?? null,
-            })
-          },
+          ...undoPhase(task, result.task),
         })
         showToast(tr(locale, 'returnToDraft'), { canUndo: true })
         await fetchSnapshot()
       } catch (err) {
-        showToast(err instanceof Error ? err.message : String(err))
+        await handlePlanError(err)
       }
     },
-    [fetchSnapshot, locale, pushUndo, showToast],
+    [fetchSnapshot, handlePlanError, hasPendingEdit, locale, pushUndo, showToast],
   )
 
   const handleUndo = useCallback(async () => {
@@ -1640,36 +1649,36 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
     const stack = undoStackRef.current
     if (stack.length === 0) return false
     const latest = stack[stack.length - 1]
+    if (latest.plan && hasPendingEdit(latest.plan.after.id)) return false
     const nextStack = stack.slice(0, -1)
     undoStackRef.current = nextStack
     setUndoStack(nextStack)
     undoInFlightRef.current = true
     try {
-      await latest.undo()
+      const restored = await latest.undo(latest.plan?.after)
+      if (restored) setUndoStack(prev => linkPreviousUndo(prev, latest, restored))
       await fetchSnapshot()
       showToast(locale === 'zh' ? `已撤销：${latest.labelZh}` : `Undone: ${latest.labelEn}`)
       return true
     } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err))
+      await handlePlanError(err)
       return false
     } finally {
       undoInFlightRef.current = false
     }
-  }, [fetchSnapshot, locale, showToast])
+  }, [fetchSnapshot, handlePlanError, hasPendingEdit, locale, showToast])
 
   const handleConfirmShortcutDispatch = useCallback(
     async (task: TaskRecord) => {
-      if (dispatchConfirmBusy) return
+      if (dispatchConfirmBusy || hasPendingEdit(task.id)) return
       setDispatchConfirmBusy(true)
       try {
         const needsPerm = requiresPermissionConfirmation(
           task,
           snapshot?.sessionDefaultPermission ?? 'read-only',
         )
-        if (needsPerm) {
-          await boardApi.confirmPermission(task.id)
-        }
-        const res = await boardApi.dispatch(task.id, { mode: 'auto' })
+        const approved = needsPerm ? (await boardApi.confirmPermission(task)).task : task
+        const res = await boardApi.dispatch(task.id, { mode: 'auto', planReceipt: approved.planReceipt })
         if (autoOpenSession && res.conversationId) {
           void boardApi.jumpToConversation(res.conversationId, { taskId: task.id }).catch(() => {})
         }
@@ -1682,15 +1691,15 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
               ? `已启动会话 ${res.conversationId.slice(0, 8)}`
               : `Started session ${res.conversationId.slice(0, 8)}`,
         )
-        setDispatchConfirmTaskId(null)
+        setDispatchRequest(null)
         await fetchSnapshot()
       } catch (err) {
-        showToast(err instanceof Error ? err.message : String(err))
+        await handlePlanError(err)
       } finally {
         setDispatchConfirmBusy(false)
       }
     },
-    [autoOpenSession, demoMode, dispatchConfirmBusy, fetchSnapshot, locale, showToast, snapshot?.sessionDefaultPermission],
+    [autoOpenSession, demoMode, dispatchConfirmBusy, fetchSnapshot, handlePlanError, hasPendingEdit, locale, showToast, snapshot?.sessionDefaultPermission],
   )
 
   const isDetailVisible = Boolean(
@@ -1706,7 +1715,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
       if (typeof document !== 'undefined') {
         return Boolean(
           document.querySelector(
-            '[data-testid="ref-preview-modal"], [role="listbox"], .popover-menu-list, .dt-popover-panel, .snooze-menu',
+            'dialog[open], [data-testid="ref-preview-modal"], [role="listbox"], .popover-menu-list, .dt-popover-panel, .snooze-menu',
           ),
         )
       }
@@ -1722,11 +1731,12 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
       if (dispatchConfirmTaskId) {
         if (e.key === 'Escape') {
           e.preventDefault()
-          setDispatchConfirmTaskId(null)
+          setDispatchRequest(null)
           return
         }
         if (
-          e.key === 'Enter' &&
+          e.key === 'Enter' && !e.repeat &&
+          !(e.target instanceof Element && e.target.closest('[data-testid="dispatch-confirm-dialog"] button')) &&
           !dispatchConfirmBusy &&
           dispatchConfirmTask &&
           !(dispatchConfirmTask.phase === 'todo' && dispatchConfirmTask.subPhase === 'draft') &&
@@ -1829,21 +1839,20 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
       }
 
       if (action === 'dispatch') {
-        if (selectedTask.runScope?.finishedAt !== undefined) {
-          showToast(locale === 'zh' ? '选中步骤已完成，请先检查并解除范围' : 'Inspect and release the completed range first')
+        if (e.repeat || selectedTask.archivedAt !== undefined || selectedTask.phase === 'closed') return
+        // Only the visible chat action may consume D directly. This shares its exact
+        // target and success handling across the drawer, pinned details and list.
+        const chat = shellRef.current?.querySelector<HTMLButtonElement>('button[data-session-shortcut]')
+        if (chat?.dataset.sessionShortcut === selectedTask.id) {
+          chat.click()
           return
         }
-        if (selectedTask.archivedAt !== undefined || selectedTask.phase === 'closed') {
-          showToast(
-            locale === 'zh' ? '已收尾或归档任务无法直接派发' : 'Closed or archived tasks cannot be dispatched',
-          )
+        if (hasPendingEdit(selectedTask.id)) return
+        if (!canRequestDispatch(selectedTask, sessionDefaultPermission)) {
+          showToast(locale === 'zh' ? '请先处理详情中提示的当前步骤' : 'Follow the current step in task details first.')
           return
         }
-        if (hasOpenExecution(selectedTask) || selectedTask.phase === 'active') {
-          showToast(locale === 'zh' ? '任务正在执行中' : 'Task already has a running execution')
-          return
-        }
-        setDispatchConfirmTaskId(selectedTask.id)
+        setDispatchRequest(selectedTask)
       }
     }
 
@@ -1855,6 +1864,8 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
     dispatchConfirmTaskId,
     handleApproveDraftToReady,
     handleConfirmShortcutDispatch,
+    hasPendingEdit,
+    sessionDefaultPermission,
     handleReturnToDraft,
     handleSnoozeTask,
     handleTogglePin,
@@ -1874,29 +1885,29 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
       // Draft → Ready is the human approval gate; Ready/Backlog keep toggling.
       const nextSub =
         task.subPhase === 'backlog' ? 'ready' : task.subPhase === 'draft' ? 'ready' : 'backlog'
-      await boardApi.transitionTask(task.id, 'todo', { subPhase: nextSub })
+      if (hasPendingEdit(task.id)) return
+      const result = await boardApi.transitionTask(task.id, 'todo', { subPhase: nextSub }, task)
       pushUndo({
         id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         labelZh: '切换状态',
         labelEn: 'Switch sub-phase',
-        undo: async () => {
-          await boardApi.transitionTask(task.id, 'todo', { subPhase: task.subPhase })
-        },
+        ...undoPhase(task, result.task),
       })
       showToast(nextSub === 'ready' ? 'Ready' : 'Backlog', { canUndo: true })
       await fetchSnapshot()
     } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err))
+      await handlePlanError(err)
     }
   }
 
   const handleMovePhase = async (taskId: string, targetPhase: TaskPhase, sortOrder?: number) => {
-    if (targetPhase === 'on_hold') return
+    if (targetPhase === 'on_hold' || hasPendingEdit(taskId)) return
     try {
       await boardApi.transitionTask(
         taskId,
         targetPhase,
         targetPhase === 'active' ? { subPhase: 'working' } : {},
+        allTasks.find(t => t.id === taskId),
       )
       if (sortOrder !== undefined) {
         const list = allTasks
@@ -1911,13 +1922,16 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
       }
       await fetchSnapshot()
     } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err))
+      await handlePlanError(err)
     }
   }
 
   const handleKanbanDispatch = async (taskId: string) => {
+    if (hasPendingEdit(taskId)) return
     try {
-      const res = await boardApi.dispatch(taskId, { mode: 'auto' })
+      const task = allTasks.find(t => t.id === taskId)
+      if (!task) return
+      const res = await boardApi.dispatch(taskId, { mode: 'auto', planReceipt: task.planReceipt })
       showToast(
         demoMode
           ? locale === 'zh'
@@ -1932,14 +1946,17 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
       }
       await fetchSnapshot()
     } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err))
+      await handlePlanError(err)
     }
   }
 
   const handleKanbanConfirmAndDispatch = async (taskId: string) => {
+    if (hasPendingEdit(taskId)) return
     try {
-      await boardApi.confirmPermission(taskId)
-      const res = await boardApi.dispatch(taskId, { mode: 'auto' })
+      const task = allTasks.find((t) => t.id === taskId)
+      if (!task) return
+      const approved = (await boardApi.confirmPermission(task)).task
+      const res = await boardApi.dispatch(taskId, { mode: 'auto', planReceipt: approved.planReceipt })
       showToast(
         demoMode
           ? locale === 'zh'
@@ -1954,7 +1971,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
       }
       await fetchSnapshot()
     } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err))
+      await handlePlanError(err)
     }
   }
 
@@ -2134,7 +2151,6 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
     [locale],
   )
 
-  const sessionDefaultPermission = snapshot?.sessionDefaultPermission ?? 'read-only'
   const showThemeLabel = containerWidth >= 720
   const activeThemeLabel = getPresetBadgeLabel(themeSelection, hostPalette, locale)
 
@@ -2941,8 +2957,8 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
         missedSchedules={missedScheduleTasks}
         onOpenTask={openTaskDetail}
         onStartSession={(t) => void handleAlertStartSession(t)}
-        onSnoozeReminder={(t) => void handleSnoozeReminder(t)}
-        onAckReminder={(t) => void handleAckReminder(t)}
+        onSnoozeReminder={(t) => void handleReminder(t, 'snooze')}
+        onAckReminder={(t) => void handleReminder(t, 'ack')}
         onCatchUpRun={(id) => void handleCatchUpRun(id)}
         onCatchUpSkip={(id) => void handleCatchUpSkip(id)}
       />
@@ -2992,6 +3008,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
           <div className="single-drill-pane">
             <TaskDetailView
               key={selectedTask.id}
+              boardRevision={snapshot?.revision}
               task={selectedTask}
               allTasks={allTasks}
               locale={locale}
@@ -3064,6 +3081,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
           <aside className="board-split-right">
             <TaskDetailView
               key={selectedTask.id}
+              boardRevision={snapshot?.revision}
               task={selectedTask}
               allTasks={allTasks}
               locale={locale}
@@ -3109,6 +3127,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
             autoOpenSession={autoOpenSession}
             defaultTimeZone={snapshot?.timeZone}
             onChangeGroupBy={setListGroupBy}
+            detailDirty={detailDirty}
             onSelectTask={(id) => (id ? openTaskDetail(id) : closeTaskDetail())}
             onDeriveFollowUp={handleDeriveFollowUp}
             onDirtyChange={setDetailDirty}
@@ -3181,6 +3200,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
         !(viewMode === 'kanban' && containerWidth >= 1160 && kanbanDetailPinned) && (
           <TaskDetailDrawer
             key={selectedTask.id}
+            boardRevision={snapshot?.revision}
             task={selectedTask}
             allTasks={allTasks}
             locale={locale}
@@ -3213,7 +3233,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
         )}
 
       {dispatchConfirmTask && (
-        <div className="modal-backdrop" onClick={() => !dispatchConfirmBusy && setDispatchConfirmTaskId(null)}>
+        <div className="modal-backdrop" onClick={() => !dispatchConfirmBusy && setDispatchRequest(null)}>
           <div
             className="modal-box"
             role="dialog"
@@ -3229,7 +3249,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
                 type="button"
                 className="btn btn-xs btn-ghost"
                 disabled={dispatchConfirmBusy}
-                onClick={() => setDispatchConfirmTaskId(null)}
+                onClick={() => setDispatchRequest(null)}
                 aria-label={tr(locale, 'close')}
               >
                 <X size={13} />
@@ -3264,7 +3284,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
                   type="button"
                   className="btn btn-xs"
                   disabled={dispatchConfirmBusy}
-                  onClick={() => setDispatchConfirmTaskId(null)}
+                  onClick={() => setDispatchRequest(null)}
                 >
                   {tr(locale, 'cancel')} (Esc)
                 </button>

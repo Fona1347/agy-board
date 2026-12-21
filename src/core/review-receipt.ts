@@ -4,28 +4,63 @@
  * Zero Node/DOM dependencies.
  */
 import { researchHandoff } from './research.ts'
-import type { ExecutionOutcome, TaskRecord } from './types.ts'
+import { executionBrief } from './planning-context.ts'
+import { stepRequirements } from './subgoals.ts'
+import type { ConversationLink, ExecutionOutcome, GateReceipt, TaskRecord } from './types.ts'
 
-export function parseReviewVerdict(summary?: string): 'PASS' | 'CONCERNS' | 'BLOCKING' | undefined {
-  const first = summary?.trim().split(/\r?\n/)[0].replace(/[*#`]/g, '')
-    .replace(/^\s*(?:\d+[.)、]\s*)?(?:(?:verdict|结论|复核结论)\s*[:：]\s*)?/i, '')
-  const verdict = first?.match(/^(PASS|CONCERNS|BLOCKING)(?=$|[\s.,:：，。!！—-])/i)?.[1].toUpperCase()
-  if (verdict === 'BLOCKING' || verdict === 'CONCERNS') return verdict
-  if (verdict === 'PASS' && !/\b(?:BLOCKING|CONCERNS|FAILED)\b/i.test(first!)) return 'PASS'
-  return undefined
+type ReviewVerdict = 'PASS' | 'CONCERNS' | 'BLOCKING'
+
+/** Decide on the unabridged response. A later explicit objection must survive preview truncation. */
+export function reviewConclusion(summary: string): { verdict?: ReviewVerdict; objection?: string } {
+  const lines = summary.trim().split(/\r?\n/)
+  let verdict: ReviewVerdict | undefined
+  let objection: string | undefined
+  for (const [index, raw] of lines.entries()) {
+    const line = raw.replace(/[*#`]/g, '').trim()
+      .replace(/^(?:[-+]\s+|\d+[.)、]\s*)?(?:(?:final verdict|verdict|最终结论|复核结论|结论)\s*[:：]\s*)?/i, '')
+    const signal = line.match(/^(PASS|CONCERNS|BLOCKING)(?=$|[\s.,:：，。!！—-])/i)?.[1].toUpperCase()
+    if (signal === 'BLOCKING' || signal === 'CONCERNS') {
+      if (index > 0 && !/^(BLOCKING|CONCERNS)(?:$|\s*[:：—-])/i.test(line)) continue
+      verdict = signal
+      if (index > 0) objection = line
+      if (signal === 'BLOCKING') break
+    } else if (index === 0 && signal === 'PASS' && !/\b(?:BLOCKING|CONCERNS|FAILED)\b/i.test(line)) {
+      verdict = 'PASS'
+    }
+  }
+  return { verdict, objection }
+}
+
+export function parseReviewVerdict(summary?: string): ReviewVerdict | undefined {
+  return summary ? reviewConclusion(summary).verdict : undefined
+}
+
+/** A live gate needs its reviewer link for model confirmation, late Stop and human adjudication. */
+export function reviewInUse(task: Pick<TaskRecord, 'subgoals'>, link: ConversationLink): boolean {
+  if (link.role !== 'reviewer' || !link.subgoalId || !link.review) return false
+  const step = task.subgoals.find((s) => s.id === link.subgoalId)
+  return !!step && step.lastGateReceipt?.reviewConversationId === link.conversationId &&
+    (step.status === 'verifying' || (link.inspectionState === 'open' && step.lastGateReceipt.passed && !link.review.humanVerdict))
 }
 
 export function latestReviewState(task: {
-  conversations?: Array<{ conversationId: string; role?: string; linkedAt?: number; summary?: string; review?: TaskRecord['conversations'][number]['review'] }>
+  subgoals?: Array<{ id: string; lastGateReceipt?: GateReceipt }>
+  conversations?: Array<{ conversationId: string; subgoalId?: string; role?: string; linkedAt?: number; summary?: string; inspectionState?: ConversationLink['inspectionState']; review?: TaskRecord['conversations'][number]['review'] }>
   executions?: Array<{ startedAt?: number }>
   planRevision?: number
 }) {
-  const link = task.conversations?.filter((c) => c.role === 'reviewer').sort((a, b) => (a.linkedAt ?? 0) - (b.linkedAt ?? 0)).at(-1)
+  const link = task.conversations?.filter((c) => c.role === 'reviewer' && c.inspectionState !== 'manual').sort((a, b) => (a.linkedAt ?? 0) - (b.linkedAt ?? 0)).at(-1)
   if (!link) return undefined
-  const verdict = link.review?.humanVerdict ?? link.review?.verdict ?? parseReviewVerdict(link.summary)
-  const current = link.review ? link.review.planRevision === task.planRevision : (link.linkedAt ?? 0) >= (task.executions?.at(-1)?.startedAt ?? 0)
-  const confirmed = !link.review?.modelDowngraded || link.review.humanVerdict === 'PASS'
-  return { link, verdict, current, passed: current && verdict === 'PASS' && confirmed }
+  // Old links only have a preview. Newly recorded verdicts come from the full response.
+  const verdict = link.review?.humanVerdict ?? link.review?.verdict ??
+    (link.review?.inputDigest || link.review?.exit ? undefined : parseReviewVerdict(link.summary))
+  const samePlan = link.review ? link.review.planRevision === task.planRevision : (link.linkedAt ?? 0) >= (task.executions?.at(-1)?.startedAt ?? 0)
+  const confirmed = link.review?.humanVerdict === 'PASS' || (!link.review?.modelDowngraded && link.review?.exit !== 'interrupted')
+  const receipt = link.subgoalId ? task.subgoals?.find((s) => s.id === link.subgoalId)?.lastGateReceipt : undefined
+  const stale = samePlan && link.review?.stale === true
+  const current = samePlan && !stale && (!link.subgoalId || receipt?.reviewConversationId === link.conversationId)
+  const passed = current && verdict === 'PASS' && confirmed && (!link.subgoalId || receipt?.passed === true)
+  return { link, verdict, current, stale, passed, needsInspection: stale || (current && !passed) }
 }
 
 export interface ReviewReceipt {
@@ -284,20 +319,24 @@ export function buildAdversarialReviewPrompt(
     sections.push(`## Human Notes & Alignment Overrides (Highest Priority)\n${task.userNotes.trim()}`)
   }
 
-  if (task.description.trim()) {
-    sections.push(`## Description\n${task.description.trim()}`)
+  const brief = executionBrief(task)
+  if (brief.description.trim()) {
+    sections.push(`## Description\n${brief.description.trim()}`)
   }
 
-  if (task.prompt.trim()) {
-    sections.push(`## Execution Contract\n${task.prompt.trim()}`)
+  if (brief.prompt.trim()) {
+    sections.push(`## Execution Contract\n${brief.prompt.trim()}`)
   }
 
   if (task.subgoals.length > 0) {
     const lines = task.subgoals.map((sg) => {
       const mark = sg.status === 'done' ? 'x' : sg.status === 'skipped' ? '-' : sg.status === 'in_progress' ? '~' : ' '
-      return `- [${mark}] ${sg.title}${sg.required ? ' [required]' : ' [optional]'}`
+      const label = `- [${mark}] ${sg.title}${sg.required ? ' [required]' : ' [optional]'}`
+      // A generated review step already summarizes the work. Check the original
+      // requirements, without replaying a separate reviewer's instructions.
+      return sg.gateMode === 'review' ? label : [label, ...stepRequirements(sg)].join('\n  ')
     })
-    sections.push(`## Subgoals\n${lines.join('\n')}`)
+    sections.push(`## Subgoals\nVerify these requirements without performing the work.\n${lines.join('\n')}`)
   }
 
   const latestExec = task.executions.at(-1)

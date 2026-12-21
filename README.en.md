@@ -80,8 +80,15 @@ These examples use `v0.3.0` in this checkout. The public release may be older. F
 
 Choose **+ → 💡 Capture idea**, select a workspace and give it a short title such as “Check report totals”. Put any extra requirements in the description. Save it and choose **Plan read-only** in the task details. The planner inspects the project and returns a draft. Expand each step to check prerequisites, required files and commands.
 
-- In **board details**, press `A` to review the draft. Check the workspace and commands before approving them. Press `D` to open the dispatch confirmation. Edited commands require fresh approval.
-- On an **inline chat card**, use the buttons. If commands are present, tick **I checked the commands and workspace**. Choose **Approve**, or **Approve & Run** if you have linked a workspace.
+The planner can submit just the work steps. The board reuses your idea and fills in the next action and final review when needed. If the planner repeats the same invalid steps or fails three times, the board stops accepting submissions from that session. Your idea stays intact. Check the message, clarify the requirements and choose **Plan read-only** to try again.
+
+Planning is always read-only. Put any limits that still apply after approval in **My Notes**, such as “Keep the original spreadsheets read-only.” The agent receives each step’s **Requirements**. Leave **Additional instructions** blank unless you have something to add. If both fields are empty, the agent uses the step title.
+
+- In **board details**, press `A` to review the workspace and verification commands. Press `D` to open the dispatch dialog. Check the session workspace and permission level before granting access.
+- On an **inline chat card**, check the box if the draft lists commands, elevated access or a separate session workspace. Both **Approve** and **Approve & Run** confirm the permissions shown. If the settings change, refresh the card and check again.
+- In **List**, select several cards and choose **Set Ready**. Review skipped cards individually. These include plans edited since selection and cards that specify commands, elevated access or a session workspace.
+
+If an agent uses MCP to change approved instructions, add or revise steps, or change execution settings, the task returns to draft. The board retires the old assignment and queued handoffs. Review the new draft before starting again. Use comments or file references to report progress.
 
 ### 2. Pause for an appointment and hand back to AI
 
@@ -97,6 +104,8 @@ Create a **Human-AI Relay**. Paste these lines into the subgoals field.
 
 Click the text of step two to set a reminder. On step three, choose **Auto dispatch next**. The task pauses on your turn. Upload the file before ticking step two. You can edit **My Notes** during a run to record a change of date or a new constraint. The AI has read-only access to your notes.
 
+If two windows edit the same field, the board and the inline card keep your draft and show the version saved in the other window. Choose **Use latest** or keep your edit, compare the two versions and click **Save** when ready.
+
 ### 3. Run two branches, then compare the results
 
 > Run the baseline and the new algorithm independently. Compare both outputs and summarize the results, checks and any risk in one sentence (aim for 40 characters in Chinese).
@@ -109,14 +118,14 @@ For sequential work, choose **⚡ Run continuously**. The same session moves thr
 
 > Every weekday at 9 am, check the last build. List new failures and wait for my review.
 
-Link the AI task to a workspace. For a new schedule, open **Agent Control → Add schedule…** in task details and select **Auto-dispatch AI**, **Weekdays** and the time. For a simple alert, select **Remind only**. After a missed run, choose **Catch Up Now** or **Skip** when prompted. Choose **Accept Round** to keep a recurring task scheduled. While the board is running, you can enable **Filters & Settings → Desktop notifications**, set the deadline warning and quiet hours, then choose **Save notification settings**.
+Link the AI task to a workspace. For a new schedule, open **Agent Control → Add schedule…** in task details and select **Auto-dispatch AI**, **Weekdays** and the time. For a simple alert, select **Remind only**. After a missed run, choose **Catch Up Now** or **Skip** when prompted. On the board or an inline card, choose **Accept Round** for AI and relay tasks or **Complete round** for personal reminders to keep the next run scheduled. While the board is running, you can enable **Filters & Settings → Desktop notifications**, set the deadline warning and quiet hours, then choose **Save notification settings**.
 
 **Board shortcuts** work with task details open, focus outside input fields and no dialog in front.
 
 | Key | Action |
 | --- | --- |
 | `A` | Review a draft and move it to Ready |
-| `D` | Open dispatch confirmation. Approve drafts first |
+| `D` | Confirm dispatch when ready. Approve drafts first. During a run, question or review, open the relevant chat |
 | `Z` | Undo the latest reversible action. With no undo history, return an idle AI-created Ready task to draft |
 | `F` | Pin or unpin |
 | `S` | Snooze for two hours or clear a snooze |
@@ -156,7 +165,7 @@ Under **New task → Research templates**, choose a simulation comparison, a rep
 
 ## MCP Tools, Hooks & Guardrails
 
-Agy Board exposes **17 tools to the model** and **5 app-only actions**. Inline cards use `ui://agy-board/card.html`. Four lifecycle hooks handle context, write restrictions and progress.
+Agy Board exposes **17 tools to the model** and **6 app-only actions**. Inline cards use `ui://agy-board/card.html`. Four lifecycle hooks handle context, write restrictions and progress.
 
 <details>
 <summary>MCP tools and inline card actions</summary>
@@ -166,7 +175,7 @@ Agy Board exposes **17 tools to the model** and **5 app-only actions**. Inline c
 | **Read & Inline UI** | `board_list`, `board_get`, `board_card`, `board_workspaces`, `next_ready_task` | `board_list`, `board_get`, and `board_card` attach `ui://agy-board/card.html` for inline task cards in chat. |
 | **Stage & Update** | `board_create`, `board_update`, `board_transition`, `board_comment_add`, `board_ref_add` | `board_create` lands in `todo/draft`; AI cannot bypass human approval or self-confirm elevated permissions (`confirm_permission` is intentionally omitted from MCP). |
 | **Plan & Dispatch** | `board_plan_breakdown`, `plan_to_board`, `board_subgoal_update`, `board_review_image`, `board_subgoal_verdict`, `board_dispatch`, `board_schedule` | Planners submit drafts. Workers submit steps. Only the assigned read-only reviewer can fetch a submitted image by index and give a verdict. |
-| **App only** | `board_app_approve_draft`, `board_app_approve_and_dispatch`, `board_app_confirm_permission`, `board_app_human_step`, `board_app_save_user_notes` | Review drafts, confirm permissions, complete human steps and edit personal notes. |
+| **App only** | `board_app_approve_draft`, `board_app_approve_and_dispatch`, `board_app_confirm_permission`, `board_app_human_step`, `board_app_accept_round`, `board_app_save_user_notes` | Review drafts, confirm permissions, complete human steps, accept a round and edit personal notes. |
 
 </details>
 

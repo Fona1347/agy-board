@@ -35,6 +35,10 @@
   gap: 8px;
 }
 
+.sched-bar-summary, .sched-summary-text {
+  overflow-wrap: anywhere;
+}
+
 .sched-bar-summary {
   display: flex;
   align-items: center;

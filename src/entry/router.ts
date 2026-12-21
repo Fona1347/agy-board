@@ -13,6 +13,7 @@ import type {
   TaskPriority,
   TaskRefKind,
   TaskSubPhase,
+  TextReceipts,
 } from '../core/index.ts'
 
 export interface HttpResponsePayload {
@@ -211,12 +212,7 @@ export function buildBoardApiRoutes(service: BoardService, options: BoardApiRout
     {
       method: 'GET',
       path: '/api/tasks/get',
-      handler: (data) => {
-        const taskId = String(data.taskId ?? '')
-        const task = service.getTask(taskId)
-        if (!task) throw new DomainError('task-not-found', `No task with id '${taskId}'.`)
-        return { task, events: service.listTaskEvents(taskId, 80) }
-      },
+      handler: (data) => service.getTaskDetail(String(data.taskId ?? '')),
     },
     {
       method: 'POST',
@@ -309,7 +305,9 @@ export function buildBoardApiRoutes(service: BoardService, options: BoardApiRout
         if (patch.useWorktree !== undefined) {
           patch.useWorktree = asBoolean(patch.useWorktree) ?? Boolean(patch.useWorktree)
         }
-        const task = service.updateTask(taskId, patch as never, 'ui')
+        const receipts = data.textReceipts && typeof data.textReceipts === 'object' && !Array.isArray(data.textReceipts)
+          ? data.textReceipts as TextReceipts : null
+        const task = service.updateTask(taskId, patch as never, 'ui', undefined, receipts)
         return { ok: true, task, revision: service.db.getRevision() }
       },
     },
@@ -324,6 +322,7 @@ export function buildBoardApiRoutes(service: BoardService, options: BoardApiRout
           summary: asString(data.summary),
           force: asBoolean(data.force),
           approvalDigest: asString(data.approvalDigest) ?? null,
+          planReceipt: asString(data.planReceipt) ?? null,
           sortOrder: asNumber(data.sortOrder),
           source: 'ui',
         })
@@ -344,7 +343,8 @@ export function buildBoardApiRoutes(service: BoardService, options: BoardApiRout
       method: 'POST',
       path: '/api/tasks/confirm-permission',
       handler: (data) => {
-        const task = service.confirmPermission(String(data.taskId ?? ''))
+        const task = service.confirmPermission(String(data.taskId ?? ''), asString(data.approvalDigest) ?? null,
+          asString(data.planReceipt) ?? null)
         return { ok: true, task, revision: service.db.getRevision() }
       },
     },
@@ -352,7 +352,7 @@ export function buildBoardApiRoutes(service: BoardService, options: BoardApiRout
       method: 'POST',
       path: '/api/tasks/archive',
       handler: (data) => {
-        const task = service.archiveTask(String(data.taskId ?? ''), 'ui')
+        const task = service.archiveTask(String(data.taskId ?? ''), 'ui', asString(data.planReceipt) ?? null)
         return { ok: true, task, revision: service.db.getRevision() }
       },
     },
@@ -360,7 +360,7 @@ export function buildBoardApiRoutes(service: BoardService, options: BoardApiRout
       method: 'POST',
       path: '/api/tasks/restore',
       handler: (data) => {
-        const task = service.restoreTask(String(data.taskId ?? ''), 'ui')
+        const task = service.restoreTask(String(data.taskId ?? ''), 'ui', asString(data.planReceipt) ?? null)
         return { ok: true, task, revision: service.db.getRevision() }
       },
     },
@@ -368,7 +368,7 @@ export function buildBoardApiRoutes(service: BoardService, options: BoardApiRout
       method: 'POST',
       path: '/api/tasks/delete',
       handler: (data) => {
-        service.deleteTask(String(data.taskId ?? ''))
+        service.deleteTask(String(data.taskId ?? ''), asString(data.planReceipt) ?? null)
         return { ok: true, revision: service.db.getRevision() }
       },
     },
@@ -404,9 +404,12 @@ export function buildBoardApiRoutes(service: BoardService, options: BoardApiRout
       path: '/api/tasks/batch',
       handler: (data) => {
         const taskIds = Array.isArray(data.taskIds) ? data.taskIds.map(String) : []
+        const receipts = data.planReceipts && typeof data.planReceipts === 'object' && !Array.isArray(data.planReceipts)
+          ? data.planReceipts as Record<string, unknown> : undefined
         const result = service.batchTasks(
           {
             taskIds,
+            planReceipts: Object.fromEntries(taskIds.map(id => [id, asString(receipts?.[id])])),
             action: String(data.action ?? '') as BatchTaskAction,
             subPhase: asString(data.subPhase) as 'ready' | 'backlog' | undefined,
             priority: asString(data.priority) as TaskPriority | undefined,
@@ -439,11 +442,10 @@ export function buildBoardApiRoutes(service: BoardService, options: BoardApiRout
       method: 'POST',
       path: '/api/tasks/subgoal/update',
       handler: async (data) => {
+        const patch = (data.patch ?? data) as Parameters<BoardService['updateSubgoal']>[2]
+        const receipt = asString(data.planReceipt) ?? (patch.status !== undefined ? null : undefined)
         const res = await service.updateSubgoalAndHandoff(
-          String(data.taskId ?? ''),
-          String(data.subgoalId ?? ''),
-          (data.patch ?? data) as never,
-          'ui',
+          String(data.taskId ?? ''), String(data.subgoalId ?? ''), patch, 'ui', undefined, receipt,
         )
         return {
           ok: true,
@@ -458,6 +460,7 @@ export function buildBoardApiRoutes(service: BoardService, options: BoardApiRout
       path: '/api/tasks/prep-dispatch',
       handler: async (data) => {
         const res = await service.dispatchPrepConversation(String(data.taskId ?? ''), {
+          planReceipt: asString(data.planReceipt) ?? null,
           prompt: String(data.prompt ?? ''),
           subgoalId: asString(data.subgoalId),
           source: 'ui',
@@ -587,7 +590,7 @@ export function buildBoardApiRoutes(service: BoardService, options: BoardApiRout
     {
       method: 'POST',
       path: '/api/tasks/plan-idea',
-      handler: (data) => service.dispatchPlanner(String(data.taskId ?? '')),
+      handler: (data) => service.dispatchPlanner(String(data.taskId ?? ''), asString(data.planReceipt) ?? null),
     },
     {
       method: 'POST',
@@ -599,6 +602,7 @@ export function buildBoardApiRoutes(service: BoardService, options: BoardApiRout
           expectedStepIds: Array.isArray(data.expectedStepIds) ? data.expectedStepIds : [],
           expectedRerun: typeof data.expectedRerun === 'string' ? data.expectedRerun : undefined,
           rerun: data.rerun === true,
+          planReceipt: asString(data.planReceipt) ?? null,
           approvalDigest: asString(data.approvalDigest) ?? null,
         })
         return { task, revision: service.db.getRevision() }
@@ -617,6 +621,7 @@ export function buildBoardApiRoutes(service: BoardService, options: BoardApiRout
       path: '/api/tasks/dispatch',
       handler: async (data) => {
         const res = await service.dispatchTask(String(data.taskId ?? ''), {
+          planReceipt: asString(data.planReceipt) ?? null,
           subgoalId: asString(data.subgoalId),
           mode: asString(data.mode) as 'auto' | 'new' | 'resume' | 'rework' | undefined,
           conversationId: asString(data.conversationId),
@@ -635,7 +640,8 @@ export function buildBoardApiRoutes(service: BoardService, options: BoardApiRout
     {
       method: 'POST',
       path: '/api/tasks/worktree/merge',
-      handler: (data) => service.mergeAcceptedWork(String(data.taskId ?? ''), data.includeChanges === true),
+      handler: (data) => service.mergeAcceptedWork(String(data.taskId ?? ''), data.includeChanges === true,
+        asString(data.planReceipt) ?? null),
     },
     {
       method: 'POST',
@@ -644,7 +650,7 @@ export function buildBoardApiRoutes(service: BoardService, options: BoardApiRout
         if (typeof data.pass !== 'boolean') throw new DomainError('invalid-verdict', 'A human decision is required.')
         return { task: await service.confirmStepReview(String(data.taskId ?? ''), String(data.subgoalId ?? ''), {
           pass: data.pass, summary: asString(data.summary),
-        }) }
+        }, asString(data.planReceipt) ?? null) }
       },
     },
     {
@@ -652,6 +658,7 @@ export function buildBoardApiRoutes(service: BoardService, options: BoardApiRout
       path: '/api/tasks/review/dispatch',
       handler: async (data) => {
         const res = await service.dispatchAdversarialReview(String(data.taskId ?? ''), {
+          planReceipt: asString(data.planReceipt) ?? null,
           model: asString(data.model),
           reasoningEffort: asString(data.reasoningEffort),
           extraInstruction: asString(data.extraInstruction),
@@ -673,7 +680,7 @@ export function buildBoardApiRoutes(service: BoardService, options: BoardApiRout
       path: '/api/tasks/worktree/cleanup',
       handler: async (data) => {
         const taskId = String(data.taskId ?? '')
-        const task = await service.cleanupTaskWorktree(taskId, Boolean(asBoolean(data.force)), 'ui')
+        const task = await service.cleanupTaskWorktree(taskId, Boolean(asBoolean(data.force)), 'ui', asString(data.planReceipt) ?? null)
         return { ok: true, task, revision: service.db.getRevision() }
       },
     },
@@ -681,7 +688,14 @@ export function buildBoardApiRoutes(service: BoardService, options: BoardApiRout
       method: 'POST',
       path: '/api/tasks/settle',
       handler: (data) => {
-        const task = service.settleExecution(String(data.taskId ?? ''), (data.outcome ?? 'succeeded') as never, {
+        if (data.executionId !== undefined && !asString(data.executionId)?.trim()) {
+          throw new DomainError('execution-changed', 'Choose an active execution before settling.')
+        }
+        const outcome = data.outcome ?? 'succeeded'
+        if (outcome !== 'succeeded' && outcome !== 'failed' && outcome !== 'cancelled') {
+          throw new DomainError('invalid-outcome', 'Choose a valid execution outcome.')
+        }
+        const task = service.settleExecution(String(data.taskId ?? ''), outcome, {
           executionId: asString(data.executionId),
           summary: asString(data.summary),
           error: asString(data.error),
@@ -697,7 +711,7 @@ export function buildBoardApiRoutes(service: BoardService, options: BoardApiRout
       path: '/api/tasks/schedule',
       handler: (data) => {
         const patch = data.patch === null ? null : ((data.patch ?? data) as never)
-        const task = service.setTaskSchedule(String(data.taskId ?? ''), patch, 'ui')
+        const task = service.setTaskSchedule(String(data.taskId ?? ''), patch, 'ui', asString(data.scheduleReceipt) ?? null)
         return { ok: true, task, revision: service.db.getRevision() }
       },
     },
@@ -708,7 +722,7 @@ export function buildBoardApiRoutes(service: BoardService, options: BoardApiRout
         const task = service.completeScheduleCycle(
           String(data.taskId ?? ''),
           { force: asBoolean(data.force), note: asString(data.note) },
-          'ui',
+          'ui', asString(data.scheduleReceipt) ?? null,
         )
         return { ok: true, task, revision: service.db.getRevision() }
       },
@@ -721,7 +735,7 @@ export function buildBoardApiRoutes(service: BoardService, options: BoardApiRout
         if (action !== 'run' && action !== 'skip') {
           throw new DomainError('invalid-schedule', "catch-up action must be 'run' or 'skip'.")
         }
-        const task = await service.handleMissedSchedule(String(data.taskId ?? ''), action, 'ui')
+        const task = await service.handleMissedSchedule(String(data.taskId ?? ''), action, 'ui', asString(data.scheduleReceipt) ?? null)
         return { ok: true, task, revision: service.db.getRevision() }
       },
     },
@@ -729,7 +743,7 @@ export function buildBoardApiRoutes(service: BoardService, options: BoardApiRout
       method: 'POST',
       path: '/api/tasks/schedule/skip-cycle',
       handler: (data) => {
-        const task = service.skipScheduleCycle(String(data.taskId ?? ''), 'ui')
+        const task = service.skipScheduleCycle(String(data.taskId ?? ''), 'ui', asString(data.scheduleReceipt) ?? null)
         return { ok: true, task, revision: service.db.getRevision() }
       },
     },
@@ -737,7 +751,19 @@ export function buildBoardApiRoutes(service: BoardService, options: BoardApiRout
       method: 'POST',
       path: '/api/tasks/schedule/run-now',
       handler: async (data) => {
-        const task = await service.runScheduleNow(String(data.taskId ?? ''), 'ui')
+        const task = await service.runScheduleNow(String(data.taskId ?? ''), 'ui', asString(data.scheduleReceipt) ?? null)
+        return { ok: true, task, revision: service.db.getRevision() }
+      },
+    },
+    {
+      method: 'POST',
+      path: '/api/tasks/reminder/respond',
+      handler: (data) => {
+        const action = data.action
+        if (action !== 'ack' && action !== 'snooze' && action !== 'cancel-snooze') {
+          throw new DomainError('invalid-reminder', 'Choose a reminder action.')
+        }
+        const task = service.respondToReminder(String(data.taskId ?? ''), asString(data.receipt), action)
         return { ok: true, task, revision: service.db.getRevision() }
       },
     },
@@ -756,7 +782,9 @@ export function buildBoardApiRoutes(service: BoardService, options: BoardApiRout
           }
           reminderAt = parsed
         }
-        const task = service.setTaskReminder(String(data.taskId ?? ''), reminderAt, 'ui')
+        const expected = asNumber(data.expectedAt)
+        if (data.expectedAt !== undefined && expected === undefined) throw new DomainError('invalid-reminder', 'Invalid displayed time.')
+        const task = service.setTaskReminder(String(data.taskId ?? ''), reminderAt, 'ui', expected)
         return { ok: true, task, revision: service.db.getRevision() }
       },
     },
@@ -772,6 +800,17 @@ export function formatApiError(err: unknown): { status: number; body: Record<str
       err.code === 'no-worktree'
         ? 404
         : err.code === 'confirmation-required' ||
+            err.code === 'approval-changed' ||
+            err.code === 'dispatch-changed' ||
+            err.code === 'step-in-use' ||
+            err.code === 'worktree-busy' ||
+            err.code === 'worktree-cleanup-failed' ||
+            err.code === 'worktree-merge-failed' ||
+            err.code === 'acceptance-required' ||
+            err.code === 'reminder-changed' ||
+            err.code === 'schedule-changed' ||
+            err.code === 'template-changed' ||
+            err.code === 'text-changed' ||
             err.code === 'frozen-content' ||
             err.code === 'required-subgoals-open' ||
             err.code === 'execution-open' ||

@@ -23,7 +23,7 @@ function startRange({ task, locale, onStart }: Props, selected: TaskRecord['subg
   onStart({
     startSubgoalId: selected[0].id, endSubgoalId: selected.at(-1)!.id, expectedStepIds: selected.map((s) => s.id),
     ...(rerun ? { expectedRerun: rerunSelection(selected) } : {}),
-    rerun, approvalDigest: task.approvalDigest ?? null,
+    rerun, approvalDigest: task.approvalDigest ?? null, planReceipt: task.planReceipt ?? null,
   })
 }
 

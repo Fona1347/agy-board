@@ -37,11 +37,76 @@ describe('Native research templates', () => {
       const peer = new BoardService(db, fx.paths)
       expect(peer.getResearchTemplates('en').items[0]).toMatchObject({ name: edit.name, tags: [...RESEARCH_TAGS] })
       peer.changeTemplate({ id: template.id, restore: false, revision: 1 })
-      expect(fx.service.getResearchTemplates('zh').items).toHaveLength(2)
+      const removed = fx.service.getResearchTemplates('zh')
+      expect(removed.items).toHaveLength(2)
+      expect(removed.deletedRevisions?.[template.id]).toBe(2)
       expect(() => fx.service.saveTemplate(template)).toThrow(/template-changed/)
-      route('template/change', { id: template.id, revision: 0, restore: true })
-      expect(peer.getResearchTemplates('zh')).toEqual(catalog)
+      route('template/change', { id: template.id, revision: removed.deletedRevisions?.[template.id], restore: true })
+      expect(peer.getResearchTemplates('zh')).toEqual({
+        ...catalog, items: catalog.items.map(t => t.id === template.id ? { ...t, revision: 3 } : t),
+      })
+      expect(peer.getResearchTemplates('en').items[0].name).toBe(builtinTemplates('en')[0].name)
     } finally { db.close() }
+  })
+
+  it.each(['zh', 'en'] as const)('rejects stale saves, deletes and restores across multiple %s preset resets', locale => {
+    const { service } = fx
+    const original = service.getResearchTemplates(locale).items[1]
+    const { id } = original
+    const read = () => service.getResearchTemplates(locale).items.find(t => t.id === id)!
+    const change = (revision: number, restore: boolean) => service.changeTemplate({ id, revision, restore })
+    const earlier = service.saveTemplate({ ...original, name: 'Earlier' })
+    change(earlier.revision, false)
+    const removed = service.getResearchTemplates(locale).deletedRevisions![id]
+    change(removed, true)
+    expect(read().name).toBe(original.name)
+    const current = service.saveTemplate({ ...read(), name: 'Current' })
+    const version = fx.db.getRevision()
+    expect(() => service.saveTemplate(earlier)).toThrow(/template-changed/)
+    expect(() => change(earlier.revision, false)).toThrow(/template-changed/)
+    expect(fx.db.getRevision()).toBe(version)
+    expect(read()).toEqual(current)
+    change(current.revision, false)
+    expect(() => change(removed, true)).toThrow(/template-changed/)
+    change(service.getResearchTemplates(locale).deletedRevisions![id], true)
+    expect(() => service.saveTemplate(original)).toThrow(/template-changed/)
+    expect(read().name).toBe(original.name)
+    expect(read().revision).toBeGreaterThan(current.revision)
+  })
+
+  it('preserves old deleted presets until explicitly restored, and ignores damaged override values', () => {
+    const { db, service } = fx
+    const [original, other] = builtinTemplates('en')
+    const insert = db.db.prepare('INSERT INTO board_meta(key, value) VALUES(?,?)')
+    insert.run('research-template/' + original.id, 'deleted')
+    insert.run('research-template/' + other.id, '{bad')
+    expect(service.getResearchTemplates('en')).toMatchObject({
+      deleted: [original.id], deletedRevisions: { [original.id]: 0 },
+    })
+    service.changeTemplate({ id: original.id, revision: 0, restore: true })
+    expect(() => service.saveTemplate({ ...original, revision: 1 })).toThrow(/template-changed/)
+    const restored = service.getResearchTemplates('en')
+    expect(restored.deleted).toEqual([])
+    expect(restored.items.map(t => t.name)).toEqual(builtinTemplates('en').map(t => t.name))
+  })
+
+  it.each(['zh', 'en'] as const)('learns canonical %s guards from the parent and all workspaces without copying the notes', locale => {
+    const { root, service, get } = fx
+    const alt = join(root, 'second')
+    mkdirSync(alt)
+    const ws = service.registerCustomWorkspace({ rootPath: alt, name: 'Validation' })
+    const parent = service.instantiateResearch({ ...project(), group: true, workspaceIds: ['fixture', ws.id] })
+    const ids = [parent.id, ...parent.researchBranches!.map(b => b.id)]
+    const notes = ['PrivateA units', 'PrivateB sample', 'PrivateC privacy legend units']
+    ids.forEach((id, i) => service.updateTask(id, { userNotes: notes[i] }))
+    const before = ids.map(get)
+    const saved = service.saveTaskAsTemplate(parent.id, locale)
+    expect(saved.guards).toHaveLength(4)
+    expect(saved.guards.join()).toMatch(locale === 'zh' ? /脱敏/ : /identifying details/)
+    expect(saved.guards.join()).toMatch(locale === 'zh' ? /图例/ : /legends/)
+    expect(saved.stages).toHaveLength(3)
+    expect(JSON.stringify(saved)).not.toMatch(/Private|Validation|trial\.csv|userNotes/)
+    expect(ids.map(get)).toEqual(before)
   })
 
   it('compiles each preset to exactly one editable relay draft, with manual confirmation and separate output folders', async () => {

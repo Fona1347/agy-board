@@ -2,6 +2,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { BOARD_MIGRATIONS } from '../src/host/db.ts'
 import { parseSubgoalLines } from '../src/core/subgoals.ts'
 import { buildBoardApiRoutes } from '../src/entry/router.ts'
 import { startCompanionHttpServer } from '../src/entry/sidecar.ts'
@@ -85,8 +86,8 @@ describe('Wave 1: Migration v6, taskKind/relay, step reminder sync, prep isolati
     expect(updated.subgoals[2].sandboxDir).toBe('runs/bto-pe')
 
     const maxMig = db.db.prepare('SELECT MAX(version) as v FROM schema_migrations').get() as { v: number }
-    expect(maxMig.v).toBe(8)
     db.close()
+    expect(maxMig.v).toBe(BOARD_MIGRATIONS.at(-1)!.version)
   })
 
   it('syncs human step reminder/cycle bidirectionally with parent ScheduleRule (action: remind)', () => {

@@ -1,7 +1,9 @@
+import { DatabaseSync } from 'node:sqlite'
 import { spawn } from 'node:child_process'
 import { writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { processHookInput } from '../src/entry/hook.ts'
 import { startStandaloneServer } from '../src/entry/server-core.ts'
 import { HOST_LIMITS } from '../src/host/goal-runner.ts'
 import { createRunnerFixture } from './runner-fixture.ts'
@@ -52,6 +54,7 @@ describe('Wave 2 · goal runner, wakeup and recovery', () => {
     expect(stop(conversationId, { fullyIdle: false })).toEqual({ decision: 'allow' })
     expect(stop(conversationId)).toMatchObject({ decision: 'continue', reason: expect.stringContaining('Inspect logs') })
     writeFileSync(join(workspace, 'log.txt'), 'ok')
+    fx.asCaller(conversationId)
     const first = await call('board_subgoal_update', { taskId: task.id, subgoalId: 'a', status: 'done' })
     expect(first.nextStep.id).toBe('b')
     for (const needle of ['Compare baseline', 'Write delta', 'node --version']) expect(first.instruction).toContain(needle)
@@ -130,6 +133,11 @@ describe('Wave 2 · goal runner, wakeup and recovery', () => {
       subgoals: Array.from({ length: 20 }, (_, i) => ({ title: 'Step ' + i, detail: 'Check step ' + i })),
     })
     const { conversationId } = await service.dispatchTask(task.id)
+    // History size must not affect the decision. Only capture mutations or removals when they occur.
+    const insert = db.db.prepare("INSERT INTO task_refs (id, task_id, kind, target, created_at) VALUES(?,?,'file',?,?)")
+    db.inTransaction(() => {
+      for (let i = 0; i < 5000; i++) insert.run('r' + i, task.id, 'data/processed/result-' + i + '.csv', i)
+    })
     const input = { conversationId, transcriptPath: join(root, 'never-opened.jsonl') }
     const revision = db.getRevision()
     const timings: number[] = []
@@ -146,6 +154,76 @@ describe('Wave 2 · goal runner, wakeup and recovery', () => {
     const p95 = timings.sort((a, b) => a - b)[56]
     console.info('Stop SELECT p95 (ms)', p95.toFixed(2))
     expect(p95).toBeLessThan(10)
+  })
+
+  it('never initializes or migrates an existing database while deciding Stop', () => {
+    const file = join(fx.root, 'uninitialized.db')
+    const other = new DatabaseSync(file)
+    try {
+      const objects = () => other.prepare('SELECT name FROM sqlite_master ORDER BY name').all()
+      for (const version of [0, 6]) {
+        if (version) other.exec('CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY); INSERT INTO schema_migrations VALUES(6)')
+        const before = objects()
+        const seen: unknown[] = []
+        const response = processHookInput(JSON.stringify({ hookEventName: 'Stop', conversationId: 'unrelated' }),
+          { ...fx.paths, dbPath: file }, () => seen.push(objects()))
+        expect(response).toEqual({ decision: 'allow' })
+        expect(seen).toEqual([before])
+        expect(objects()).toEqual(before)
+      }
+    } finally { other.close() }
+  })
+
+  it('counts changes in the middle of a report with unchanged length and identical ends', async () => {
+    const { service, stop, workspace, get } = fx
+    const task = service.createTask({ title: 'Adjust report totals', workspaceId: 'fixture', subgoals: [{ title: 'Compare' }] })
+    const { conversationId } = await service.dispatchTask(task.id)
+    const path = join(workspace, 'table.csv')
+    const report = Buffer.alloc(240_000, 48)
+    for (const value of [49, 50, 51]) {
+      report[120_000] = value
+      writeFileSync(path, report)
+      service.handleHookEvent({ hookEventName: 'PostToolUse', conversationId, toolCall: { name: 'edit_file', args: { path } } })
+      expect(stop(conversationId).decision).toBe('continue')
+      expect(get(task.id).executions[0].stalledCount).toBe(0)
+    }
+  })
+
+  it('does not count reverted files or temporary references as sustained progress', async () => {
+    const { service, stop, workspace, get } = fx
+    const task = service.createTask({ title: 'Review artifact set', workspaceId: 'fixture', subgoals: [{ title: 'Check outputs' }] })
+    const { conversationId } = await service.dispatchTask(task.id)
+    const write = (value: string) => {
+      const path = join(workspace, 'artifact.csv')
+      writeFileSync(path, value)
+      service.handleHookEvent({ hookEventName: 'PostToolUse', conversationId, toolCall: { name: 'write_file', args: { path } } })
+    }
+    write('baseline')
+    expect(stop(conversationId).decision).toBe('continue')
+    const { ref } = service.addTaskRef(task.id, { kind: 'file', target: 'temporary.csv' })
+    service.removeTaskRef(task.id, ref.id)
+    expect(stop(conversationId).decision).toBe('continue')
+    expect(get(task.id).executions[0].stalledCount).toBe(1)
+    write('temporary')
+    write('baseline')
+    expect(stop(conversationId).decision).toBe('allow')
+    expect(get(task.id).subPhase).toBe('blocked')
+  })
+
+  it('counts committed ref edits only for the owning branch and its parent task', async () => {
+    const { service, stop, get } = fx
+    const task = service.createTask({ title: 'Split outputs', workspaceId: 'fixture', runnerMode: 'parallel',
+      subgoals: [{ id: 'one', title: 'One' }, { id: 'two', title: 'Two' }] })
+    const { branches } = await service.dispatchTask(task.id)
+    const [one, two] = get(task.id).executions
+    expect(branches).toHaveLength(2)
+    for (const run of [one, two]) expect(stop(run.conversationId!).decision).toBe('continue')
+    const { ref } = service.addTaskRef(task.id, { kind: 'file', target: 'result.csv', subgoalId: one.subgoalId })
+    for (const run of [one, two]) expect(stop(run.conversationId!).decision).toBe('continue')
+    expect(get(task.id).executions.map((e) => e.stalledCount)).toEqual([0, 1])
+    service.removeTaskRef(task.id, ref.id)
+    expect(stop(one.conversationId!).decision).toBe('continue')
+    expect(get(task.id).executions[0].stalledCount).toBe(0)
   })
 
   it('wakes the single owner from a compiled hook in another process within 300 ms', async () => {

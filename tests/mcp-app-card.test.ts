@@ -11,6 +11,7 @@ import {
   createBoardMcpServer,
   renderMcpAppCardHtml,
 } from '../src/entry/mcp.ts'
+import { BOARD_MIGRATIONS } from '../src/host/db.ts'
 import { startStandaloneServer, type StandaloneServerHandle } from '../src/entry/sidecar.ts'
 import {
   BoardDatabase,
@@ -79,7 +80,7 @@ describe('MCP App interactive card, board_create UI attachment, and cross-proces
         return Array.isArray(vis) && vis.length === 1 && vis[0] === 'app'
       })
       expect(modelVisible).toHaveLength(17)
-      expect(appOnly).toHaveLength(5)
+      expect(appOnly).toHaveLength(6)
 
       for (const name of ['board_create', 'board_get', 'board_card', 'board_list']) {
         const def = listed.tools.find((t) => t.name === name)
@@ -92,6 +93,7 @@ describe('MCP App interactive card, board_create UI attachment, and cross-proces
         'board_app_approve_and_dispatch',
         'board_app_confirm_permission',
         'board_app_human_step',
+        'board_app_accept_round',
         'board_app_save_user_notes',
       ]) {
         const def = listed.tools.find((t) => t.name === appName)
@@ -187,19 +189,22 @@ describe('MCP App interactive card, board_create UI attachment, and cross-proces
       const maxMig = db.db
         .prepare('SELECT MAX(version) as v FROM schema_migrations')
         .get() as { v: number }
-      expect(maxMig.v).toBe(8)
+      expect(maxMig.v).toBe(BOARD_MIGRATIONS.at(-1)!.version)
 
       // Verify visibility:["app"] direct card actions: userNotes save, approve_draft, approve_and_dispatch, confirm_permission
       const notesRes = await client.callTool({
         name: 'board_app_save_user_notes',
-        arguments: { taskId, userNotes: 'Direct card note edit.' },
+        arguments: {
+          taskId, userNotes: 'Direct card note edit.',
+          noteReceipt: (sgUpdated.structuredContent as { task: { textReceipts: { userNotes: string } } }).task.textReceipts.userNotes,
+        },
       })
       expect(notesRes.isError).not.toBe(true)
       expect((notesRes.structuredContent as { task: { userNotes: string } }).task.userNotes).toBe('Direct card note edit.')
 
       const approvedRes = await client.callTool({
         name: 'board_app_approve_draft',
-        arguments: { taskId },
+        arguments: { taskId, planReceipt: (notesRes.structuredContent as { task: { planReceipt: string } }).task.planReceipt },
       })
       expect(approvedRes.isError).not.toBe(true)
       expect((approvedRes.structuredContent as { task: { subPhase: string } }).task.subPhase).toBe('ready')
@@ -212,10 +217,11 @@ describe('MCP App interactive card, board_create UI attachment, and cross-proces
           permission: 'danger-full-access',
         },
       })
-      const permTaskId = (permDraft.structuredContent as { task: { id: string } }).task.id
+      const permTask = (permDraft.structuredContent as { task: { id: string; approvalDigest: string; planReceipt: string } }).task
+      expect(permTask.approvalDigest).toMatch(/^[0-9a-f]{64}$/)
       const confPermRes = await client.callTool({
         name: 'board_app_confirm_permission',
-        arguments: { taskId: permTaskId },
+        arguments: { taskId: permTask.id, approvalDigest: permTask.approvalDigest, planReceipt: permTask.planReceipt },
       })
       expect(confPermRes.isError).not.toBe(true)
       expect((confPermRes.structuredContent as { task: { permissionConfirmedAt?: number } }).task.permissionConfirmedAt).toBeTruthy()
@@ -424,11 +430,12 @@ describe('MCP App interactive card, board_create UI attachment, and cross-proces
           prompt: 'Modify codebase cleanly.',
         },
       })
-      const wsWriteId = (wsWriteDraft.structuredContent as { task: { id: string } }).task.id
+      const wsWriteTask = (wsWriteDraft.structuredContent as { task: { id: string; approvalDigest: string; planReceipt: string } }).task
+      expect(wsWriteTask.approvalDigest).toMatch(/^[0-9a-f]{64}$/)
 
       const approveAndRunRes = await client.callTool({
         name: 'board_app_approve_and_dispatch',
-        arguments: { taskId: wsWriteId },
+        arguments: { taskId: wsWriteTask.id, approvalDigest: wsWriteTask.approvalDigest, planReceipt: wsWriteTask.planReceipt },
       })
       expect(approveAndRunRes.isError).not.toBe(true)
       const ranTask = (
@@ -450,10 +457,11 @@ describe('MCP App interactive card, board_create UI attachment, and cross-proces
           prompt: 'Run system checks.',
         },
       })
-      const fullId = (fullAccessDraft.structuredContent as { task: { id: string } }).task.id
+      const fullTask = (fullAccessDraft.structuredContent as { task: { id: string; approvalDigest: string; planReceipt: string } }).task
+      expect(fullTask.approvalDigest).toMatch(/^[0-9a-f]{64}$/)
       const approveFullRes = await client.callTool({
         name: 'board_app_approve_draft',
-        arguments: { taskId: fullId },
+        arguments: { taskId: fullTask.id, approvalDigest: fullTask.approvalDigest, planReceipt: fullTask.planReceipt },
       })
       expect(approveFullRes.isError).not.toBe(true)
       const fullReady = (

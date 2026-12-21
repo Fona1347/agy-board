@@ -2178,10 +2178,14 @@ textarea {
 }
 
 .focus-row-subtitle > .sched-micro-badge,
-.focus-row-subtitle > .ws-micro-tag,
-.list-row-meta > .sched-micro-badge,
-.list-row-meta > .ws-micro-tag {
+.list-row-meta > .sched-micro-badge {
   flex-shrink: 0;
+}
+
+.focus-row-subtitle > .ws-micro-tag,
+.list-row-meta > .ws-micro-tag {
+  min-width: 0;
+  flex-shrink: 1;
 }
 
 .subtitle-ellipsis {
@@ -4233,6 +4237,26 @@ textarea {
   white-space: nowrap;
 }
 
+.text-conflict {
+  min-width: 0;
+  margin: 4px 0;
+  padding: 8px;
+  border: 1px solid var(--agy-warn-border);
+  border-radius: 6px;
+  background: var(--agy-warn-bg);
+  color: var(--fg);
+  font-size: var(--t-small, 12px);
+  overflow-wrap: anywhere;
+}
+
+.text-conflict-latest {
+  max-height: 9em;
+  overflow: auto;
+  margin: 4px 0 8px;
+  white-space: pre-wrap;
+  user-select: text;
+}
+
 .detail-dirty-actions {
   display: flex;
   align-items: center;
@@ -4751,8 +4775,6 @@ textarea {
   .detail-dock-left {
     width: 100%;
     justify-content: flex-start;
-    flex-wrap: nowrap;
-    overflow-x: auto;
     gap: 4px;
   }
   .detail-dock-left .btn {

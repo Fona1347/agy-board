@@ -1,3 +1,5 @@
+import type { TaskRecord } from '../core/types.ts'
+
 /**
  * Keyboard shortcut helpers and input-focus guards for Agy Board review flows.
  */
@@ -8,7 +10,8 @@ export interface UndoActionEntry {
   id: string
   labelZh: string
   labelEn: string
-  undo: () => Promise<void>
+  plan?: { before?: string; after: TaskRecord }
+  undo: (displayed?: TaskRecord) => Promise<void | TaskRecord>
 }
 
 /**

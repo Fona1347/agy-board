@@ -29,6 +29,7 @@ import {
 } from '../../core/types.ts'
 import { isPathEqualOrInside, pathComparisonKey } from '../../core/workspace.ts'
 import { boardApi } from '../api.ts'
+import { hasPendingPersonalWork, isPersonalRound } from '../cta.ts'
 import { formatPhaseLabel, formatPhaseSubPhaseLabel, formatPriorityLabel, tr, type Locale } from '../i18n.ts'
 import { isEditableElement, type UndoActionEntry } from '../shortcuts.ts'
 import { collectWorkspaceFolders, firstLinePreview, formatCreatedStamp, formatShortDue, formatWorkspaceBadge } from '../utils.ts'
@@ -77,6 +78,7 @@ interface ListViewProps {
   onToggleManualComplete: (task: TaskRecord) => void
   onTogglePin?: (taskId: string, pin: boolean) => void
   onToggleTodoSubPhase?: (task: TaskRecord) => void
+  detailDirty?: boolean
   onDirtyChange?: (dirty: boolean) => void
   onPushUndo?: (entry: UndoActionEntry) => void
   onTaskUpdated: () => Promise<void>
@@ -215,6 +217,7 @@ export function ListView({
   onToggleManualComplete,
   onTogglePin,
   onToggleTodoSubPhase,
+  detailDirty,
   onDirtyChange,
   onPushUndo,
   onTaskUpdated,
@@ -227,25 +230,29 @@ export function ListView({
     ignored: true,
   })
   const [showOtherWorkspaces, setShowOtherWorkspaces] = useState(false)
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
+  // Capture the displayed plan once per selection. A live refresh, Shift-click
+  // or selecting the rest of the group must not adopt edits made elsewhere.
+  const plans = useMemo(() => new Map(tasks.map(t => [t.id, t.planReceipt])), [tasks])
+  const [selectedPlans, setSelectedPlans] = useState<Map<string, string | undefined>>(() => new Map())
   const [lastAnchorId, setLastAnchorId] = useState<string | null>(null)
   const [batchBusy, setBatchBusy] = useState(false)
-  const [confirmBatchDelete, setConfirmBatchDelete] = useState(false)
+  const [deleteSelection, setDeleteSelection] = useState<typeof selectedPlans>()
+  const confirmBatchDelete = deleteSelection === selectedPlans
   const [batchWsVal, setBatchWsVal] = useState('')
   const [batchPrioVal, setBatchPrioVal] = useState('')
 
   useEffect(() => {
-    const existing = new Set(tasks.map((t) => t.id))
-    setSelectedIds((prev) => {
+    setSelectedPlans((prev) => {
       if (prev.size === 0) return prev
-      const next = new Set([...prev].filter((id) => existing.has(id)))
+      const next = new Map([...prev].filter(([id]) => plans.has(id)))
       return next.size === prev.size ? prev : next
     })
-  }, [tasks])
+  }, [plans])
 
   useEffect(() => {
-    if (selectedIds.size === 0) setConfirmBatchDelete(false)
-  }, [selectedIds.size])
+    if (selectedPlans.size === 0) setLastAnchorId(null)
+    setDeleteSelection(undefined)
+  }, [selectedPlans])
 
   const toggleGroup = (key: string) => {
     setCollapsedGroups((prev) => ({ ...prev, [key]: !prev[key] }))
@@ -471,10 +478,11 @@ export function ListView({
       if (a !== -1 && b !== -1) {
         const start = Math.min(a, b)
         const end = Math.max(a, b)
-        setSelectedIds((prev) => {
-          const next = new Set(prev)
+        setSelectedPlans((prev) => {
+          const next = new Map(prev)
           for (let i = start; i <= end; i += 1) {
-            next.add(visibleOrderedIds[i])
+            const id = visibleOrderedIds[i]
+            if (!next.has(id)) next.set(id, plans.get(id))
           }
           return next
         })
@@ -482,10 +490,10 @@ export function ListView({
         return
       }
     }
-    setSelectedIds((prev) => {
-      const next = new Set(prev)
+    setSelectedPlans((prev) => {
+      const next = new Map(prev)
       if (next.has(taskId)) next.delete(taskId)
-      else next.add(taskId)
+      else next.set(taskId, plans.get(taskId))
       return next
     })
     setLastAnchorId(taskId)
@@ -493,12 +501,12 @@ export function ListView({
 
   const handleToggleSelectGroup = (items: TaskRecord[]) => {
     if (items.length === 0) return
-    const allSelected = items.every((t) => selectedIds.has(t.id))
-    setSelectedIds((prev) => {
-      const next = new Set(prev)
+    const allSelected = items.every((t) => selectedPlans.has(t.id))
+    setSelectedPlans((prev) => {
+      const next = new Map(prev)
       for (const item of items) {
         if (allSelected) next.delete(item.id)
-        else next.add(item.id)
+        else if (!next.has(item.id)) next.set(item.id, plans.get(item.id))
       }
       return next
     })
@@ -513,15 +521,28 @@ export function ListView({
       workspacePath?: string | null
     } = {},
   ) => {
-    const taskIds = [...selectedIds]
+    const taskIds = [...selectedPlans.keys()]
     if (taskIds.length === 0) return
+    const approving = action === 'set_sub_phase' && extra.subPhase === 'ready'
+    const changesPlan = action !== 'pin' && action !== 'unpin' && action !== 'set_priority'
+    setDeleteSelection(undefined)
+    if (changesPlan && detailDirty && selectedTask && selectedPlans.has(selectedTask.id)) {
+      onToast(tr(locale, 'savePlanFirst'))
+      return
+    }
     setBatchBusy(true)
     try {
-      const res = await boardApi.batchTasks({ taskIds, action, ...extra })
+      const res = await boardApi.batchTasks({
+        taskIds, action, ...extra,
+        ...(changesPlan ? { planReceipts: Object.fromEntries(selectedPlans) } : {}),
+      })
       await onTaskUpdated()
-      if (action === 'delete' || action === 'archive') {
-        setSelectedIds(new Set())
-        setConfirmBatchDelete(false)
+      if (changesPlan) setSelectedPlans(new Map())
+      if (approving && res.skippedIds.length) {
+        onToast(locale === 'zh'
+          ? `已批准 ${res.affectedIds.length} 项，另有 ${res.skippedIds.length} 项请逐张审校`
+          : `Approved ${res.affectedIds.length}. Review ${res.skippedIds.length} individually.`)
+        return
       }
       onToast(
         locale === 'zh'
@@ -529,7 +550,12 @@ export function ListView({
           : `Updated ${res.affectedIds.length} item(s)`,
       )
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err))
+      if (err instanceof Error && /approval-changed|task-not-found/.test(err.message)) {
+        setSelectedPlans(new Map())
+        onToast(locale === 'zh' ? '已选任务有变化，本次未修改。请重新勾选。'
+          : 'Selected tasks have changed. Nothing was updated. Select the tasks again.')
+        await onTaskUpdated()
+      } else onToast(err instanceof Error ? err.message : String(err))
     } finally {
       setBatchBusy(false)
     }
@@ -552,12 +578,12 @@ export function ListView({
 
   const renderTaskRow = (task: TaskRecord, keyPrefix = '') => {
     const isSelected = selectedTask?.id === task.id
-    const isChecked = selectedIds.has(task.id)
+    const isChecked = selectedPlans.has(task.id)
     const isPinned = Boolean(task.userMarks?.pinnedAt)
     const isCurrentChat = Boolean(currentConversationTaskIds?.has(task.id))
     const needsPerm = requiresPermissionConfirmation(task, sessionDefaultPermission)
     const staleInputs = researchNeedsCheck(task)
-    const canToggle = (!staleInputs || task.phase === 'closed') && !needsPerm && !hasOpenExecution(task) && task.phase !== 'active'
+    const canToggle = !hasPendingPersonalWork(task) && (!staleInputs || task.phase === 'closed') && !needsPerm && !hasOpenExecution(task) && task.phase !== 'active'
     const dueInfo = task.dueAt !== undefined && task.phase !== 'closed' ? formatShortDue(task.dueAt, now, locale) : null
     const createdStamp = !dueInfo && task.phase !== 'closed' ? formatCreatedStamp(task.createdAt, now, locale) : null
     const wsBadge = formatWorkspaceBadge(task, '')
@@ -591,7 +617,7 @@ export function ListView({
         <div className="list-row-body">
           <input
             type="checkbox"
-            className={`list-row-check${selectedIds.size > 0 || isChecked ? ' is-visible' : ''}`}
+            className={`list-row-check${selectedPlans.size > 0 || isChecked ? ' is-visible' : ''}`}
             checked={isChecked}
             onChange={() => {}}
             onClick={(e) => handleRowCheckClick(e, task.id)}
@@ -601,7 +627,7 @@ export function ListView({
             type="button"
             className="status-icon-btn"
             disabled={!canToggle}
-            aria-label={task.phase === 'closed' ? tr(locale, 'restore') : tr(locale, 'approvePass')}
+            aria-label={task.phase === 'closed' ? tr(locale, 'restore') : tr(locale, isPersonalRound(task) ? 'completeRound' : 'approvePass')}
             onClick={(e) => {
               e.stopPropagation()
               if (canToggle) onToggleManualComplete(task)
@@ -652,12 +678,14 @@ export function ListView({
               className={`list-schedule-switch${task.schedule.enabled ? ' is-on' : ''}`}
               onClick={() => {
                 void boardApi
-                  .setSchedule(task.id, {
-                    ...task.schedule!,
-                    enabled: !task.schedule!.enabled,
-                  })
+                  .setSchedule(task.id, { enabled: !task.schedule!.enabled }, task.scheduleReceipt)
                   .then(() => onTaskUpdated())
-                  .catch((err: unknown) => onToast(err instanceof Error ? err.message : String(err)))
+                  .catch((err: unknown) => {
+                    if (err instanceof Error && err.message.includes('schedule-changed')) {
+                      onToast(tr(locale, 'scheduleChanged'))
+                      void onTaskUpdated()
+                    } else onToast(err instanceof Error ? err.message : String(err))
+                  })
               }}
             >
               <span className="list-schedule-knob" />
@@ -838,7 +866,7 @@ export function ListView({
 
           {groups.map((group) => {
             const isCollapsed = Boolean(collapsedGroups[group.key])
-            const allGroupSelected = group.items.length > 0 && group.items.every((t) => selectedIds.has(t.id))
+            const allGroupSelected = group.items.length > 0 && group.items.every((t) => selectedPlans.has(t.id))
             return (
               <div key={group.key} className="list-group">
                 <div
@@ -954,18 +982,17 @@ export function ListView({
         </div>
 
         {/* Sticky Bottom Batch Action Bar */}
-        {selectedIds.size > 0 && (
+        {selectedPlans.size > 0 && (
           <div className="list-batch-bar" data-testid="list-batch-bar">
             <div className="list-batch-summary">
               <strong className="tabular-nums">
-                {locale === 'zh' ? `已选 ${selectedIds.size} 项` : `${selectedIds.size} selected`}
+                {locale === 'zh' ? `已选 ${selectedPlans.size} 项` : `${selectedPlans.size} selected`}
               </strong>
               <button
                 type="button"
                 className="btn btn-xs btn-ghost"
                 onClick={() => {
-                  setSelectedIds(new Set())
-                  setConfirmBatchDelete(false)
+                  setSelectedPlans(new Map())
                 }}
               >
                 {tr(locale, 'cancel')}
@@ -1054,7 +1081,7 @@ export function ListView({
                 disabled={batchBusy}
                 onClick={() => {
                   if (!confirmBatchDelete) {
-                    setConfirmBatchDelete(true)
+                    setDeleteSelection(selectedPlans)
                     return
                   }
                   void runBatch('delete')

@@ -6,6 +6,7 @@ import {
 import type { BoardDatabase } from './db.ts'
 import type { DesktopMessage } from './desktop-notifier.ts'
 import { DomainError } from './domain-error.ts'
+import { REMINDER_JOINS } from './reminder-state.ts'
 
 const SETTINGS = 'desktop_notifications_v1'
 const HISTORY = 'desktop_notifications_seen_v1'
@@ -30,10 +31,11 @@ interface Row {
   due_at: number | null
   ignored_at: number | null
   snoozed_until: number | null
-  reminded_at: number | null
-  reminder_kind: string | null
-  reminder_id: string | null
-  reminder_time: number | null
+  alarm_id: string | null
+  alarm_time: number | null
+  slot_id: string | null
+  slot_time: number | null
+  manual_reminder: string | null
   episode: string | null
   run_id: string | null
   handoff: string | null
@@ -93,7 +95,11 @@ export function saveNotifications(db: BoardDatabase, patch: unknown, now: number
 // Only read state needed for notification identity. Editing a title, a note or a tag cannot create a new alert.
 function candidates(db: BoardDatabase): Row[] {
   return db.db.prepare(`SELECT t.id, t.title, t.phase, t.sub_phase, t.due_at, m.ignored_at, m.snoozed_until,
-    t.reminded_at, r.kind AS reminder_kind, r.id AS reminder_id, r.created_at AS reminder_time,
+    alarm.id AS alarm_id, alarm.created_at AS alarm_time, slot.id AS slot_id, slot.created_at AS slot_time,
+    CASE WHEN t.sub_phase='reminder_due' THEN
+      (SELECT CASE WHEN kind IN ('task_created','phase_changed') THEN id END FROM task_events WHERE task_id=t.id
+        AND kind IN ('reminder_due','schedule_reminder_due','task_created','phase_changed','reminder_acknowledged')
+        ORDER BY rowid DESC LIMIT 1) END AS manual_reminder,
     (SELECT id FROM task_events WHERE task_id=t.id AND kind IN ('phase_changed','hook_ask_question_answered','review_verdict')
       AND (kind!='phase_changed' OR NOT json_valid(payload_json) OR json_extract(payload_json,'$.subPhase') IS NOT t.sub_phase)
       ORDER BY created_at DESC, rowid DESC LIMIT 1) AS episode,
@@ -105,13 +111,14 @@ function candidates(db: BoardDatabase): Row[] {
       THEN (SELECT id FROM task_events WHERE task_id=t.id AND kind='research_inputs_changed'
         ORDER BY created_at DESC, rowid DESC LIMIT 1) END AS upstream
     FROM tasks t LEFT JOIN task_user_marks m ON m.task_id=t.id
-    LEFT JOIN task_events r ON r.id=(SELECT id FROM task_events WHERE task_id=t.id AND kind IN ('reminder_due','schedule_reminder_due')
-      ORDER BY created_at DESC, rowid DESC LIMIT 1)
+    ${REMINDER_JOINS}
     WHERE t.archived_at IS NULL AND (t.phase!='closed' OR (t.sub_phase='done' AND upstream IS NOT NULL)) ORDER BY t.updated_at DESC, t.id`).all() as unknown as Row[]
 }
 
-function occurrences(row: Row, config: Preferences, now: number): [NotificationKind, unknown][] {
-  const events: [NotificationKind, unknown][] = []
+type Occurrence = [kind: NotificationKind, token: unknown, source?: 'scheduled']
+
+function occurrences(row: Row, config: Preferences, now: number): Occurrence[] {
+  const events: Occurrence[] = []
   const { preferences, since } = config
   const status = row.phase === 'needs_you' ? row.sub_phase : undefined
   const episode = [status, row.run_id, row.episode]
@@ -120,12 +127,13 @@ function occurrences(row: Row, config: Preferences, now: number): [NotificationK
   if (status === 'blocked' || status === 'needs_input') events.push(['attention', episode])
   if (status === 'human_turn') events.push(['handoff', [...episode, row.handoff]])
   if (status === 'review') events.push(['review', episode])
-  // A scheduled reminder can fire while a task remains active or already awaits input.
-  // Clearing or moving a one-off reminder resets reminded_at but can leave the visible phase unchanged.
-  const stillDue = row.reminder_kind !== 'reminder_due' || row.reminded_at === row.reminder_time
-  if (stillDue && (status === 'reminder_due' || (row.reminder_time !== null &&
-      row.reminder_time >= Math.max(since, now - 86_400_000) && row.reminder_time <= now))) {
-    events.push(['reminder', row.reminder_id ?? episode])
+  // Reserve both occurrences, even if the task needs just one native notification.
+  const deliver = (at: number | null) => at !== null && at <= now &&
+    (status === 'reminder_due' || at >= Math.max(since, now - 86_400_000))
+  if (row.phase !== 'on_hold') {
+    if (deliver(row.alarm_time)) events.push(['reminder', row.alarm_id])
+    if (deliver(row.slot_time)) events.push(['reminder', row.slot_id, 'scheduled'])
+    if (status === 'reminder_due' && row.manual_reminder) events.push(['reminder', row.manual_reminder])
   }
   if (row.phase === 'todo' && ['backlog', 'draft', 'ready'].includes(row.sub_phase) && row.due_at !== null &&
       row.due_at > now && row.due_at - now <= preferences.leadHours * 3_600_000) {
@@ -156,12 +164,20 @@ export function claimNotifications(db: BoardDatabase, now: number, port?: number
     const fresh: NotificationEntry[] = []
     const messages: DesktopMessage[] = []
     const zh = preferences.locale === 'zh'
+    let migrated = false
     for (const row of rows) {
+      // Older versions reserved only the newest of two simultaneous events.
+      const legacy = ledger.seen['reminder:' + row.id]
+      if (legacy && row.slot_id && !ledger.seen['scheduled:' + row.id] && legacy === fingerprint(row.slot_id)) {
+        ledger.seen['scheduled:' + row.id] = legacy
+        if (row.alarm_id && row.alarm_time === row.slot_time) ledger.seen['reminder:' + row.id] = fingerprint(row.alarm_id)
+        migrated = true
+      }
       if (row.ignored_at !== null || (row.snoozed_until ?? 0) > now) continue
       let first: NotificationKind | undefined
-      for (const [kind, token] of occurrences(row, config, now)) {
+      for (const [kind, token, source] of occurrences(row, config, now)) {
         if (!preferences[kind]) continue
-        const key = kind + ':' + row.id
+        const key = (source ?? kind) + ':' + row.id
         const signature = fingerprint(token)
         if (ledger.seen[key] === signature) continue
         ledger.seen[key] = signature
@@ -177,7 +193,7 @@ export function claimNotifications(db: BoardDatabase, now: number, port?: number
     }
     const obsolete = Object.keys(ledger.seen).filter((key) => !current.has(key.slice(key.indexOf(':') + 1)))
     for (const key of obsolete) delete ledger.seen[key]
-    if (!fresh.length && !obsolete.length) return
+    if (!fresh.length && !obsolete.length && !migrated) return
     const updated = new Set(fresh.map((entry) => entry.taskId))
     ledger.recent = [...fresh, ...ledger.recent.filter((entry) => current.has(entry.taskId) && !updated.has(entry.taskId))].slice(0, 12)
     if (fresh.length) ledger.batch = fingerprint([now, fresh])

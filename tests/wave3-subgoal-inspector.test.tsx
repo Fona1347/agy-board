@@ -47,7 +47,7 @@ function buildRelayTask(): TaskRecord {
     },
   ]
   return {
-    id: 't-relay-inspector',
+    id: 't-relay-inspector', planReceipt: 'shown-version',
     title: 'BTO 水热制备与表征接力',
     description: '三棒协同：AI 输出 Protocol → 本人实验 → AI 归档分析。',
     userNotes: '安全上限 ±8.0V',
@@ -172,7 +172,7 @@ describe('Wave 3: Anti-misfire subgoal rows, StepInspector, inline add, bulk spl
         calls.some(
           (c) =>
             c.url.includes('/api/tasks/subgoal/update') &&
-            c.body.subgoalId === 'sg-2' &&
+            c.body.subgoalId === 'sg-2' && c.body.planReceipt === 'shown-version' &&
             (c.body.patch as Record<string, unknown> | undefined)?.status === 'done',
         ),
       ).toBe(true)

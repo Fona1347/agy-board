@@ -85,6 +85,38 @@ describe('Desktop notification preferences and scheduler ownership', () => {
     } finally { first.stop(); second.stop(); db.close() }
   })
 
+  it('keeps the live owner during a long asynchronous input scan without starting a second tick', async () => {
+    const first = scheduler()
+    const second = scheduler()
+    let scans = 0
+    let release!: () => void
+    const waitForRead = new Promise<void>((resolve) => { release = resolve })
+    service.runSchedulerTick = async () => {
+      scans++
+      await waitForRead
+      return { firedReminders: [], firedSchedules: [] }
+    }
+    first.start()
+    const pending = first.tick()
+    try {
+      for (let i = 0; i < 4; i++) {
+        now += 15_000
+        await first.tick()
+        expect(second.owner.tryAcquireOrRenew()).toBe(false)
+      }
+      expect(scans).toBe(1)
+      first.stop()
+      expect(second.owner.tryAcquireOrRenew()).toBe(true)
+      await first.tick()
+      expect(second.owner.isOwner()).toBe(true)
+    } finally {
+      release()
+      await pending
+      first.stop()
+      second.stop()
+    }
+  })
+
   it('rechecks ownership after a slow tick, and never replays a reserved attempt under a new leader', async () => {
     service.updateNotifications({ enabled: true })
     service.createTask({ title: 'Wait for input', phase: 'needs_you', subPhase: 'needs_input' })
@@ -141,6 +173,115 @@ describe('Desktop notification preferences and scheduler ownership', () => {
     await owner.tick()
     expect(messages).toEqual([])
     owner.stop()
+  })
+
+  it.each(['clear', 'disable', 'reschedule', 'switch', 'archive', 'pause', 'dismiss',
+    'daily-clear', 'daily-disable', 'one-off-pause', 'one-off-edit', 'one-off-clear', 'one-off-dismiss', 'edit-step', 'delete-step',
+    'complete-step', 'clear-step'])('does not replay or keep a cancelled reminder after quiet hours: %s', async (change) => {
+    now = local(6)
+    service.updateNotifications({ enabled: true, quietEnabled: true, attention: false, review: false, handoff: false })
+    const at = local(6, 1)
+    const later = local(9)
+    const oneOff = change.startsWith('one-off-')
+    const step = change.endsWith('-step')
+    const { id } = service.createTask({ title: 'Appointment',
+      ...(oneOff ? { reminderAt: at } : {}),
+      ...(step ? { taskKind: 'human', subgoals: [{ id: 'a', title: 'Appointment', assignee: 'human', reminderTime: '06:01' }] } : {}),
+    })
+    if (!oneOff && !step) service.setTaskSchedule(id, change.startsWith('daily')
+      ? { enabled: true, mode: 'cron', action: 'remind', cron: '1 6 * * *' }
+      : { enabled: true, mode: 'once', action: 'remind', at })
+    const owner = scheduler()
+    const peerDb = new BoardDatabase(fx.paths.dbPath, { recoverOrphans: false })
+    const peer = createService(peerDb)
+    const successor = scheduler(peer)
+    try {
+      now = at
+      await owner.tick()
+      expect(peer.getTask(id)?.subPhase).toBe('reminder_due')
+      now = local(7, 40)
+      if (change.endsWith('pause')) peer.transitionPhase(id, 'on_hold')
+      if (change.endsWith('dismiss')) peer.transitionPhase(id, 'todo', { subPhase: 'ready' })
+      if (change === 'archive') peer.archiveTask(id)
+      if (change.endsWith('disable')) peer.setTaskSchedule(id, { enabled: false })
+      if (change === 'clear' || change === 'daily-clear') peer.setTaskSchedule(id, null)
+      if (change === 'one-off-clear') peer.setTaskReminder(id, null)
+      if (change === 'one-off-edit') peer.updateTask(id, { reminderAt: later })
+      if (change === 'reschedule' || change === 'switch') peer.setTaskSchedule(id,
+        { enabled: true, mode: 'once', action: change === 'switch' ? 'dispatch' : 'remind', at: later })
+      if (change === 'edit-step') peer.updateSubgoal(id, 'a', { reminderTime: '09:00' })
+      if (change === 'delete-step') peer.deleteSubgoal(id, 'a')
+      if (change === 'complete-step') peer.updateSubgoal(id, 'a', { status: 'done' })
+      if (change === 'clear-step') peer.updateSubgoal(id, 'a', { reminderTime: null })
+      owner.stop()
+      now = local(8)
+      await successor.tick()
+      expect(messages).toEqual([])
+      if (change !== 'archive') expect(peer.getTask(id)?.subPhase).not.toBe('reminder_due')
+      if (['one-off-edit', 'edit-step', 'reschedule'].includes(change)) {
+        now = later
+        await successor.tick()
+        await successor.tick()
+        expect(messages.map((m) => m.taskId)).toEqual([id])
+      }
+    } finally { owner.stop(); successor.stop(); peerDb.close() }
+  })
+
+  it.each(['one-off', 'schedule'])('keeps the other source when the %s is cleared before or after delivery', async (source) => {
+    now = local(6)
+    service.updateNotifications({ enabled: true, quietEnabled: true })
+    const at = local(6, 1)
+    const ids = [0, 1].map((i) => service.createTask({ title: 'Joint ' + i, reminderAt: at,
+      schedule: { enabled: true, mode: 'once', action: 'remind', at } }).id)
+    const clear = (id: string) => source === 'one-off' ? service.setTaskReminder(id, null) : service.setTaskSchedule(id, null)
+    const owner = scheduler()
+    try {
+      now = at
+      await owner.tick()
+      // Even edits with identical wall times have a definite order in the event log.
+      expect(clear(ids[0]).subPhase).toBe('reminder_due')
+      now = local(8)
+      await owner.tick()
+      expect(messages.map((m) => m.taskId).sort()).toEqual([...ids].sort())
+      expect(clear(ids[1]).subPhase).toBe('reminder_due')
+      await owner.tick()
+      expect(messages).toHaveLength(2)
+    } finally { owner.stop() }
+  })
+
+  it('keeps the old desktop reservation across an upgrade and re-alerts only for the next occurrence', async () => {
+    service.updateNotifications({ enabled: true })
+    const at = now + hour
+    const { id } = service.createTask({ title: 'Already delivered', reminderAt: at,
+      schedule: { mode: 'once', action: 'remind', at, enabled: true } })
+    now = at
+    await service.runSchedulerTick()
+    expect(service.claimDesktopNotifications()?.messages).toHaveLength(1)
+    const key = 'desktop_notifications_seen_v1'
+    const ledger = JSON.parse(String(fx.db.db.prepare('SELECT value FROM board_meta WHERE key=?').get(key)!.value))
+    ledger.seen = { ['reminder:' + id]: ledger.seen['scheduled:' + id] }
+    fx.db.db.prepare('UPDATE board_meta SET value=? WHERE key=?').run(JSON.stringify(ledger), key)
+    expect(service.claimDesktopNotifications()).toBeUndefined()
+    service.setTaskSchedule(id, null)
+    expect(service.claimDesktopNotifications()).toBeUndefined()
+    service.setTaskReminder(id, now + hour)
+    now += hour
+    await service.runSchedulerTick()
+    expect(service.claimDesktopNotifications()?.messages.map((m) => m.taskId)).toEqual([id])
+    expect(service.claimDesktopNotifications()).toBeUndefined()
+  })
+
+  it('honors an explicit manual reminder state after an earlier alarm was dismissed', async () => {
+    service.updateNotifications({ enabled: true })
+    const at = now + hour
+    const { id } = service.createTask({ title: 'Manual reminder', reminderAt: at })
+    now = at
+    await service.runSchedulerTick()
+    expect(service.claimDesktopNotifications()?.messages).toHaveLength(1)
+    service.transitionPhase(id, 'todo', { subPhase: 'ready' })
+    service.transitionPhase(id, 'needs_you', { subPhase: 'reminder_due' })
+    expect(service.claimDesktopNotifications()?.messages.map((m) => m.taskId)).toEqual([id])
+    expect(service.claimDesktopNotifications()).toBeUndefined()
   })
 
   it('applies the lead threshold only to unstarted work and keys changes by the due date', async () => {

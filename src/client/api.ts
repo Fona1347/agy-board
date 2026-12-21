@@ -1,6 +1,6 @@
 import type { ResearchLocale, ResearchRequest, ResearchTemplate, TemplateCatalog } from '../core/research.ts'
 import type { NotificationPreferences, NotificationState } from '../core/notifications.ts'
-import { reviewCommands } from './command-review.ts'
+import { reviewCommands, reviewPermission } from './command-review.ts'
 import type {
   BatchTaskAction,
   GateSpec,
@@ -50,6 +50,8 @@ export interface ScheduleMutationPatch {
   timeZone?: string | null
   maxRuns?: number | null
   clear?: boolean
+  discardDeferredDispatch?: boolean
+  discardDeferredReminder?: boolean
 }
 
 export interface TaskCommentRecord {
@@ -97,6 +99,7 @@ export type ClientTaskRecord = TaskRecord & {
 }
 
 export interface TaskDetailResponse {
+  revision?: number
   task: ClientTaskRecord
   events: TaskEventRecord[]
   comments?: TaskCommentRecord[]
@@ -172,6 +175,9 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   if (!res.ok || parsed.ok === false) {
     if (typeof parsed.error === 'string' && parsed.error.trim()) {
       throw new Error(parsed.error.trim())
+    }
+    if (typeof parsed.reason === 'string' && parsed.reason.trim()) {
+      throw new Error(parsed.reason.trim())
     }
     if (res.status === 404 && parseFailed) {
       throw new Error(
@@ -330,23 +336,25 @@ const realBoardApi = {
       body: JSON.stringify(input),
     })
   },
-  updateTask(taskId: string, patch: Record<string, unknown>): Promise<{ task: TaskRecord }> {
+  updateTask(taskId: string, patch: Record<string, unknown>, textReceipts?: TaskRecord['textReceipts']): Promise<{ task: TaskRecord }> {
     return requestJson('/api/tasks/update', {
       method: 'POST',
-      body: JSON.stringify({ taskId, patch }),
+      body: JSON.stringify({ taskId, patch, textReceipts }),
     })
   },
   async transitionTask(
     taskId: string,
     phase: TaskPhase,
     options: { subPhase?: TaskSubPhase; blockedReason?: string | null; nextAction?: string | null; force?: boolean } = {},
+    displayed?: TaskRecord,
   ): Promise<{ task: TaskRecord }> {
-    const approvalDigest = phase === 'todo' && (!options.subPhase || options.subPhase === 'ready')
-      ? await reviewCommands((await realBoardApi.getTaskDetail(taskId)).task)
-      : undefined
+    // A fresh fetch here would silently approve instructions that never appeared on screen.
+    const reviewing = phase === 'todo' && (!options.subPhase || options.subPhase === 'ready') ? displayed : undefined
+    const planReceipt = displayed?.planReceipt
+    const approvalDigest = reviewing ? await reviewCommands(reviewing) : undefined
     return requestJson('/api/tasks/transition', {
       method: 'POST',
-      body: JSON.stringify({ taskId, phase, ...options, approvalDigest }),
+      body: JSON.stringify({ taskId, phase, ...options, approvalDigest, planReceipt }),
     })
   },
   reorderTasks(phase: TaskPhase, orderedIds: string[]): Promise<{ ok: true }> {
@@ -355,20 +363,22 @@ const realBoardApi = {
       body: JSON.stringify({ phase, orderedIds }),
     })
   },
-  confirmPermission(taskId: string): Promise<{ task: TaskRecord }> {
+  async confirmPermission(task: TaskRecord): Promise<{ task: TaskRecord }> {
+    const taskId = task.id
+    const approvalDigest = await reviewPermission(task)
     return requestJson('/api/tasks/confirm-permission', {
       method: 'POST',
-      body: JSON.stringify({ taskId }),
+      body: JSON.stringify({ taskId, approvalDigest, planReceipt: task.planReceipt }),
     })
   },
-  archiveTask(taskId: string): Promise<{ task: TaskRecord }> {
-    return requestJson('/api/tasks/archive', { method: 'POST', body: JSON.stringify({ taskId }) })
+  archiveTask(taskId: string, planReceipt?: string): Promise<{ task: TaskRecord }> {
+    return requestJson('/api/tasks/archive', { method: 'POST', body: JSON.stringify({ taskId, planReceipt }) })
   },
-  restoreTask(taskId: string): Promise<{ task: TaskRecord }> {
-    return requestJson('/api/tasks/restore', { method: 'POST', body: JSON.stringify({ taskId }) })
+  restoreTask(taskId: string, planReceipt?: string): Promise<{ task: TaskRecord }> {
+    return requestJson('/api/tasks/restore', { method: 'POST', body: JSON.stringify({ taskId, planReceipt }) })
   },
-  deleteTask(taskId: string): Promise<{ ok: true }> {
-    return requestJson('/api/tasks/delete', { method: 'POST', body: JSON.stringify({ taskId }) })
+  deleteTask(taskId: string, planReceipt?: string): Promise<{ ok: true }> {
+    return requestJson('/api/tasks/delete', { method: 'POST', body: JSON.stringify({ taskId, planReceipt }) })
   },
   setMarks(
     taskId: string,
@@ -380,6 +390,7 @@ const realBoardApi = {
     taskIds: string[]
     action: BatchTaskAction
     subPhase?: 'ready' | 'backlog'
+    planReceipts?: Record<string, string | undefined>
     priority?: TaskPriority
     workspaceId?: string | null
     workspacePath?: string | null
@@ -463,10 +474,11 @@ const realBoardApi = {
       handoffTrigger?: HandoffTrigger | null
       sandboxDir?: string | null
     },
+    planReceipt?: string,
   ): Promise<{ task: TaskRecord; dispatchedConversationId?: string }> {
     return requestJson('/api/tasks/subgoal/update', {
       method: 'POST',
-      body: JSON.stringify({ taskId, subgoalId, patch }),
+      body: JSON.stringify({ taskId, subgoalId, patch, planReceipt }),
     })
   },
   startRunScope(taskId: string, request: RunScopeRequest): Promise<{ task: TaskRecord; revision: number }> {
@@ -475,18 +487,18 @@ const realBoardApi = {
   releaseRunScope(taskId: string, scopeId: string): Promise<{ task: TaskRecord; revision: number }> {
     return requestJson('/api/tasks/run-scope/release', { method: 'POST', body: JSON.stringify({ taskId, scopeId }) })
   },
-  planIdea(taskId: string): Promise<{ task: TaskRecord; conversationId: string }> {
-    return requestJson('/api/tasks/plan-idea', { method: 'POST', body: JSON.stringify({ taskId }) })
+  planIdea(taskId: string, planReceipt?: string): Promise<{ task: TaskRecord; conversationId: string }> {
+    return requestJson('/api/tasks/plan-idea', { method: 'POST', body: JSON.stringify({ taskId, planReceipt }) })
   },
-  confirmStepReview(taskId: string, subgoalId: string, pass: boolean, summary?: string): Promise<{ task: TaskRecord }> {
-    return requestJson('/api/tasks/review/confirm', { method: 'POST', body: JSON.stringify({ taskId, subgoalId, pass, summary }) })
+  confirmStepReview(taskId: string, subgoalId: string, pass: boolean, summary?: string, planReceipt?: string): Promise<{ task: TaskRecord }> {
+    return requestJson('/api/tasks/review/confirm', { method: 'POST', body: JSON.stringify({ taskId, subgoalId, pass, summary, planReceipt }) })
   },
-  mergeAcceptedWork(taskId: string, includeChanges: boolean): Promise<{ task: TaskRecord; commit: string; branches: string[] }> {
-    return requestJson('/api/tasks/worktree/merge', { method: 'POST', body: JSON.stringify({ taskId, includeChanges }) })
+  mergeAcceptedWork(taskId: string, includeChanges: boolean, planReceipt?: string): Promise<{ task: TaskRecord; commit: string; branches: string[] }> {
+    return requestJson('/api/tasks/worktree/merge', { method: 'POST', body: JSON.stringify({ taskId, includeChanges, planReceipt }) })
   },
   dispatchPrepConversation(
     taskId: string,
-    input: { prompt: string; subgoalId?: string },
+    input: { prompt: string; subgoalId?: string; planReceipt?: string },
   ): Promise<{ ok: true; task: TaskRecord; conversationId: string }> {
     return requestJson('/api/tasks/prep-dispatch', {
       method: 'POST',
@@ -588,6 +600,7 @@ const realBoardApi = {
   dispatch(
     taskId: string,
     options: {
+      planReceipt?: string
       subgoalId?: string
       mode?: 'auto' | 'new' | 'resume' | 'rework'
       conversationId?: string
@@ -607,6 +620,7 @@ const realBoardApi = {
   dispatchAdversarialReview(
     taskId: string,
     options: {
+      planReceipt?: string
       model?: string
       reasoningEffort?: string
       extraInstruction?: string
@@ -620,7 +634,7 @@ const realBoardApi = {
   settle(
     taskId: string,
     outcome: 'succeeded' | 'failed' | 'cancelled',
-    summaryOrOpts?: string | { summary?: string; targetPhase?: TaskPhase; force?: boolean },
+    summaryOrOpts?: string | { executionId?: string; summary?: string; targetPhase?: TaskPhase; force?: boolean },
   ): Promise<{ task: TaskRecord }> {
     const opts = typeof summaryOrOpts === 'string' ? { summary: summaryOrOpts } : (summaryOrOpts ?? {})
     return requestJson('/api/tasks/settle', {
@@ -628,46 +642,53 @@ const realBoardApi = {
       body: JSON.stringify({ taskId, outcome, ...opts }),
     })
   },
-  setReminder(taskId: string, reminderAt: number | null): Promise<{ task: TaskRecord }> {
+  respondToReminder(task: TaskRecord, action: 'ack' | 'snooze' | 'cancel-snooze'): Promise<{ task: TaskRecord }> {
+    return requestJson('/api/tasks/reminder/respond', {
+      method: 'POST',
+      body: JSON.stringify({ taskId: task.id, receipt: task.reminderReceipt, action }),
+    })
+  },
+  setReminder(taskId: string, reminderAt: number | null, expectedAt?: number): Promise<{ task: TaskRecord }> {
     return requestJson('/api/tasks/reminder', {
       method: 'POST',
-      body: JSON.stringify({ taskId, reminderAt }),
+      body: JSON.stringify({ taskId, reminderAt, expectedAt }),
     })
   },
   setSchedule(
     taskId: string,
     patch: ScheduleMutationPatch | null,
+    scheduleReceipt?: string,
   ): Promise<{ task: TaskRecord }> {
     return requestJson('/api/tasks/schedule', {
       method: 'POST',
-      body: JSON.stringify({ taskId, patch }),
+      body: JSON.stringify({ taskId, patch, scheduleReceipt }),
     })
   },
   completeScheduleCycle(
     taskId: string,
-    options: { force?: boolean; note?: string } = {},
+    options: { force?: boolean; note?: string; scheduleReceipt?: string } = {},
   ): Promise<{ task: TaskRecord }> {
     return requestJson('/api/tasks/schedule/complete-cycle', {
       method: 'POST',
       body: JSON.stringify({ taskId, ...options }),
     })
   },
-  catchUpSchedule(taskId: string, action: 'run' | 'skip'): Promise<{ task: TaskRecord }> {
+  catchUpSchedule(taskId: string, action: 'run' | 'skip', scheduleReceipt?: string): Promise<{ task: TaskRecord }> {
     return requestJson('/api/tasks/schedule/catch-up', {
       method: 'POST',
-      body: JSON.stringify({ taskId, action }),
+      body: JSON.stringify({ taskId, action, scheduleReceipt }),
     })
   },
-  skipScheduleCycle(taskId: string): Promise<{ task: TaskRecord }> {
+  skipScheduleCycle(taskId: string, scheduleReceipt?: string): Promise<{ task: TaskRecord }> {
     return requestJson('/api/tasks/schedule/skip-cycle', {
       method: 'POST',
-      body: JSON.stringify({ taskId }),
+      body: JSON.stringify({ taskId, scheduleReceipt }),
     })
   },
-  runScheduleNow(taskId: string): Promise<{ task: TaskRecord }> {
+  runScheduleNow(taskId: string, scheduleReceipt?: string): Promise<{ task: TaskRecord }> {
     return requestJson('/api/tasks/schedule/run-now', {
       method: 'POST',
-      body: JSON.stringify({ taskId }),
+      body: JSON.stringify({ taskId, scheduleReceipt }),
     })
   },
   async getWorktreeDiff(taskId: string): Promise<WorktreeDiffResponse> {
@@ -683,10 +704,10 @@ const realBoardApi = {
       return { ok: false, message: text || `Diff request failed (${r.status})` }
     }
   },
-  cleanupWorktree(taskId: string): Promise<{ ok: boolean; message?: string; task?: TaskRecord }> {
+  cleanupWorktree(taskId: string, planReceipt?: string): Promise<{ ok: boolean; message?: string; task?: TaskRecord }> {
     return requestJson('/api/tasks/worktree/cleanup', {
       method: 'POST',
-      body: JSON.stringify({ taskId }),
+      body: JSON.stringify({ taskId, planReceipt }),
     })
   },
   async jumpToConversation(

@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import {
-  RESEARCH_ROLES, RESEARCH_TAGS, type ResearchLocale, type ResearchRequest, type ResearchTemplate, type TemplateCatalog,
+  allBranchesAccepted, RESEARCH_ROLES, RESEARCH_TAGS, type ResearchLocale, type ResearchRequest, type ResearchTemplate, type TemplateCatalog,
 } from '../core/research.ts'
-import { builtinTemplates, historyTemplate } from '../core/research-templates.ts'
+import { builtinTemplates, historyTemplate, templateCatalog, type TemplateEntry } from '../core/research-templates.ts'
 import { researchNeedsCheck } from '../core/subgoals.ts'
 import type { TaskRecord } from '../core/types.ts'
 import type { BoardDatabase } from './db.ts'
@@ -58,22 +58,23 @@ const prefix = 'research-template/'
 const key = (templateId: string) => prefix + templateId
 const stale = () => new DomainError('template-changed', 'Refresh the template library. Another window changed this template.')
 
+const presetState = z.object({ state: z.enum(['deleted', 'restored']), revision }).strict()
+
 export function listResearchTemplates(db: BoardDatabase, locale: ResearchLocale): TemplateCatalog {
-  const map = new Map(builtinTemplates(locale).map((t) => [t.id, t]))
-  const deleted: string[] = []
+  const entries = new Map<string, TemplateEntry>()
   for (const row of db.db.prepare("SELECT key, value FROM board_meta WHERE key GLOB 'research-template/*' ORDER BY rowid").all()) {
     const templateId = String(row.key).slice(prefix.length)
     if (row.value === 'deleted') {
-      map.delete(templateId)
-      deleted.push(templateId)
+      entries.set(templateId, { state: 'deleted', revision: 0 })
       continue
     }
     try {
-      const result = schema.safeParse(JSON.parse(String(row.value)))
-      if (result.success && result.data.id === templateId) map.set(templateId, result.data)
+      const data = JSON.parse(String(row.value))
+      const result = (data?.state ? presetState : schema).safeParse(data)
+      if (result.success) entries.set(templateId, result.data)
     } catch { /* A damaged local entry must not hide other templates. */ }
   }
-  return { items: [...map.values()], deleted }
+  return templateCatalog(locale, entries)
 }
 
 export function saveResearchTemplate(db: BoardDatabase, raw: unknown): ResearchTemplate {
@@ -96,21 +97,24 @@ export function changeResearchTemplate(db: BoardDatabase, raw: unknown): void {
   const prior = catalog.items.find((t) => t.id === data.id)
   const builtin = builtinTemplates('en').some((t) => t.id === data.id)
   if (data.restore) {
-    if (!builtin || !catalog.deleted.includes(data.id)) throw stale()
+    if (!builtin || catalog.deletedRevisions?.[data.id] !== data.revision) throw stale()
+  } else if (!prior || prior.revision !== data.revision) throw stale()
+  if (!builtin) {
     db.db.prepare('DELETE FROM board_meta WHERE key=?').run(key(data.id))
-  } else {
-    if (!prior || prior.revision !== data.revision) throw stale()
-    if (builtin) db.db.prepare("INSERT OR REPLACE INTO board_meta(key,value) VALUES(?,'deleted')").run(key(data.id))
-    else db.db.prepare('DELETE FROM board_meta WHERE key=?').run(key(data.id))
+    return
   }
+  // Old unversioned deletions use zero. Skip past earlier edits on restore so
+  // an old editor can never overwrite a newly customized copy at revision one.
+  const next = data.restore && !data.revision ? Math.max(2, db.getRevision() + 1) : data.revision + 1
+  db.db.prepare('INSERT OR REPLACE INTO board_meta(key,value) VALUES(?,?)')
+    .run(key(data.id), JSON.stringify({ state: data.restore ? 'restored' : 'deleted', revision: next }))
 }
 
 export function reuseResearchTask(db: BoardDatabase, taskId: string, locale: ResearchLocale): ResearchTemplate {
   const task = db.getTask(taskId)
   if (!task) throw new DomainError('task-not-found', 'Choose a task to reuse.')
-  const source = task.research?.group && task.researchBranches?.length ? db.getTask(task.researchBranches[0].id) ?? task : task
-  const notes = source === task ? task.userNotes : [task.userNotes, source.userNotes].filter(Boolean).join('\n')
-  return put(db, historyTemplate({ ...source, userNotes: notes }, locale, randomUUID()))
+  const branches = (task.researchBranches ?? []).map(b => db.getTask(b.id)).filter((t): t is TaskRecord => !!t)
+  return put(db, historyTemplate(task, locale, randomUUID(), branches))
 }
 
 /** Keep the native relay's default linear dependencies aligned after inserting an appointment.
@@ -138,8 +142,7 @@ export function checkResearchGroup(task: TaskRecord, force: boolean): void {
   if (!force && researchNeedsCheck(task)) {
     throw new DomainError('stale-inputs', 'Review the changed inputs and rerun the affected steps before accepting.')
   }
-  if (task.research?.group && !force && (!task.researchBranches?.length ||
-      task.researchBranches.some((b) => b.phase !== 'closed' || b.subPhase !== 'done'))) {
+  if (task.research?.group && !force && !allBranchesAccepted(task.researchBranches)) {
     throw new DomainError('required-subgoals-open', 'Review each branch before accepting the main task.')
   }
 }

@@ -32,8 +32,9 @@ import {
   latestReviewState,
   resolveReviewReceipt,
 } from '../../core/review-receipt.ts'
-import { modelLabel } from '../runner-display.ts'
+import { modelLabel, pendingQuestionLabel, reviewModelLabel } from '../runner-display.ts'
 import { hasOpenExecution, isRecurringSchedule, type TaskPermission, type TaskRecord } from '../../core/types.ts'
+import { hasPendingPersonalWork, isPersonalRound, needsRangeRelease } from '../cta.ts'
 import { formatPhaseSubPhaseLabel, tr, type Locale } from '../i18n.ts'
 import {
   firstLinePreview,
@@ -226,9 +227,9 @@ export function FocusView({
     const wsBadge = formatWorkspaceBadge(task, tr(locale, 'unboundBadge'))
     const receipt = resolveReviewReceipt(task)
     const review = latestReviewState(task)
-    const model = modelLabel(task.executions.at(-1), locale === 'zh')
+    const model = reviewModelLabel(review, locale === 'zh') || modelLabel(task.executions.at(-1), locale === 'zh')
     const safeBlocked =
-      task.blockedReason && !isSystemReviewBoilerplate(task.blockedReason) ? task.blockedReason : ''
+      pendingQuestionLabel(task, locale === 'zh') || (task.blockedReason && !isSystemReviewBoilerplate(task.blockedReason) ? task.blockedReason : '')
     const safeNext =
       task.nextAction && !isSystemReviewBoilerplate(task.nextAction) ? task.nextAction : ''
     const subtitle =
@@ -255,7 +256,7 @@ export function FocusView({
     const primaryConv = latestPrimaryConversation(task)
     const preferOpenSession = Boolean(receipt?.hasCodeChanges && primaryConv)
     const staleInputs = researchNeedsCheck(task)
-    const canToggle = !staleInputs && !needsPerm && !openExecution && task.phase !== 'active' && task.phase !== 'needs_you'
+    const canToggle = !hasPendingPersonalWork(task) && !staleInputs && !needsPerm && !openExecution && task.phase !== 'active' && task.phase !== 'needs_you'
     const statusLabel = formatPhaseSubPhaseLabel(task.phase, task.subPhase, locale)
     const tintClass = isElevatedCard ? resolveTaskTintClass(task, needsPerm) : ''
     const isInbox = task.phase === 'needs_you'
@@ -311,7 +312,7 @@ export function FocusView({
                   type="button"
                   className="status-icon-btn"
                   disabled={!canToggle}
-                  aria-label={tr(locale, 'approvePass')}
+                  aria-label={tr(locale, isPersonalRound(task) ? 'completeRound' : 'approvePass')}
                   onClick={(e) => {
                     e.stopPropagation()
                     if (canToggle) onToggleManualComplete(task)
@@ -536,7 +537,7 @@ export function FocusView({
                     </button>
                   </>
                 )}
-                {!staleInputs && !needsPerm && !openExecution && (!review?.current || review.passed) && task.subgoalRollup.requiredRemaining === 0 && (
+                {!staleInputs && !hasPendingPersonalWork(task) && !needsRangeRelease(task) && !needsPerm && !openExecution && !review?.needsInspection && task.subgoalRollup.requiredRemaining === 0 && (
                   isRecurringActiveSchedule(task) ? (
                     <button
                       type="button"
@@ -544,7 +545,7 @@ export function FocusView({
                       onClick={() => (onAcceptScheduleCycle ?? onApproveAndClose)(task.id)}
                     >
                       <CheckCircle2 size={11} />
-                      <span>{tr(locale, 'acceptRound')}</span>
+                      <span>{tr(locale, isPersonalRound(task) ? 'completeRound' : 'acceptRound')}</span>
                     </button>
                   ) : (
                     <button

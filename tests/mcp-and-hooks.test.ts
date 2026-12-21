@@ -107,6 +107,28 @@ describe('compiled MCP server (dist/mcp.mjs) & Hook handler (dist/hook.mjs)', ()
       ])
       expect(modelVisibleNames).not.toContain('confirm_permission')
 
+      const publish = listed.tools.find(t => t.name === 'plan_to_board')!
+      expect(publish.inputSchema.required).toEqual(['subgoals'])
+      const steps = publish.inputSchema.properties?.subgoals
+      expect(steps).toMatchObject({
+        type: 'array', minItems: 1, items: { type: 'object', required: ['title'] },
+        description: expect.stringContaining('expectedRefs'),
+      })
+      expect(steps).not.toHaveProperty('default')
+      // The compact form uses a subset of the full editor's fields with identical validation.
+      expect(Object.keys(publish.inputSchema.properties!)).toEqual([
+        'subgoals', 'taskId', 'title', 'description', 'nextAction', 'prompt', 'workspaceId', 'workspacePath', 'replace',
+      ])
+      const stepShape = (name: string) => {
+        const spec = listed.tools.find(t => t.name === name)?.inputSchema.properties?.subgoals
+        return JSON.parse(JSON.stringify(spec, (k, v) => k === 'description' ? undefined : v)).items
+      }
+      const compact = stepShape('plan_to_board')
+      expect(Object.keys(compact.properties).sort()).toEqual([
+        'assignee', 'dependencies', 'detail', 'expectedRefs', 'gateMode', 'id', 'required', 'title', 'verifyCmd',
+      ])
+      expect(stepShape('board_plan_breakdown')).toMatchObject(compact)
+
       const appOnlyNames = listed.tools
         .filter((t) => {
           const vis = (t._meta as { ui?: { visibility?: string[] } } | undefined)?.ui?.visibility
@@ -115,6 +137,7 @@ describe('compiled MCP server (dist/mcp.mjs) & Hook handler (dist/hook.mjs)', ()
         .map((t) => t.name)
         .sort()
       expect(appOnlyNames).toEqual([
+        'board_app_accept_round',
         'board_app_approve_and_dispatch',
         'board_app_approve_draft',
         'board_app_confirm_permission',
@@ -195,10 +218,14 @@ describe('compiled MCP server (dist/mcp.mjs) & Hook handler (dist/hook.mjs)', ()
       })
       expect(blockedTransition.isError).toBe(true)
 
-      await client.callTool({
+      const review = await client.callTool({ name: 'board_card', arguments: { taskId } })
+      const receipt = (review.structuredContent as { task: { planReceipt: string } }).task.planReceipt
+      expect(receipt).toMatch(/^[0-9a-f]{64}$/)
+      const approval = await client.callTool({
         name: 'board_app_approve_draft',
-        arguments: { taskId },
+        arguments: { taskId, planReceipt: receipt },
       })
+      expect(approval.isError).not.toBe(true)
 
       await client.callTool({
         name: 'board_transition',
@@ -283,7 +310,7 @@ describe('compiled MCP server (dist/mcp.mjs) & Hook handler (dist/hook.mjs)', ()
       })
       expect(JSON.parse((commented.content as Array<{ text: string }>)[0].text).totalComments).toBe(1)
 
-      // Update existing task via plan_to_board and verify board_card summary mode (without taskId)
+      // Older callers can still patch an existing draft without resending or duplicating its steps.
       const replanned = await client.callTool({
         name: 'plan_to_board',
         arguments: {
@@ -296,6 +323,9 @@ describe('compiled MCP server (dist/mcp.mjs) & Hook handler (dist/hook.mjs)', ()
       const replanJson = JSON.parse((replanned.content as Array<{ text: string }>)[0].text)
       expect(replanJson.ok).toBe(true)
       expect(replanJson.task.priority).toBe('high')
+      expect(replanJson.subgoals.map((s: { id: string }) => s.id)).toEqual(
+        planJson.subgoals.map((s: { id: string }) => s.id),
+      )
 
       // Elevated unconfirmed task MUST be skipped by next_ready_task even if priority='urgent'
       await client.callTool({
@@ -317,9 +347,9 @@ describe('compiled MCP server (dist/mcp.mjs) & Hook handler (dist/hook.mjs)', ()
 
       const preApproval = await client.callTool({ name: 'next_ready_task', arguments: { workspaceId: 'ws-sample' } })
       expect(JSON.parse((preApproval.content as Array<{ text: string }>)[0].text).task).toBeNull()
-      const approvalDigest = (cardRes.structuredContent as { task: { approvalDigest: string } }).task.approvalDigest
+      const { approvalDigest, planReceipt } = (cardRes.structuredContent as { task: { approvalDigest: string; planReceipt: string } }).task
       expect(approvalDigest).toMatch(/^[0-9a-f]{64}$/)
-      const approved = await client.callTool({ name: 'board_app_approve_draft', arguments: { taskId: plannedId, approvalDigest } })
+      const approved = await client.callTool({ name: 'board_app_approve_draft', arguments: { taskId: plannedId, approvalDigest, planReceipt } })
       expect(approved.isError).not.toBe(true)
       const nextRes = await client.callTool({
         name: 'next_ready_task',

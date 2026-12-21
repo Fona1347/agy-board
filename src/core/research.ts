@@ -111,6 +111,8 @@ export interface StepEvidence {
 }
 
 export interface ResearchBranch {
+  /** Opaque identity of the checkout, approval cycle and linked references. */
+  evidenceKey?: string
   stale?: boolean
   id: string
   title: string
@@ -120,9 +122,14 @@ export interface ResearchBranch {
   refs: Array<{ target: string; label?: string }>
 }
 
+export function allBranchesAccepted(branches?: Array<{ phase?: string; subPhase?: string }>): boolean {
+  return Boolean(branches?.length && branches.every(b => b.phase === 'closed' && b.subPhase === 'done'))
+}
+
 export interface TemplateCatalog {
   items: ResearchTemplate[]
   deleted: string[]
+  deletedRevisions?: Record<string, number>
 }
 
 /** A bounded handoff, with paths treated as references rather than file contents. */

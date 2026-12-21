@@ -1,5 +1,5 @@
 import type { TaskRecord, SubgoalRecord } from './types.ts'
-import type { ResearchLocale, ResearchRole, ResearchStage, ResearchTag, ResearchTemplate } from './research.ts'
+import type { ResearchLocale, ResearchRole, ResearchStage, ResearchTag, ResearchTemplate, TemplateCatalog } from './research.ts'
 
 export const TAG_NAMES: Record<ResearchTag, [string, string]> = {
   experiment: ['实验', 'Experiment'], simulation: ['仿真', 'Simulation'], computation: ['计算', 'Computation'],
@@ -93,6 +93,28 @@ export function builtinTemplates(locale: ResearchLocale): ResearchTemplate[] {
   ]
 }
 
+/** Restoring a preset changes its version, while the localized definition
+ * continues to come from the built-in library. */
+export type TemplateEntry = ResearchTemplate | { state: 'deleted' | 'restored'; revision: number }
+
+export function templateCatalog(locale: ResearchLocale, entries: ReadonlyMap<string, TemplateEntry>): TemplateCatalog {
+  const items = new Map(builtinTemplates(locale).map(t => [t.id, t]))
+  const deleted: string[] = []
+  const revisions: Record<string, number> = {}
+  for (const [id, item] of entries) {
+    if ('state' in item) {
+      const preset = items.get(id)
+      if (!preset) continue
+      if (item.state === 'deleted') {
+        items.delete(id)
+        deleted.push(id)
+        revisions[id] = item.revision
+      } else items.set(id, { ...preset, revision: item.revision })
+    } else if (item.id === id) items.set(id, item)
+  }
+  return { items: [...items.values()], deleted, ...(deleted.length ? { deletedRevisions: revisions } : {}) }
+}
+
 function inferRole(step: SubgoalRecord): ResearchRole {
   if (step.assignee === 'human' || step.gateMode === 'manual') return 'appointment'
   if (step.research) return step.research.role
@@ -117,16 +139,18 @@ const checks: Array<[RegExp, string, string]> = [
 ]
 
 /** Build a fresh definition from structural roles and controlled vocabulary only. */
-export function historyTemplate(task: TaskRecord, locale: ResearchLocale, id: string): ResearchTemplate {
+export function historyTemplate(task: TaskRecord, locale: ResearchLocale, id: string, branches: TaskRecord[] = []): ResearchTemplate {
   const zh = locale === 'zh'
-  const notes = task.userNotes?.trim() ?? ''
+  // One reusable workflow, with checks learned from the main card and every branch.
+  const source = branches[0] ?? task
+  const notes = [task, ...branches].map(t => t.userNotes?.trim()).filter(Boolean).join('\n')
   const guards = checks.filter(([test]) => test.test(notes)).map((entry) => entry[zh ? 1 : 2])
   if (notes && !guards.length) guards.push(zh ? '交付前逐项核对 {{constraints}} 并标明未解决的问题。'
     : 'Check {{constraints}} before handoff and list unresolved issues.')
-  const stages = task.subgoals.slice(0, 32).map((step) => defaultStage(inferRole(step), locale))
+  const stages = source.subgoals.slice(0, 32).map((step) => defaultStage(inferRole(step), locale))
   if (!stages.length) stages.push(defaultStage('custom', locale))
   return {
     id, revision: 0, name: zh ? '复用计划 · {{claim}}' : 'Reusable plan · {{claim}}',
-    tags: task.research?.tags.slice() ?? ['mixed'], stages, guards,
+    tags: source.research?.tags.slice() ?? ['mixed'], stages, guards,
   }
 }

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { samplePath } from './fixture-paths.ts'
 import '@testing-library/jest-dom/vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { App } from '../src/client/App.tsx'
 import type { BoardSnapshot, TaskRecord } from '../src/core/types.ts'
@@ -127,6 +127,90 @@ function makeDomainTask(id: string, title: string): TaskRecord {
 }
 
 describe('MCP App interactive card UI (card-ui.ts)', () => {
+  it.each(['approve-draft', 'approve-and-dispatch'])('ties %s to both the plan and the access shown', async action => {
+    const root = document.body.appendChild(document.createElement('div'))
+    const callTool = vi.fn(async () => ({ structuredContent: { ok: true, task: makeCardTask({ subPhase: 'ready' }) } }))
+    const controller = createCardAppController({ root, callTool, locale: 'en' })
+    const task = makeCardTask({ permission: 'workspace-write', planReceipt: 'plan-A', approvalDigest: 'grant-A' })
+    const show = (updated: CardTask) => controller.handleToolResult({ structuredContent: { ok: true, task: updated } })
+    const approve = () => root.querySelector('[data-action="' + action + '"]') as HTMLButtonElement
+    const check = () => root.querySelector('[data-role="review-access"]') as HTMLInputElement
+    show(task)
+    expect(approve().disabled).toBe(true)
+    fireEvent.click(check())
+    expect(approve().disabled).toBe(false)
+    show({ ...task, prompt: 'An entirely different report', planReceipt: 'plan-B' })
+    expect(check().checked).toBe(false)
+    expect(approve().disabled).toBe(true)
+    fireEvent.click(check())
+    fireEvent.click(approve())
+    await waitFor(() => expect(callTool).toHaveBeenCalledWith(
+      action === 'approve-draft' ? 'board_app_approve_draft' : 'board_app_approve_and_dispatch',
+      expect.objectContaining({ taskId: task.id, planReceipt: 'plan-B', approvalDigest: 'grant-A' }),
+    ))
+    root.remove()
+  })
+
+  it.each(['title', 'userNotes'] as const)('retains a rejected %s edit until explicit reconciliation', async field => {
+    const root = document.createElement('div')
+    const notes = field === 'userNotes'
+    const before = makeCardTask({ textReceipts: { [field]: 'old' } })
+    const after = { ...before, [field]: 'Peer', textReceipts: { [field]: 'new' } }
+    const callTool = vi.fn(async (name: string, args: Record<string, unknown>): Promise<ToolResultLike> => {
+      if (name === 'board_get') return { structuredContent: { task: after } }
+      const key = notes ? args.noteReceipt : (args.textReceipts as Record<string, string>).title
+      if (key === 'old') return { isError: true, content: [{ type: 'text', text: 'text-changed' }] }
+      return { structuredContent: { task: { ...after, [field]: args[field] } } }
+    })
+    const controller = createCardAppController({ root, callTool, locale: 'en' })
+    const action = (name: string) => root.querySelector('[data-action="' + name + '"]')!
+    const save = () => action(notes ? 'save-user-notes' : 'save-edit')
+    const editor = () => root.querySelector('[name="' + field + '"]')!
+    controller.handlePayload({ task: before })
+    fireEvent.click(action(notes ? 'edit-user-notes' : 'toggle-edit'))
+    fireEvent.input(editor(), { target: { value: 'Local' } })
+    fireEvent.click(save())
+    await waitFor(() => expect(action('keep-local')).toBeEnabled())
+    expect(root.querySelector('[role="alert"]')).toHaveTextContent('Peer')
+    expect(editor()).toHaveValue('Local')
+    expect(save()).toBeDisabled()
+    fireEvent.click(action('keep-local'))
+    expect(callTool).toHaveBeenCalledTimes(2)
+    fireEvent.click(save())
+    await waitFor(() => expect(controller.getState().task?.[field]).toBe('Local'))
+    expect(callTool).toHaveBeenLastCalledWith(notes ? 'board_app_save_user_notes' : 'board_update',
+      notes ? { taskId: before.id, userNotes: 'Local', noteReceipt: 'new' }
+        : { taskId: before.id, title: 'Local', textReceipts: { title: 'new' } })
+  })
+
+  it('merges untouched fields without sending them back, and rechecks a newer conflicting edit', async () => {
+    const root = document.createElement('div')
+    const task = makeCardTask({ textReceipts: { title: 'a', description: 'd1' } })
+    const callTool = vi.fn(async () => ({ structuredContent: { task } }))
+    const controller = createCardAppController({ root, callTool, locale: 'en' })
+    const show = (title: string) => controller.handlePayload({ task: {
+      ...task, title, prompt: 'Peer plan', textReceipts: { title, description: 'd1' },
+    } })
+    const action = (name: string) => root.querySelector('[data-action="' + name + '"]')!
+    controller.handlePayload({ task })
+    fireEvent.click(action('toggle-edit'))
+    fireEvent.input(root.querySelector('[name="title"]')!, { target: { value: 'Local' } })
+    fireEvent.input(root.querySelector('[name="description"]')!, { target: { value: 'My brief' } })
+    show('Other')
+    expect(root.querySelector('[name="prompt"]')).toHaveValue('Peer plan')
+    expect(action('save-edit')).toBeDisabled()
+    fireEvent.click(action('keep-local'))
+    show('Newer')
+    expect(action('save-edit')).toBeDisabled()
+    expect(callTool).not.toHaveBeenCalled()
+    fireEvent.click(action('use-latest'))
+    expect(root.querySelector('[name="title"]')).toHaveValue('Newer')
+    fireEvent.click(action('save-edit'))
+    await waitFor(() => expect(callTool).toHaveBeenCalledWith('board_update', {
+      taskId: task.id, description: 'My brief', textReceipts: { description: 'd1' },
+    }))
+  })
+
   it('supports direct visibility:app draft approval/run, inline userNotes save, custom priority popover (no native select), and anti-misfire subgoal inspector', async () => {
     const root = document.createElement('div')
     document.body.appendChild(root)
@@ -249,7 +333,7 @@ describe('MCP App interactive card UI (card-ui.ts)', () => {
     expect(calls.some((c) => c.name === 'board_transition')).toBe(false)
 
     // Re-seed as draft to test approve-and-dispatch single click
-    current = makeCardTask()
+    current = makeCardTask({ planReceipt: 'shown-version' })
     controller.handleToolResult({ structuredContent: { ok: true, task: current } })
     fireEvent.click(root.querySelector('[data-action="approve-and-dispatch"]')!)
     await waitFor(() => {
@@ -287,7 +371,7 @@ describe('MCP App interactive card UI (card-ui.ts)', () => {
     fireEvent.click(sgCheckbox)
     await waitFor(() => {
       expect(
-        calls.some((c) => c.name === 'board_subgoal_update' && c.args.subgoalId === 'sg-1' && c.args.status === 'done'),
+        calls.some((c) => c.name === 'board_subgoal_update' && c.args.subgoalId === 'sg-1' && c.args.status === 'done' && c.args.planReceipt === 'shown-version'),
       ).toBe(true)
     })
 
@@ -302,6 +386,96 @@ describe('MCP App interactive card UI (card-ui.ts)', () => {
     })
 
     root.remove()
+  })
+
+  it.each(['draft', 'ready', 'permission_pending'] as const)('does not approve or launch %s from either editor', async subPhase => {
+    const task = makeCardTask({ subPhase, phase: subPhase === 'permission_pending' ? 'needs_you' : 'todo',
+      permission: 'workspace-write', approvalDigest: 'grant', planReceipt: 'current' })
+    const root = document.createElement('div')
+    document.body.appendChild(root)
+    try {
+      const callTool = vi.fn(async () => ({ structuredContent: { task } }))
+      const controller = createCardAppController({ root, callTool, locale: 'en' })
+      controller.handleToolResult({ structuredContent: { ok: true, task } })
+      const find = (name: string) => root.querySelector<HTMLButtonElement>(`[data-action="${name}"]`)!
+      const buttons = () => subPhase === 'draft' ? [find('approve-draft'), find('approve-and-dispatch')]
+        : subPhase === 'ready' ? [find('dispatch')] : Array.from(root.querySelectorAll('[data-action=confirm-permission]'))
+      if (subPhase === 'draft') fireEvent.click(root.querySelector('[data-role=review-access]')!)
+      expect(buttons()).toHaveLength(subPhase === 'ready' ? 1 : 2)
+      buttons().forEach(b => expect(b).toBeEnabled())
+      fireEvent.click(find('toggle-edit'))
+      buttons().forEach(b => expect(b).toBeDisabled())
+      expect(find('edit-user-notes')).toBeDisabled()
+      fireEvent.click(find('toggle-edit'))
+      fireEvent.click(find('edit-user-notes'))
+      expect(find('toggle-edit')).toBeDisabled()
+      buttons().forEach(b => expect(b).toBeDisabled())
+      expect(callTool).not.toHaveBeenCalled()
+    } finally { root.remove() }
+  })
+
+  it('keeps pending gate and step text out of approvals, even after a failed write or refresh', async () => {
+    const root = document.body.appendChild(document.createElement('div'))
+    try {
+      const callTool = vi.fn(async () => ({ isError: true, content: [{ type: 'text' as const, text: 'Save rejected' }] }))
+      const controller = createCardAppController({ root, callTool, locale: 'en' })
+      const task = makeCardTask({ planReceipt: 'current' })
+      const show = (updated: CardTask) => controller.handleToolResult({ structuredContent: { ok: true, task: updated } })
+      show(task)
+      const approve = () => root.querySelector('[data-action=approve-draft]')!
+      fireEvent.click(root.querySelector('[data-role=subgoal-body]')!)
+      const check = () => root.querySelector('[data-role=card-step-inspector] textarea')!
+      expect(approve()).toBeEnabled()
+      fireEvent.input(check(), { target: { value: 'node --version' } })
+      expect(approve()).toBeDisabled()
+      fireEvent.click(within(root).getByText('Save check'))
+      await waitFor(() => expect(root).toHaveTextContent('Save rejected'))
+      expect(check()).toHaveValue('node --version')
+      expect(approve()).toBeDisabled()
+      fireEvent.click(root.querySelector('[data-action=cancel-check]')!)
+      expect(check()).toHaveValue('')
+      expect(approve()).toBeEnabled()
+      fireEvent.click(root.querySelector('[data-role=card-step-inspector] [aria-pressed=false]')!)
+      expect(approve()).toBeDisabled()
+      fireEvent.click(root.querySelector('[data-action=cancel-check]')!)
+      const add = () => root.querySelector('.sg-add-row input')!
+      fireEvent.input(add(), { target: { value: 'Check units' } })
+      expect(approve()).toBeDisabled()
+      show({ ...task, priority: 'low' })
+      expect(add()).toHaveValue('Check units')
+      expect(approve()).toBeDisabled()
+      show({ ...task, id: 'different-task' })
+      expect(add()).toHaveValue('')
+      expect(approve()).toBeEnabled()
+    } finally { root.remove() }
+  })
+
+  it('offers a link back to an unanswered question without redispatching a running branch', async () => {
+    const task = makeCardTask({ phase: 'needs_you', subPhase: 'needs_input',
+      executions: [{ pendingQuestions: ['first'] }, { startedAt: 10 }] })
+    const root = document.createElement('div')
+    const callTool = vi.fn(async () => ({ structuredContent: { task } }))
+    const controller = createCardAppController({ root, callTool, locale: 'en' })
+    controller.handleToolResult({ structuredContent: { ok: true, task } })
+    expect(root.querySelector('[data-action="dispatch"]')).toBeNull()
+    fireEvent.click(root.querySelector('[data-action="answer-question"]')!)
+    await waitFor(() => expect(callTool).toHaveBeenCalledWith('board_card', { taskId: task.id, focusInBoard: true }))
+  })
+
+  it('shows a pending handoff, not a failed or passed step, while the reviewer finishes', () => {
+    const task = makeCardTask({
+      phase: 'active', subPhase: 'verifying', subgoals: [{
+        id: 'check', title: 'Verify output', status: 'verifying', gateMode: 'review',
+        lastGateReceipt: { reviewState: 'awaiting_stop', passed: false, checkedAt: 1, attempt: 1, summary: 'Checked' },
+      }],
+    })
+    for (const locale of ['en', 'zh'] as const) {
+      const root = document.createElement('div')
+      const controller = createCardAppController({ root, callTool: vi.fn(), locale })
+      controller.handleToolResult({ structuredContent: { ok: true, task } })
+      expect(root.textContent).toContain(locale === 'en' ? 'Finishing review' : '等待复核结束')
+      expect(root.querySelector('[data-action="approve-close"], [data-action="dispatch"]')).toBeNull()
+    }
   })
 
   it('sends changed inputs to the board for inspection instead of offering acceptance or dispatch', () => {
@@ -320,12 +494,71 @@ describe('MCP App interactive card UI (card-ui.ts)', () => {
     }
   })
 
+  it('takes incomplete groups to the board and withholds main acceptance after a changed branch', async () => {
+    const root = document.createElement('div')
+    const task = makeCardTask({ taskKind: 'human', phase: 'needs_you', subPhase: 'human_turn',
+      researchBranches: [{ phase: 'todo', subPhase: 'ready' }], planRevision: 2 })
+    const callTool = vi.fn(async () => ({ structuredContent: { task } }))
+    const controller = createCardAppController({ root, callTool, locale: 'en' })
+    controller.handleToolResult({ structuredContent: { ok: true, task } })
+    expect(root.querySelector('[data-action="complete-human"]')).toBeNull()
+    fireEvent.click(root.querySelector('[data-action="inspect-branches"]')!)
+    await waitFor(() => expect(callTool).toHaveBeenCalledWith('board_card', { taskId: task.id, focusInBoard: true }))
+    const done = { ...task, researchBranches: [{ phase: 'closed', subPhase: 'done' }] }
+    controller.handleToolResult({ structuredContent: { ok: true, task: done } })
+    expect(root.querySelector('[data-action="complete-human"]')).not.toBeNull()
+    controller.handleToolResult({ structuredContent: { ok: true, task: { ...done, conversations: [{
+      role: 'reviewer', conversationId: 'peer', review: { requestedModel: 'default', verdict: 'PASS', stale: true, planRevision: 2 },
+    }] } } })
+    expect(root.querySelector('[data-action="complete-human"]')).toBeNull()
+    expect(root.textContent).toContain('Inspect review')
+  })
+
+  it.each(['human', 'agent', 'relay'] as const)('accepts only this %s round with both displayed versions', async taskKind => {
+    const task = makeCardTask({ taskKind, phase: 'needs_you', subPhase: taskKind === 'human' ? 'reminder_due' : 'review',
+      subgoals: [], subgoalRollup: undefined, planReceipt: 'plan', scheduleReceipt: 'rule',
+      schedule: { mode: 'cron', cron: '0 8 * * *', enabled: true, action: taskKind === 'human' ? 'remind' : 'dispatch', runCount: 1 } })
+    const root = document.createElement('div')
+    const callTool = vi.fn(async () => ({ structuredContent: { task: { ...task, phase: 'todo', subPhase: 'ready' } } }))
+    const controller = createCardAppController({ root, callTool, locale: 'en' })
+    controller.handleToolResult({ structuredContent: { ok: true, task } })
+    const button = root.querySelector('[data-action="accept-round"]')!
+    expect(button).toHaveTextContent(taskKind === 'human' ? 'Complete round' : 'Accept Round')
+    expect(root.querySelector('[data-action="complete-human"],[data-action="approve-close"]')).toBeNull()
+    fireEvent.click(button)
+    await waitFor(() => expect(callTool).toHaveBeenCalledWith('board_app_accept_round', {
+      taskId: task.id, planReceipt: 'plan', scheduleReceipt: 'rule',
+    }))
+    expect(callTool).toHaveBeenCalledTimes(1)
+  })
+
+  it('routes an incomplete, scoped, running or outdated round to the board', async () => {
+    const task = makeCardTask({ taskKind: 'human', phase: 'todo', subPhase: 'ready', subgoals: [],
+      subgoalRollup: undefined, planReceipt: 'plan', scheduleReceipt: 'rule',
+      schedule: { mode: 'cron', cron: '0 8 * * *', enabled: true, action: 'remind', runCount: 1 } })
+    const root = document.createElement('div')
+    const callTool = vi.fn(async () => ({ structuredContent: { task } }))
+    const controller = createCardAppController({ root, callTool, locale: 'en' })
+    for (const patch of [
+      { planReceipt: undefined }, { scheduleReceipt: undefined }, { executions: [{ startedAt: 1 }] },
+      { runScope: { subgoalIds: ['read'], endSubgoalId: 'read', finishedAt: 1 } },
+      { subgoals: [{ id: 'read', title: 'Read', status: 'open', required: true, assignee: 'human' }] },
+    ]) {
+      controller.handleToolResult({ structuredContent: { ok: true, task: { ...task, ...patch } } })
+      if (patch.runScope) expect(root.textContent).toContain('Inspect selection')
+      else expect(root.querySelector('[data-action="inspect-round"]')).toHaveTextContent('Check round')
+      expect(root.querySelector('[data-action="complete-human"],[data-action="accept-round"]')).toBeNull()
+    }
+    fireEvent.click(root.querySelector('[data-action="inspect-round"]')!)
+    await waitFor(() => expect(callTool).toHaveBeenCalledWith('board_card', { taskId: task.id, focusInBoard: true }))
+  })
+
   it('hides Dispatch & Contract for taskKind=human and shows complete-human CTA', async () => {
     const root = document.createElement('div')
     document.body.appendChild(root)
 
     const humanTask = makeCardTask({
-      id: 'task-human-1',
+      id: 'task-human-1', planReceipt: 'personal-plan',
       title: 'Book Beamtime Slot',
       phase: 'todo',
       subPhase: 'ready',
@@ -374,7 +607,7 @@ describe('MCP App interactive card UI (card-ui.ts)', () => {
     fireEvent.click(root.querySelector('[data-action="complete-human"]')!)
     await waitFor(() => {
       expect(callTool).toHaveBeenCalledWith('board_transition', {
-        taskId: 'task-human-1',
+        taskId: 'task-human-1', planReceipt: 'personal-plan',
         phase: 'closed',
         subPhase: 'done',
       })
@@ -387,7 +620,7 @@ describe('MCP App interactive card UI (card-ui.ts)', () => {
     document.body.appendChild(root)
 
     const readyTask = makeCardTask({
-      id: 'task-ready-1',
+      id: 'task-ready-1', planReceipt: 'ready-plan',
       title: 'Ready To Dispatch',
       phase: 'todo',
       subPhase: 'ready',
@@ -428,7 +661,7 @@ describe('MCP App interactive card UI (card-ui.ts)', () => {
     fireEvent.click(dispatchBtn)
 
     await waitFor(() => {
-      expect(callTool).toHaveBeenCalledWith('board_dispatch', { taskId: 'task-ready-1', mode: 'auto' })
+      expect(callTool).toHaveBeenCalledWith('board_dispatch', { taskId: 'task-ready-1', mode: 'auto', planReceipt: 'ready-plan' })
     })
     expect(root.querySelector('[data-testid="card-feedback"]')?.textContent).toContain('conv-abc')
 

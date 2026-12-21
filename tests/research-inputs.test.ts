@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { open } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { linkSync, readFileSync, renameSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -6,6 +7,11 @@ import { BoardDatabase, BoardScheduler, BoardService } from '../src/host/index.t
 import { hasStaleInputs, rerunSelection, type TaskRecord } from '../src/core/index.ts'
 import { createRunnerFixture } from './runner-fixture.ts'
 import { request } from './research-fixture.ts'
+
+vi.mock('node:fs/promises', async (original) => {
+  const fs = await original<typeof import('node:fs/promises')>()
+  return { ...fs, open: vi.fn(fs.open) }
+})
 
 describe('Research input fingerprints on native tasks', () => {
   let fx: ReturnType<typeof createRunnerFixture>
@@ -77,6 +83,44 @@ describe('Research input fingerprints on native tasks', () => {
     expect(fx.get(task.id).subgoals.some(hasStaleInputs)).toBe(false)
   })
 
+  it('avoids repeated large-file reads only on scheduler scans, with periodic rechecks and a fresh dispatch check', async () => {
+    const sample = '2,'.repeat(192 * 1024)
+    write(raw, sample)
+    const task = await run(start(2), 1)
+    const reads = () => vi.mocked(open).mock.calls.filter(([file]) => String(file) === raw).length
+    const now = Date.now()
+    // Measure only passive monitoring. Do not consume the auto handoff inside the scheduler.
+    fx.service.setUserMarks(task.id, { snoozeUntil: now + 600_000 })
+    const before = reads()
+    await fx.service.runSchedulerTick(now)
+    expect(reads()).toBe(before + 1)
+    await fx.service.runSchedulerTick(now + 15_000)
+    expect(reads()).toBe(before + 1)
+    await fx.service.runSchedulerTick(now + 300_001)
+    expect(reads()).toBe(before + 2)
+    fx.service.setUserMarks(task.id, { snoozeUntil: null })
+    expect(await fx.service.drainBatons(task.id)).toHaveLength(1)
+    expect(reads()).toBeGreaterThan(before + 2)
+  })
+
+  it('detects changes in the middle of a warm large file with the original size and timestamp', async () => {
+    const segment = '2,'.repeat(96 * 1024)
+    write(raw, segment + '1' + segment)
+    const task = await run(start(1))
+    fx.service.transitionPhase(task.id, 'closed', { subPhase: 'done' })
+    await fx.service.runSchedulerTick()
+    const before = statSync(raw)
+    write(raw, segment + '9' + segment)
+    expect(statSync(raw)).toMatchObject({ size: before.size, mtimeMs: before.mtimeMs })
+    await fx.service.runSchedulerTick()
+    expect(fx.get(task.id).subgoals[0].staleInputs).toEqual([{ path: 'trial.csv', reason: 'changed' }])
+    write(raw, segment + '1' + segment)
+    await fx.service.runSchedulerTick()
+    expect(fx.get(task.id).subgoals.some(hasStaleInputs)).toBe(false)
+    expect(fx.get(task.id).phase).toBe('closed')
+    expect(fx.launches).toHaveLength(1)
+  })
+
   it('tracks timestamp changes in raw inputs, keeps a closed branch closed and alerts once across windows', async () => {
     const task = await run(start(2, true))
     fx.service.transitionPhase(task.id, 'closed', { subPhase: 'done' })
@@ -139,6 +183,20 @@ describe('Research input fingerprints on native tasks', () => {
     expect(fx.launches).toHaveLength(1)
   })
 
+  it('stops the active worker if a completed prerequisite becomes stale, including at the hard limit', async () => {
+    for (const reason of ['NO_TOOL_CALL', 'MAX_INVOCATIONS']) {
+      const task = await run(start(2), 1)
+      const [worker] = await fx.service.drainBatons()
+      write(raw, data + reason + '\n')
+      await fx.service.runSchedulerTick()
+      expect(fx.stop(worker, { terminationReason: reason })).toEqual({ decision: 'allow' })
+      expect(fx.get(task.id)).toMatchObject({ phase: 'needs_you', subPhase: 'blocked' })
+      expect(fx.get(task.id).executions.at(-1)?.result).toBe('failed')
+      expect(await fx.service.drainBatons()).toEqual([])
+      write(raw, data)
+    }
+  })
+
   it('checks the dependency chain, missing inputs and selected outputs before reopening a closed task', async () => {
     const task = await run(start(3))
     fx.service.transitionPhase(task.id, 'closed', { subPhase: 'done' })
@@ -157,7 +215,7 @@ describe('Research input fingerprints on native tasks', () => {
     })).rejects.toThrow(/scope-changed/)
     const current = fx.get(task.id)
     const selected = await fx.service.startRunScope(task.id, {
-      ...first, expectedRerun: rerunSelection([current.subgoals[0]]),
+      ...first, expectedRerun: rerunSelection([current.subgoals[0]]), planReceipt: current.planReceipt,
     })
     expect(selected.subgoals.map(hasStaleInputs)).toEqual([false, true, true])
     expect(selected.executions.at(-1)!.subgoalId).toBe('s1')

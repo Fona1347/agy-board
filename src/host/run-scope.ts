@@ -4,7 +4,8 @@ import {
   type RunScope, type RunScopeRequest, type TaskRecord,
 } from '../core/index.ts'
 import { DomainError } from './domain-error.ts'
-import { checkDisplayedApproval, type SubgoalGateVerifier } from './subgoal-gate-verifier.ts'
+import { checkDisplayedApproval, checkDisplayedPlan } from './displayed-plan.ts'
+import type { SubgoalGateVerifier } from './subgoal-gate-verifier.ts'
 
 export function assertScopeIdle(verifier: SubgoalGateVerifier, task: TaskRecord): void {
   if (hasOpenExecution(task) || task.subgoals.some((s) => s.status === 'verifying') ||
@@ -67,6 +68,7 @@ export function createRunScope(task: TaskRecord, request: RunScopeRequest, now: 
       throw new DomainError('gate-blocked', 'Reopen the failed step before running this range.')
     }
   }
+  if (request.planReceipt !== undefined) checkDisplayedPlan(task, request.planReceipt)
   return { id: randomUUID(), startSubgoalId, endSubgoalId, subgoalIds, startedAt: now }
 }
 

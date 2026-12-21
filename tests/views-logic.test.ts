@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { createDemoSandboxSnapshot } from '../src/client/demoSandbox.ts'
 import type { TaskRecord } from '../src/core/types.ts'
 import { formatCreatedStamp, latestPrimaryConversation, sortTasksByDeadline } from '../src/client/utils.ts'
 import {
@@ -50,6 +51,24 @@ function mkTask(overrides: Partial<TaskRecord> & { id: string; title: string }):
     ...overrides,
   }
 }
+
+describe('Demo local-day boundaries', () => {
+  it.each([[0, 0], [0, 44], [12, 30], [23, 59]])('keeps both today samples on the same day at %i:%i', (hour, minute) => {
+    const now = new Date(2026, 1, 15, hour, minute).getTime()
+    for (const locale of ['en', 'zh'] as const) {
+      const { tasks } = createDemoSandboxSnapshot(now, locale)
+      const { todayClosed, todayTodos } = partitionFocusTasks(tasks, now)
+      const closed = todayClosed.find(t => t.id === 'demo-closed-today')!
+      const todo = todayTodos.find(t => t.id === 'demo-todo-today')!
+      expect(closed.completedAt).toBeGreaterThanOrEqual(startOfLocalDay(now))
+      expect(closed.completedAt).toBeLessThanOrEqual(now)
+      expect(closed.executions[0].endedAt).toBe(closed.completedAt)
+      expect(closed.subgoals.every(step => step.closedAt! <= closed.completedAt!)).toBe(true)
+      expect(todo.dueAt).toBeGreaterThanOrEqual(now)
+      expect(todo.dueAt).toBeLessThanOrEqual(endOfLocalDay(now))
+    }
+  })
+})
 
 describe('Three-view pure filtering, grouping & sorting logic', () => {
   it('enforces Focus horizon admission (48h DDL, urgent, pinnedAt, today schedule, auto-unsnooze expiry, and Quiet Pool)', () => {

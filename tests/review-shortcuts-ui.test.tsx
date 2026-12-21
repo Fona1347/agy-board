@@ -61,6 +61,7 @@ function buildShortcutSnapshot(): BoardSnapshot {
     tasks: [
       {
         id: 't-draft',
+        planReceipt: 'initial-draft',
         title: 'AI Draft Shortcut Task',
         description: 'Review me with shortcuts',
         prompt: 'Implement review shortcuts',
@@ -229,6 +230,308 @@ describe('Review shortcuts (A/F/S/D), input guards, quick Worktree Diff, and pag
     }
   })
 
+
+  async function openForShortcut(patch: Partial<TaskRecord>, jumpOk = true) {
+    const snap = buildShortcutSnapshot()
+    const task: TaskRecord = { ...snap.tasks[2], ...patch }
+    snap.tasks = [task]
+    const calls: Array<{ url: string; body?: Record<string, unknown> }> = []
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined
+      calls.push({ url, body })
+      if (url.includes('/api/revision')) return Response.json({ revision: snap.revision, serverTime: snap.serverTime })
+      if (url.includes('/api/snapshot')) return Response.json(snap)
+      if (url.includes('/api/tasks/get')) return Response.json({ task, events: [] })
+      if (url.includes('/api/conversations/jump')) return Response.json({ ok: jumpOk, reason: 'Jump failed' })
+      return Response.json({ ok: true, task })
+    }) as typeof fetch
+    const previous = window.location.href
+    try {
+      window.history.replaceState(null, '', '?taskId=' + task.id)
+      render(<App initialSnapshot={snap} />)
+      const drawer = await screen.findByTestId('task-detail-drawer')
+      const primary = await within(drawer).findByTestId(task.subPhase === 'draft' ? 'footer-approve-draft-btn' : 'detail-primary-cta')
+      const sent = (name: string) => calls.filter((c) => c.url.includes('/api/' + name))
+      return { task, primary, sent }
+    } finally { window.history.replaceState(null, '', previous) }
+  }
+
+  it.each(['primary', 'checkbox', 'end'])('keeps personal round and end-series actions distinct on %s', async action => {
+    const { primary, sent } = await openForShortcut({
+      taskKind: 'human', scheduleReceipt: 'visible-round',
+      schedule: { enabled: true, mode: 'cron', cron: '15 8 * * *', action: 'remind', runCount: 2 },
+    })
+    const drawer = screen.getByTestId('task-detail-drawer')
+    expect(primary).toHaveTextContent(/完成本轮|Complete round/)
+    const checkbox = drawer.querySelector('.status-icon-btn')!
+    expect(checkbox).toHaveAccessibleName(/完成本轮|Complete round/)
+    if (action === 'end') {
+      fireEvent.click(within(drawer).getByRole('button', { name: /^(Status|状态)$/ }))
+      fireEvent.click(screen.getByRole('option', { name: /关闭并结束重复|Close and stop repeating/ }))
+      await waitFor(() => expect(sent('tasks/transition')[0]?.body?.phase).toBe('closed'))
+      expect(sent('tasks/schedule/complete-cycle')).toEqual([])
+    } else {
+      fireEvent.click(action === 'primary' ? primary : checkbox)
+      await waitFor(() => expect(sent('tasks/schedule/complete-cycle')[0]?.body).toMatchObject({
+        taskId: 't-ready', scheduleReceipt: 'visible-round',
+      }))
+      expect(sent('tasks/transition')).toEqual([])
+    }
+    expect(sent('tasks/dispatch')).toEqual([])
+  })
+
+  it.each(['title', 'settings', 'folder', 'notes', 'list'] as const)('holds approval during a pending %s edit', async field => {
+    if (field === 'list') localStorage.setItem('agy-board:viewMode', 'list')
+    const { primary, sent, task } = await openForShortcut({
+      phase: 'todo', subPhase: 'draft', createdBy: 'ai', planReceipt: 'shown', userNotes: 'Review this',
+    })
+    const drawer = screen.getByTestId('task-detail-drawer')
+    let fieldInput: HTMLElement
+    if (field === 'settings' || field === 'folder') {
+      fireEvent.click(within(drawer).getAllByRole('tab')[1])
+      const inputs = within(drawer).getByTestId('advanced-settings-fold').querySelectorAll('input')
+      fieldInput = inputs[field === 'settings' ? 0 : 1]
+    } else if (field === 'notes') {
+      fireEvent.click(within(drawer).getByText('Review this'))
+      fieldInput = await screen.findByTestId('human-notes-input')
+    } else fieldInput = drawer.querySelector('.frameless-title-input')!
+    const saved = (fieldInput as HTMLInputElement).value
+    fireEvent.change(fieldInput, { target: { value: 'Revised text' } })
+    fireEvent.blur(fieldInput)
+    await waitFor(() => expect(primary).toBeDisabled())
+    expect(within(drawer).getByTestId('draft-banner').querySelector('.btn-ok')).toBeDisabled()
+    fireEvent.keyDown(window, { key: 'a' })
+    fireEvent.keyDown(window, { key: 'd' })
+    expect(screen.queryByTestId('dispatch-confirm-dialog')).not.toBeInTheDocument()
+    if (field === 'list') {
+      fireEvent.click(screen.getByTestId('toggle-subphase-' + task.id))
+      fireEvent.click(screen.getByRole('checkbox', { name: 'Select ' + task.title }))
+      fireEvent.click(within(screen.getByTestId('list-batch-bar')).getByRole('button', { name: /设 Ready|Set Ready/ }))
+      expect(sent('tasks/batch')).toEqual([])
+    }
+    expect(sent('tasks/transition')).toEqual([])
+    expect(sent('tasks/dispatch')).toEqual([])
+    fireEvent.change(fieldInput, { target: { value: saved } })
+    await waitFor(() => expect(primary).toBeEnabled())
+    fireEvent.click(primary)
+    await waitFor(() => expect(sent('tasks/transition')[0]?.body?.planReceipt).toBe('shown'))
+  })
+
+  it.each(['step-prompt-input', 'verify-cmd', 'expected-refs'])('keeps unsaved %s out of approvals after a failed write', async role => {
+    const { primary, sent } = await openForShortcut({
+      phase: 'todo', subPhase: 'draft', createdBy: 'ai', planReceipt: 'shown',
+      subgoals: [{ id: 'a', taskId: 't-ready', title: 'Collect', detail: '', required: true, kind: 'custom',
+        status: 'open', sortOrder: 0, dependencies: [], createdAt: 1, addedBy: 'ai', assignee: 'agent' }],
+    })
+    const drawer = screen.getByTestId('task-detail-drawer')
+    fireEvent.click(drawer.querySelector('[data-role="subgoal-body"]')!)
+    const field = drawer.querySelector(`[data-role="${role}"]`)!
+    fireEvent.focus(field)
+    fireEvent.blur(field)
+    expect(sent('tasks/subgoal/update')).toEqual([])
+    const fallback = globalThis.fetch
+    const rejectSave = vi.fn(async () => Response.json({ error: 'Write rejected' }, { status: 409 }))
+    globalThis.fetch = async (url, options) => String(url).includes('/api/tasks/subgoal/update')
+      ? rejectSave() : fallback(url, options)
+    fireEvent.change(field, { target: { value: 'Only this month' } })
+    expect(primary).toBeDisabled()
+    fireEvent.blur(field)
+    await waitFor(() => expect(rejectSave).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(drawer.querySelector('.frameless-title-input')).toBeEnabled())
+    expect(field).toHaveValue('Only this month')
+    expect(primary).toBeDisabled()
+    expect(drawer.querySelector('[data-role="subgoal-checkbox"]')).toBeDisabled()
+    fireEvent.keyDown(window, { key: 'a' })
+    expect(sent('tasks/transition')).toEqual([])
+    fireEvent.change(field, { target: { value: '' } })
+    await waitFor(() => expect(primary).toBeEnabled())
+  })
+
+  it('retains notes for correction if the server rejects the save', async () => {
+    const { primary } = await openForShortcut({
+      phase: 'todo', subPhase: 'draft', createdBy: 'ai', planReceipt: 'shown', userNotes: 'Original note',
+    })
+    const fallback = globalThis.fetch
+    globalThis.fetch = async (url, options) => String(url).includes('/api/tasks/update')
+      ? Response.json({ error: 'Write rejected' }, { status: 409 }) : fallback(url, options)
+    fireEvent.click(screen.getByText('Original note'))
+    const field = await screen.findByTestId('human-notes-input')
+    fireEvent.change(field, { target: { value: 'Review this later' } })
+    fireEvent.click(screen.getByTestId('save-notes-btn'))
+    await waitFor(() => expect(screen.getByTestId('save-notes-btn')).toBeEnabled())
+    expect(screen.getByTestId('human-notes-input')).toHaveValue('Review this later')
+    expect(primary).toBeDisabled()
+    fireEvent.click(screen.getByTestId('cancel-notes-btn'))
+    await waitFor(() => expect(primary).toBeEnabled())
+  })
+
+  it('keeps a saved task from launching over an unsaved title', async () => {
+    const { primary, sent } = await openForShortcut({ phase: 'todo', subPhase: 'ready' })
+    const field = document.querySelector('.frameless-title-input')!
+    fireEvent.change(field, { target: { value: 'Unsaved title' } })
+    fireEvent.blur(field)
+    expect(primary).toBeDisabled()
+    fireEvent.keyDown(window, { key: 'd' })
+    expect(screen.queryByTestId('dispatch-confirm-dialog')).not.toBeInTheDocument()
+    expect(sent('tasks/dispatch')).toEqual([])
+    fireEvent.click(screen.getByTestId('cancel-title-btn'))
+    await waitFor(() => expect(primary).toBeEnabled())
+    fireEvent.keyDown(window, { key: 'd' })
+    expect(await screen.findByTestId('dispatch-confirm-dialog')).toBeInTheDocument()
+  })
+
+  it('advances just one personal checklist item without closing the recurring task', async () => {
+    const { primary, sent } = await openForShortcut({
+      taskKind: 'human', scheduleReceipt: 'visible-round',
+      schedule: { enabled: true, mode: 'after_completion', intervalDays: 3, action: 'remind', runCount: 1 },
+      subgoals: [{ taskId: 't-ready', id: 'a', title: 'Collect', detail: '', kind: 'implementation', required: true,
+        assignee: 'human', status: 'open', sortOrder: 0, dependencies: [], addedBy: 'ui', createdAt: 1 }],
+      subgoalRollup: { total: 1, done: 0, inProgress: 0, open: 1, skipped: 0, requiredTotal: 1,
+        requiredDone: 0, requiredRemaining: 1, allRequiredDone: false, readyForReview: false },
+    })
+    expect(primary).toHaveTextContent(/完成当前步骤|Complete step/)
+    expect(screen.getByTestId('task-detail-drawer').querySelector('.status-icon-btn')).toBeDisabled()
+    fireEvent.click(primary)
+    await waitFor(() => expect(sent('tasks/subgoal/update')[0]?.body?.subgoalId).toBe('a'))
+    expect(sent('tasks/schedule/complete-cycle')).toEqual([])
+    expect(sent('tasks/transition')).toEqual([])
+    expect(sent('tasks/dispatch')).toEqual([])
+  })
+
+  it('asks to release a parked range before accepting a recurring round', async () => {
+    const { primary, sent } = await openForShortcut({
+      phase: 'needs_you', subPhase: 'review', taskKind: 'relay',
+      schedule: { mode: 'cron', enabled: true, action: 'dispatch', cron: '15 8 * * *', runCount: 1 },
+      subgoals: [{ taskId: 't-ready', id: 'a', title: 'Collect', detail: '', kind: 'implementation', required: true,
+        status: 'done', sortOrder: 0, dependencies: [], addedBy: 'ui', createdAt: 1 }],
+      subgoalRollup: { total: 1, done: 1, inProgress: 0, open: 0, skipped: 0, requiredTotal: 1,
+        requiredDone: 1, requiredRemaining: 0, allRequiredDone: true, readyForReview: true },
+      runScope: { id: 'selected', startSubgoalId: 'a', endSubgoalId: 'a', subgoalIds: ['a'], startedAt: 1, finishedAt: 2 },
+    })
+    expect(primary).toHaveTextContent(/检查本次选步|Inspect selection/)
+    expect(screen.queryByRole('button', { name: /验收本轮|Accept Round/ })).toBeNull()
+    fireEvent.click(primary)
+    expect(await screen.findByTestId('scope-release')).toBeInTheDocument()
+    expect(sent('tasks/schedule/complete-cycle')).toEqual([])
+    expect(sent('tasks/transition')).toEqual([])
+    expect(sent('tasks/dispatch')).toEqual([])
+  })
+
+  it('accepts an unrestricted recurring round with the exact receipt and the plan time zone', async () => {
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone === 'America/New_York' ? 'Asia/Tokyo' : 'America/New_York'
+    const { primary, sent } = await openForShortcut({
+      phase: 'needs_you', subPhase: 'review', taskKind: 'agent', scheduleReceipt: 'seen',
+      schedule: { mode: 'cron', enabled: true, action: 'dispatch', cron: '15 8 * * *', runCount: 1,
+        timeZone: zone, nextRunAt: Date.parse('2031-01-03T13:15:00Z') },
+    })
+    expect(primary).toHaveTextContent(/验收本轮|Accept Round/)
+    fireEvent.click(primary)
+    await waitFor(() => expect(sent('tasks/schedule/complete-cycle')[0]?.body?.scheduleReceipt).toBe('seen'))
+    expect(sent('tasks/transition')).toEqual([])
+    expect(await screen.findByText(/已验收本轮|Accepted round/)).toHaveTextContent(zone)
+  })
+
+  it.each(['CONCERNS', 'BLOCKING', 'running'])('opens the correct session with D for %s instead of launching another worker', async (state) => {
+    const running = state === 'running'
+    const now = Date.now()
+    const { primary, sent } = await openForShortcut({
+      phase: running ? 'active' : 'needs_you', subPhase: running ? 'running' : 'review',
+      conversations: [
+        { taskId: 't-ready', conversationId: 'worker', role: 'primary', linkedAt: now - 20 },
+        { taskId: 't-ready', conversationId: 'reviewer', role: 'reviewer', linkedAt: now - 10, summary: state },
+      ],
+      executions: [{ taskId: 't-ready', id: 'exec', conversationId: 'worker', startedAt: now - 20,
+        endedAt: running ? undefined : now - 15 }],
+    })
+    expect(primary).toHaveAttribute('title', '(D)')
+    fireEvent.keyDown(window, { key: 'd' })
+    expect(screen.queryByTestId('dispatch-confirm-dialog')).toBeNull()
+    await waitFor(() => expect(sent('conversations/jump')[0]?.body?.conversationId).toBe(running ? 'worker' : 'reviewer'))
+    expect(sent('tasks/dispatch')).toHaveLength(0)
+    expect(sent('tasks/transition')).toHaveLength(0)
+  })
+
+  it('does not advertise A for acceptance or use D to rerun an accepted verdict', async () => {
+    const { primary, sent } = await openForShortcut({
+      phase: 'needs_you', subPhase: 'review',
+      conversations: [{ taskId: 't-ready', conversationId: 'reviewer', role: 'reviewer', linkedAt: 2, summary: 'PASS' }],
+    })
+    expect(primary).not.toHaveAttribute('title', '(A)')
+    fireEvent.keyDown(window, { key: 'a' })
+    fireEvent.keyDown(window, { key: 'd' })
+    expect(screen.queryByTestId('dispatch-confirm-dialog')).toBeNull()
+    expect(sent('tasks/transition')).toHaveLength(0)
+    expect(sent('tasks/dispatch')).toHaveLength(0)
+  })
+
+  it.each(['manual', 'idea', 'backlog'])('keeps D out of a %s action and offers a separate Ready action for backlog', async (state) => {
+    const { primary, sent } = await openForShortcut({
+      phase: 'todo', taskKind: state === 'manual' ? 'human' : 'agent',
+      subPhase: state === 'manual' ? 'ready' : state === 'idea' ? 'idea' : 'backlog',
+    })
+    fireEvent.keyDown(window, { key: 'd' })
+    expect(screen.queryByTestId('dispatch-confirm-dialog')).toBeNull()
+    expect(sent('tasks/dispatch')).toHaveLength(0)
+    if (state === 'backlog') {
+      expect(primary).toHaveTextContent(/Ready/)
+      fireEvent.click(primary)
+      await waitFor(() => expect(sent('tasks/transition')[0]?.body?.subPhase).toBe('ready'))
+      expect(sent('tasks/dispatch')).toHaveLength(0)
+    }
+  })
+
+  it('never starts a worker when a review session is missing', async () => {
+    const { primary, sent } = await openForShortcut({
+      phase: 'needs_you', subPhase: 'review', worktreePath: samplePath('worktree/check'),
+    })
+    fireEvent.click(primary)
+    fireEvent.keyDown(window, { key: 'd' })
+    expect(sent('tasks/dispatch')).toHaveLength(0)
+    expect(screen.queryByTestId('dispatch-confirm-dialog')).toBeNull()
+    expect(sent('tasks/transition')).toHaveLength(0)
+  })
+
+  it.each([true, false])('only counts successful jumps to the current worker as viewed (jump=%s)', async (ok) => {
+    const { primary, sent } = await openForShortcut({
+      phase: 'needs_you', subPhase: 'review', worktreePath: samplePath('worktree/check'),
+      conversations: [
+        { taskId: 't-ready', conversationId: 'worker', role: 'primary', linkedAt: 3 },
+        { taskId: 't-ready', conversationId: 'prior', role: 'reviewer', linkedAt: 1, summary: 'PASS' },
+      ],
+      executions: [{ taskId: 't-ready', id: 'new', conversationId: 'worker', startedAt: 3, endedAt: 4 }],
+    }, ok)
+    fireEvent.keyDown(window, { key: 'd' })
+    await waitFor(() => expect(sent('conversations/jump')[0]?.body?.conversationId).toBe('worker'))
+    if (ok) await waitFor(() => expect(primary).toHaveTextContent(/验收通过|Approve/))
+    else {
+      await screen.findByText('Jump failed')
+      expect(primary).toHaveAttribute('title', '(D)')
+    }
+    expect(sent('tasks/dispatch')).toHaveLength(0)
+  })
+
+  it('does not open a previous worker while the new conversation is still being created', async () => {
+    const { sent } = await openForShortcut({
+      phase: 'active', subPhase: 'running',
+      conversations: [{ taskId: 't-ready', conversationId: 'old', role: 'primary', linkedAt: 1 }],
+      executions: [{ taskId: 't-ready', id: 'waiting', startedAt: 5 }],
+    })
+    fireEvent.keyDown(window, { key: 'd' })
+    expect(sent('conversations/jump')).toHaveLength(0)
+    expect(sent('tasks/dispatch')).toHaveLength(0)
+  })
+
+  it('lets Enter operate the focused Cancel button in dispatch confirmation', async () => {
+    const { sent } = await openForShortcut({})
+    fireEvent.keyDown(window, { key: 'd' })
+    const dialog = await screen.findByTestId('dispatch-confirm-dialog')
+    const cancel = within(dialog).getByRole('button', { name: /取消|Cancel/ })
+    cancel.focus()
+    fireEvent.keyDown(cancel, { key: 'Enter' })
+    expect(sent('tasks/dispatch')).toHaveLength(0)
+  })
+
   it('supports A/F/S/D shortcuts in TaskDetailDrawer with strict input/modifier guards', async () => {
     const snap = buildShortcutSnapshot()
     const calls: Array<{ url: string; body?: Record<string, unknown> }> = []
@@ -260,6 +563,7 @@ describe('Review shortcuts (A/F/S/D), input guards, quick Worktree Diff, and pag
           ...t,
           phase: (body?.phase as TaskRecord['phase']) ?? t.phase,
           subPhase: (body?.subPhase as TaskRecord['subPhase']) ?? t.subPhase,
+          planReceipt: body?.subPhase === 'draft' ? 'withdrawn-draft' : 'ready-plan',
         }))
         return new Response(JSON.stringify({ ok: true, task: updated }), { status: 200 })
       }
@@ -366,12 +670,18 @@ describe('Review shortcuts (A/F/S/D), input guards, quick Worktree Diff, and pag
       expect(within(drawer).getByTestId('draft-banner')).toBeInTheDocument()
     })
 
+    expect(calls.find(c => c.url.includes('/api/tasks/transition') && c.body?.subPhase === 'ready')?.body?.planReceipt)
+      .toBe('initial-draft')
+    expect(calls.find(c => c.url.includes('/api/tasks/transition') && c.body?.subPhase === 'draft')?.body?.planReceipt)
+      .toBe('ready-plan')
     // Re-approve with A so subsequent F/S/D checks run on Ready state
     fireEvent.keyDown(window, { key: 'a' })
     await waitFor(() => {
       expect(within(drawer).queryByTestId('draft-banner')).not.toBeInTheDocument()
     })
 
+    expect(calls.filter(c => c.url.includes('/api/tasks/transition') && c.body?.subPhase === 'ready').at(-1)?.body?.planReceipt)
+      .toBe('withdrawn-draft')
     // 3. Press F -> toggles Today's Focus pin on/off
     fireEvent.keyDown(window, { key: 'f' })
     await waitFor(() => {
@@ -424,7 +734,7 @@ describe('Review shortcuts (A/F/S/D), input guards, quick Worktree Diff, and pag
     fireEvent.keyDown(window, { key: 'Enter' })
     await waitFor(() => {
       expect(
-        calls.some((c) => c.url.includes('/api/tasks/dispatch') && c.body?.taskId === 't-draft'),
+        calls.some((c) => c.url.includes('/api/tasks/dispatch') && c.body?.taskId === 't-draft' && c.body?.planReceipt === 'ready-plan'),
       ).toBe(true)
     })
   })

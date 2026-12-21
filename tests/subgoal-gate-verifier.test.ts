@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { BoardDatabase, BoardService } from '../src/host/index.ts'
+import { BOARD_MIGRATIONS } from '../src/host/db.ts'
 import { createRunnerFixture } from './runner-fixture.ts'
 
 describe('Wave 1 · approved gates, execution ownership and durable relay', () => {
@@ -16,7 +17,7 @@ describe('Wave 1 · approved gates, execution ownership and durable relay', () =
     ] })
     expect(task).toMatchObject({ runnerMode: 'goal_continuous', defaultGateMode: 'auto', maxSubgoalAttempts: 3 })
     expect(task.subgoals.map((s) => s.gateMode)).toEqual(['auto', 'review'])
-    expect(db.db.prepare('SELECT max(version) AS version FROM schema_migrations').get()?.version).toBe(8)
+    expect(db.db.prepare('SELECT max(version) AS version FROM schema_migrations').get()?.version).toBe(BOARD_MIGRATIONS.at(-1)!.version)
     const peer = new BoardDatabase(paths.dbPath, { recoverOrphans: false })
     try {
       expect(peer.getTask(task.id)?.approvedAt).toBe(task.approvedAt)
@@ -97,6 +98,7 @@ describe('Wave 1 · approved gates, execution ownership and durable relay', () =
       { id: 'a', title: 'First' }, { id: 'b', title: 'Second', dependencies: ['a'], handoffTrigger: 'auto' },
     ] })
     const run = await service.dispatchTask(task.id)
+    fx.asCaller(run.conversationId)
     const args = { taskId: task.id, subgoalId: 'a', status: 'done' }
     expect((await call('board_subgoal_update', args)).ok).toBe(true)
     await call('board_subgoal_update', args)
@@ -130,6 +132,23 @@ describe('Wave 1 · approved gates, execution ownership and durable relay', () =
     expect(get(task.id).executions.at(-1)).toMatchObject({ requestedModel: 'custom-model', actualModel: 'custom-model', modelDowngraded: false })
   })
 
+  it.each(['hook', 'transcript'])('keeps a worker model mismatch from %s for the same execution only', async (signal) => {
+    const { service, root, get, stop } = fx
+    const { id } = service.createTask({ title: 'Model evidence', runnerMode: 'manual', workspaceId: 'fixture' })
+    const { conversationId } = await service.dispatchTask(id)
+    if (signal === 'hook') {
+      service.handleHookEvent({ hookEventName: 'SessionStart', conversationId, modelName: 'light' })
+      service.handleHookEvent({ hookEventName: 'PreToolUse', conversationId, modelName: 'requested-pro', toolCall: { name: 'view_file' } })
+    }
+    const transcriptPath = join(root, 'signals.jsonl')
+    writeFileSync(transcriptPath, JSON.stringify({ type: 'PLANNER_RESPONSE', content: 'Report', modelName: signal === 'hook' ? 'requested-pro' : 'light' }))
+    stop(conversationId, { modelName: 'requested-pro', transcriptPath })
+    expect(get(id).executions[0]).toMatchObject({ actualModel: 'light', modelDowngraded: true })
+    const next = await service.dispatchTask(id)
+    stop(next.conversationId, { modelName: 'requested-pro' })
+    expect(get(id).executions[1]).toMatchObject({ actualModel: 'requested-pro', modelDowngraded: false })
+  })
+
   it('requires exact approval after an MCP command change and runs with CI and a nonempty deliverable', async () => {
     const { workspace, call, get, service } = fx
     const verifyCmd = "node -e \"require('fs').writeFileSync('proof.txt',process.env.CI)\""
@@ -143,7 +162,7 @@ describe('Wave 1 · approved gates, execution ownership and durable relay', () =
     expect((await submit()).error).toContain('approval-required')
     expect(existsSync(join(workspace, 'proof.txt'))).toBe(false)
     service.transitionPhase(taskId, 'todo', { subPhase: 'ready' })
-    await service.dispatchTask(taskId)
+    fx.asCaller((await service.dispatchTask(taskId)).conversationId)
     const changed = await call('board_subgoal_update', { ...args, verifyCmd: verifyCmd + ' ' + '&& node -e "process.exit(0)"' })
     expect(changed.ok).toBe(true)
     expect(get(taskId).subPhase).toBe('draft')
@@ -154,6 +173,8 @@ describe('Wave 1 · approved gates, execution ownership and durable relay', () =
     expect(get(taskId).subPhase).toBe('draft')
     service.transitionPhase(taskId, 'todo', { subPhase: 'ready' })
     expect(() => service.updateSubgoal(taskId, 'proof', { status: 'done' })).toThrow(/gate-required/)
+    expect((await submit()).error).toContain('execution-owner')
+    fx.asCaller((await service.dispatchTask(taskId)).conversationId)
     expect((await submit()).ok).toBe(true)
     expect(get(taskId).subgoals[0]).toMatchObject({ status: 'done', lastGateReceipt: { passed: true, exitCode: 0, attempt: 1 } })
     expect(existsSync(join(workspace, 'proof.txt'))).toBe(true)

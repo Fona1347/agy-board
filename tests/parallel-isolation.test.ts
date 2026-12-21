@@ -2,7 +2,9 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { acceptedWorktrees } from '../src/core/accepted-work.ts'
 import { BoardDatabase, BoardService } from '../src/host/index.ts'
+import { cleanupTaskWorktree, ensureTaskWorktree, mergeAcceptedBranches, type GitExecFn } from '../src/host/worktree.ts'
 import { buildBoardApiRoutes } from '../src/entry/router.ts'
 import { createRunnerFixture } from './runner-fixture.ts'
 
@@ -56,7 +58,7 @@ describe('Wave 4 · physical separation and dependency barriers', () => {
       { id: 'human', title: 'Confirm', assignee: 'human' },
       { id: 'next', title: 'Analyze', dependencies: ['human'] },
     ] })
-    const args = { taskId: task.id, subgoalId: 'human', status: 'done' }
+    const args = { taskId: task.id, subgoalId: 'human', status: 'done', planReceipt: task.planReceipt }
     expect((await fx.call('board_subgoal_update', args)).ok).toBe(false)
     expect((await fx.call('board_app_human_step', { ...args, subgoalId: 'next' })).ok).toBe(false)
     expect((await fx.call('board_app_human_step', args)).ok).toBe(true)
@@ -84,11 +86,13 @@ describe('Wave 4 · physical separation and dependency barriers', () => {
     }
     expect(fx.launches).toHaveLength(0)
     expect(fx.get(task.id).approvedAt).toBeUndefined()
-    const current = { taskId: task.id, approvalDigest: update.approvalDigest }
+    const current = { taskId: task.id, approvalDigest: update.approvalDigest, planReceipt: update.planReceipt }
     expect((await fx.call('board_app_approve_draft', current)).ok).toBe(true)
     expect(fx.get(task.id).subPhase).toBe('ready')
-    fx.service.transitionPhase(task.id, 'todo', { subPhase: 'draft' })
-    expect(ready({ ...current, phase: 'todo', subPhase: 'ready' })).toMatchObject({ task: { subPhase: 'ready' } })
+    const withdrawn = fx.service.transitionPhase(task.id, 'todo', { subPhase: 'draft' })
+    expect(() => ready({ ...current, phase: 'todo', subPhase: 'ready' })).toThrow(/approval-changed/)
+    expect(ready({ ...current, planReceipt: withdrawn.planReceipt, phase: 'todo', subPhase: 'ready' }))
+      .toMatchObject({ task: { subPhase: 'ready' } })
   })
 
   it('rejects a reused conversation ID instead of assigning two active tasks to one conversation', async () => {
@@ -285,6 +289,116 @@ describe('Wave 4 · physical separation and dependency barriers', () => {
     expect(readFileSync(join(fx.workspace, 'right.txt'), 'utf8').trim()).toBe('right')
     expect(merged.task.executions.every((e) => e.isolation?.mergedAt)).toBe(true)
   }, 30_000)
+
+  it('merges only the current accepted steps and rechecks the plan before writing any branch', async () => {
+    initRepo()
+    const initial = git('rev-parse', 'HEAD')
+    const { taskId, left, right } = await parallel(false)
+    for (const e of [left, right]) {
+      writeFileSync(join(e.isolation!.worktreePath!, e.subgoalId + '.txt'), e.subgoalId!)
+      await fx.service.updateSubgoalAndHandoff(taskId, e.subgoalId!, { status: 'done' })
+    }
+    const first = fx.service.transitionPhase(taskId, 'closed', { subPhase: 'done' })
+    const route = buildBoardApiRoutes(fx.service).find(r => r.path === '/api/tasks/worktree/merge')!
+    const merge = async (planReceipt?: string) => route.handler({ taskId, includeChanges: true, planReceipt })
+    await expect(merge()).rejects.toThrow(/approval-changed/)
+    const pending = merge(first.planReceipt)
+    fx.service.updateTask(taskId, { userNotes: 'Recheck the left branch' })
+    await expect(pending).rejects.toThrow(/approval-changed/)
+    await expect(merge(first.planReceipt)).rejects.toThrow(/approval-changed/)
+    expect(git('rev-parse', 'HEAD')).toBe(initial)
+    expect(git('rev-parse', left.isolation!.worktreeBranch!)).toBe(initial)
+    const leftDir = left.isolation!.worktreePath!
+    expect(git('-C', leftDir, 'diff', '--cached', '--name-only')).toBe('')
+    const changed = fx.get(taskId)
+    const failed = { ...left, id: 'failed', result: 'failed' as const, endedAt: Date.now() }
+    expect(acceptedWorktrees({ ...changed, executions: [...changed.executions, failed] })
+      .map(e => e.subgoalId)).toEqual(['right'])
+    fx.service.transitionPhase(taskId, 'todo', { subPhase: 'ready', force: true })
+    fx.service.deleteSubgoal(taskId, 'left')
+    const renewed = fx.service.transitionPhase(taskId, 'closed', { subPhase: 'done' })
+    await expect(merge(changed.planReceipt)).rejects.toThrow(/approval-changed/)
+    await merge(renewed.planReceipt)
+    const merged = fx.get(taskId)
+    expect(merged.executions.filter(e => e.isolation?.mergedAt).map(e => e.subgoalId)).toEqual(['right'])
+    expect(existsSync(join(fx.workspace, 'left.txt'))).toBe(false)
+    expect(readFileSync(join(fx.workspace, 'right.txt'), 'utf8')).toBe('right')
+    expect(acceptedWorktrees(merged)).toEqual([])
+    await expect(merge(renewed.planReceipt)).rejects.toThrow(/approval-changed/)
+  }, 30_000)
+
+  it('preflights every checkout before staging the first accepted branch', async () => {
+    initRepo()
+    const initial = git('rev-parse', 'HEAD')
+    const { taskId, left, right } = await parallel(false)
+    for (const e of [left, right]) {
+      writeFileSync(join(e.isolation!.worktreePath!, e.subgoalId + '.txt'), e.subgoalId!)
+      await fx.service.updateSubgoalAndHandoff(taskId, e.subgoalId!, { status: 'done' })
+    }
+    const accepted = fx.service.transitionPhase(taskId, 'closed', { subPhase: 'done' })
+    const [first, second] = acceptedWorktrees(accepted)
+    git('-C', second.isolation.worktreePath, 'switch', '-q', '-c', 'unrelated')
+    await expect(fx.service.mergeAcceptedWork(taskId, true)).rejects.toThrow(/branch changed/)
+    expect(git('rev-parse', first.isolation.worktreeBranch)).toBe(initial)
+    expect(git('-C', first.isolation.worktreePath, 'diff', '--cached', '--name-only')).toBe('')
+    expect(git('rev-parse', 'HEAD')).toBe(initial)
+  }, 30_000)
+
+  it('preserves pending files and linked dependencies after failed cleanup and refuses a switched branch', async () => {
+    initRepo()
+    const deps = join(fx.workspace, 'node_modules')
+    mkdirSync(deps)
+    const { service, get } = fx
+    const { id } = service.createTask({ title: 'Verify files', workspaceId: 'fixture', useWorktree: true })
+    const { task } = await service.dispatchTask(id)
+    service.settleExecution(id, 'succeeded')
+    const dir = task.worktreePath!
+    const keep = join(dir, 'pending.txt')
+    writeFileSync(keep, 'keep')
+    await expect(service.cleanupTaskWorktree(id)).rejects.toThrow(/worktree-cleanup-failed/)
+    expect(realpathSync(join(dir, 'node_modules'))).toBe(realpathSync(deps))
+    const pending = service.cleanupTaskWorktree(id, true, 'ui', get(id).planReceipt)
+    service.updateTask(id, { userNotes: 'Check again' })
+    await expect(pending).rejects.toThrow(/approval-changed/)
+    git('-C', dir, 'switch', '-q', '-c', 'unrelated')
+    await expect(service.cleanupTaskWorktree(id, true)).rejects.toThrow(/worktree-cleanup-failed/)
+    expect(readFileSync(keep, 'utf8')).toBe('keep')
+    expect(realpathSync(join(dir, 'node_modules'))).toBe(realpathSync(deps))
+    expect(get(id).worktreePath).toBe(dir)
+  }, 30_000)
+
+  it.each(['list', 'stage', 'remove'])('does not commit or remove an unrelated checkout after a switch during %s', async action => {
+    initRepo()
+    const before = git('rev-parse', 'HEAD')
+    const checkout = await ensureTaskWorktree(fx.workspace, 'report')
+    if (!checkout.ok) throw new Error(checkout.message)
+    const dir = checkout.worktreePath
+    writeFileSync(join(dir, 'pending.txt'), 'keep')
+    let switched = false
+    const execute: GitExecFn = async (file, args, options) => {
+      const stdout = execFileSync(file, args, options)
+      if (!switched && args[1] === dir && (
+        action === 'list' && args.includes('ls-files') ||
+        action === 'stage' && args.includes('--cached') ||
+        action === 'remove' && args.includes('rev-parse') && args.at(-1) === 'HEAD'
+      )) {
+        git('-C', dir, 'switch', '-q', '-c', 'unrelated')
+        switched = true
+      }
+      return { stdout, stderr: '' }
+    }
+    if (action === 'remove') {
+      const result = await cleanupTaskWorktree(fx.workspace, dir, checkout.worktreeBranch, true, execute)
+      expect(result.ok).toBe(false)
+    } else {
+      await expect(mergeAcceptedBranches(fx.workspace, [checkout], true, execute)).rejects.toThrow(/Checkout changed/)
+    }
+    expect(switched).toBe(true)
+    expect(git('-C', dir, 'rev-parse', 'HEAD')).toBe(before)
+    expect(readFileSync(join(dir, 'pending.txt'), 'utf8')).toBe('keep')
+    if (action === 'list') expect(git('-C', dir, 'diff', '--cached', '--name-only')).toBe('')
+    expect(git('rev-parse', 'HEAD')).toBe(before)
+  })
 
   it('leaves the primary checkout unchanged if the branches conflict', async () => {
     initRepo()

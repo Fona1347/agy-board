@@ -73,6 +73,37 @@ describe('Research template library and brief', () => {
     expect((await ctrl.api.researchTemplates('en')).items[0].tags).not.toContain('theory')
   })
 
+  it('keeps a conflicting local edit until reload is confirmed, with the task brief intact', async () => {
+    const ctrl = start()
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    const first = (await ctrl.api.researchTemplates('en')).items[1]
+    const { template } = await ctrl.api.saveTemplate({ ...first, name: 'Earlier' })
+    render(<ResearchTemplates workspaces={ctrl.getSnapshot().workspaces} locale="en" onCreated={vi.fn()} onBack={vi.fn()} />)
+    const preset = await screen.findByTestId('research-preset')
+    fireEvent.change(preset, { target: { value: template.id } })
+    fireEvent.click(screen.getByText('Template settings and checks'))
+    const field = () => screen.getByLabelText('Template name')
+    fireEvent.change(field(), { target: { value: 'Local' } })
+    fill()
+    await ctrl.api.changeTemplate(template.id, template.revision, false)
+    const deleted = (await ctrl.api.researchTemplates('en')).deletedRevisions![template.id]
+    await ctrl.api.changeTemplate(template.id, deleted, true)
+    const fresh = (await ctrl.api.researchTemplates('en')).items[1]
+    await ctrl.api.saveTemplate({ ...fresh, name: 'Other window' })
+    fireEvent.click(screen.getByTestId('research-save'))
+    const reload = await screen.findByTestId('research-reload')
+    expect(screen.getByRole('alert')).toHaveTextContent('another window')
+    fireEvent.click(reload)
+    expect(field()).toHaveValue('Local')
+    expect((await ctrl.api.researchTemplates('en')).items[1].name).toBe('Other window')
+    confirm.mockReturnValue(true)
+    fireEvent.click(reload)
+    await waitFor(() => expect(field()).toHaveValue('Other window'))
+    expect(preset).toHaveValue(template.id)
+    expect(screen.getByTestId('research-path')).toHaveValue('data/trial.csv')
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
   it('navigates to branches, prevents premature acceptance and saves a group without exposing notes', async () => {
     const ctrl = start()
     const snapshot = ctrl.getSnapshot()

@@ -5,7 +5,7 @@
 import { execFile } from 'node:child_process'
 import { existsSync, lstatSync, mkdirSync, realpathSync, statSync, symlinkSync, unlinkSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
-import { isPathEqualOrInside, normalizeFsPath, type ExecutionIsolation } from '../core/index.ts'
+import { normalizeFsPath, type ExecutionIsolation } from '../core/index.ts'
 
 export type GitExecFn = (
   file: string,
@@ -93,6 +93,18 @@ function setDependencyLinks(repo: string, tree: string, remove = false): void {
   }
 }
 
+/** A matching folder name alone cannot establish ownership after a branch switch
+ * or a checkout replacement. Resolve both Git directories before touching files. */
+async function ownsCheckout(repo: string, dir: string, branch: string, execImpl: GitExecFn): Promise<boolean> {
+  if (!/^agy-board\/[\w.-]+$/.test(branch) || lstatSync(dir).isSymbolicLink() ||
+      realpathSync(dir) !== join(realpathSync(repo), '.worktrees', 'agy-board-' + branch.slice('agy-board/'.length))) return false
+  const git = async (root: string, ...args: string[]) => (await runGit(['-C', root, ...args], execImpl)).trim()
+  const [top, common] = (await git(dir, 'rev-parse', '--show-toplevel', '--git-common-dir')).split(/\r?\n/)
+  return !!top && !!common && realpathSync(top) === realpathSync(dir) &&
+    realpathSync(resolve(dir, common)) === realpathSync(resolve(repo, await git(repo, 'rev-parse', '--git-common-dir'))) &&
+    (await git(dir, 'symbolic-ref', '--quiet', 'HEAD')) === 'refs/heads/' + branch
+}
+
 export async function ensureTaskWorktree(
   workspacePath: string,
   taskId: string,
@@ -143,24 +155,12 @@ export async function ensureTaskWorktree(
 
   if (existsSync(worktreeDir)) {
     try {
-      const inside = (await runGit(['-C', worktreeDir, 'rev-parse', '--is-inside-work-tree'], execImpl)).trim()
-      if (inside === 'true') {
-        const currentBranch = (
-          await runGit(['-C', worktreeDir, 'rev-parse', '--abbrev-ref', 'HEAD'], execImpl).catch(() => branchName)
-        ).trim()
-        const actual = (await runGit(['-C', worktreeDir, 'rev-parse', '--show-toplevel'], execImpl)).trim()
-        if (currentBranch !== branchName || realpathSync(actual) !== realpathSync(worktreeDir)) {
-          return { ok: false, reason: 'unsafe-path', message: 'Existing directory is not the expected task branch.' }
-        }
-        setDependencyLinks(repoRoot, worktreeDir)
-        return {
-          ok: true,
-          repoRoot,
-          baseBranch,
-          worktreePath: worktreeDir,
-          worktreeBranch: currentBranch || branchName,
-          reused: true,
-        }
+      if (!await ownsCheckout(repoRoot, worktreeDir, branchName, execImpl)) {
+        return { ok: false, reason: 'unsafe-path', message: 'Existing directory is not the expected task branch.' }
+      }
+      setDependencyLinks(repoRoot, worktreeDir)
+      return {
+        ok: true, repoRoot, baseBranch, worktreePath: worktreeDir, worktreeBranch: branchName, reused: true,
       }
     } catch {
       return {
@@ -250,6 +250,7 @@ export async function cleanupTaskWorktree(
   branch?: string,
   force = false,
   execImpl: GitExecFn = defaultGitExec,
+  assertCurrent?: () => void,
 ): Promise<WorktreeCleanupResult | WorktreeErrorResult> {
   const absWorktree = resolve(worktreePath)
   const dirName = basename(absWorktree)
@@ -268,36 +269,51 @@ export async function cleanupTaskWorktree(
     }
   }
   const allowedRoot = join(repoRoot, '.worktrees')
-  if (!isPathEqualOrInside(absWorktree, allowedRoot) || absWorktree === resolve(allowedRoot)) {
-    return { ok: false, reason: 'unsafe-path', message: `Worktree path escapes .worktrees root: ${absWorktree}` }
+  const expected = 'agy-board/' + dirName.slice('agy-board-'.length)
+  if (dirname(absWorktree) !== resolve(allowedRoot) || (branch && branch !== expected)) {
+    return { ok: false, reason: 'unsafe-path', message: 'The checkout does not match the recorded task branch.' }
   }
+  // A missing checkout is no longer evidence of branch ownership. Do not prune unrelated worktrees.
+  if (!existsSync(absWorktree)) return { ok: true, removedPath: normalizeFsPath(absWorktree), branchDeleted: false }
 
+  let head: string
   try {
-    if (existsSync(absWorktree)) {
-      if (realpathSync(allowedRoot) !== resolve(realpathSync(repoRoot), '.worktrees') ||
-          lstatSync(absWorktree).isSymbolicLink()) {
-        return { ok: false, reason: 'unsafe-path', message: 'Worktree directory was redirected.' }
-      }
-      setDependencyLinks(repoRoot, absWorktree, true)
-      const removeArgs = ['-C', repoRoot, 'worktree', 'remove']
-      if (force) removeArgs.push('--force')
-      removeArgs.push(absWorktree)
-      await runGit(removeArgs, execImpl)
+    if (!await ownsCheckout(repoRoot, absWorktree, expected, execImpl)) {
+      return { ok: false, reason: 'unsafe-path', message: 'Worktree or checked-out branch changed.' }
     }
-    await runGit(['-C', repoRoot, 'worktree', 'prune'], execImpl).catch(() => '')
+    head = (await runGit(['-C', absWorktree, 'rev-parse', 'HEAD'], execImpl)).trim()
+    if (!force && (await runGit(['-C', absWorktree, 'status', '--porcelain=v1', ...snapshotPaths], execImpl)).trim()) {
+      return { ok: false, reason: 'git-failed', message: 'Save the pending changes before removing the worktree.' }
+    }
   } catch (err) {
-    return {
-      ok: false,
-      reason: 'git-failed',
-      message: err instanceof Error ? err.message : String(err),
+    return { ok: false, reason: 'unsafe-path', message: err instanceof Error ? err.message : String(err) }
+  }
+  if (!await ownsCheckout(repoRoot, absWorktree, expected, execImpl).catch(() => false)) {
+    return { ok: false, reason: 'unsafe-path', message: 'Checkout changed during cleanup.' }
+  }
+  assertCurrent?.()
+  try {
+    setDependencyLinks(repoRoot, absWorktree, true)
+    const removeArgs = ['-C', repoRoot, 'worktree', 'remove']
+    if (force) removeArgs.push('--force')
+    removeArgs.push(absWorktree)
+    await runGit(removeArgs, execImpl)
+  } catch (err) {
+    // A locked or dirty worktree must remain usable after Git refuses removal.
+    if (existsSync(absWorktree) && await ownsCheckout(repoRoot, absWorktree, expected, execImpl).catch(() => false)) {
+      setDependencyLinks(repoRoot, absWorktree)
     }
+    return { ok: false, reason: 'git-failed', message: err instanceof Error ? err.message : String(err) }
   }
 
   let branchDeleted = false
   if (branch && branch.startsWith('agy-board/')) {
     try {
-      await runGit(['-C', repoRoot, 'branch', force ? '-D' : '-d', branch], execImpl)
-      branchDeleted = true
+      if ((await runGit(['-C', repoRoot, 'rev-parse', 'refs/heads/' + branch], execImpl)).trim() === head) {
+        assertCurrent?.()
+        await runGit(['-C', repoRoot, 'branch', force ? '-D' : '-d', branch], execImpl)
+        branchDeleted = true
+      }
     } catch {
       branchDeleted = false
     }
@@ -315,6 +331,7 @@ const snapshotPaths = ['--', '.', ':!node_modules', ':!.venv', ':!.worktrees']
 /** User-triggered only. Build all merge trees first so conflicts leave the main checkout untouched. */
 export async function mergeAcceptedBranches(
   workspace: string, accepted: ExecutionIsolation[], includeChanges: boolean, execImpl: GitExecFn = defaultGitExec,
+  assertCurrent?: () => void,
 ): Promise<{ commit: string; branches: string[] }> {
   const git = async (root: string, ...args: string[]) => (await runGit(['-C', root, ...args], execImpl)).trim()
   const repo = realpathSync(await git(workspace, 'rev-parse', '--show-toplevel'))
@@ -327,16 +344,25 @@ export async function mergeAcceptedBranches(
   }
   await cleanMain()
   const branches: string[] = []
-  let tip = initial
+  const checkouts: Array<{ dir: string; branch: string }> = []
+  // Preflight the entire selection before staging even the first branch.
   for (const isolation of accepted) {
-    const branch = isolation.worktreeBranch
-    if (!isolation.worktreePath || !branch?.startsWith('agy-board/') || isolation.mergedAt) continue
-    const dir = realpathSync(isolation.worktreePath)
-    if (isolation.baseBranch !== base || dir !== join(repo, '.worktrees', 'agy-board-' + branch.slice('agy-board/'.length)) ||
-        !isPathEqualOrInside(dir, join(repo, '.worktrees')) ||
-        dir !== realpathSync(await git(dir, 'rev-parse', '--show-toplevel')) ||
-        (await git(dir, 'symbolic-ref', '--quiet', '--short', 'HEAD')) !== branch) {
+    const { worktreePath: dir, worktreeBranch: branch } = isolation
+    if (!dir || !branch || isolation.mergedAt !== undefined || isolation.baseBranch !== base ||
+        !await ownsCheckout(repo, dir, branch, execImpl)) {
       throw new Error('Checkout or base branch changed since dispatch. Review the current worktree first.')
+    }
+    checkouts.push({ dir, branch })
+  }
+  let tip = initial
+  const heads = new Map<string, string>()
+  for (const { dir, branch } of checkouts) {
+    // Preflight can be several Git operations old by the time a branch reaches the front.
+    const beforeWrite = async () => {
+      if (!await ownsCheckout(repo, dir, branch, execImpl)) {
+        throw new Error('Checkout changed before the accepted files could be committed.')
+      }
+      assertCurrent?.()
     }
     if (await git(dir, 'status', '--porcelain=v1', ...snapshotPaths)) {
       if (!includeChanges) throw new Error('Commit the accepted changes first or choose to include them explicitly.')
@@ -352,16 +378,19 @@ export async function mergeAcceptedBranches(
           length += files[i].length + 3
           batch.push(files[i++])
         } while (i < files.length && length + files[i].length < 16_000)
+        await beforeWrite()
         await git(dir, '--literal-pathspecs', 'add', '-A', '--', ...batch)
       }
       if (await git(dir, 'diff', '--cached', '--name-only', '--', 'node_modules', '.venv', '.worktrees')) {
         throw new Error('Remove staged dependency or worktree links before merging.')
       }
+      await beforeWrite()
       await git(dir, 'commit', '-m', 'Record accepted task changes')
     }
     const head = await git(dir, 'rev-parse', 'HEAD')
     if (head !== await git(repo, 'rev-parse', 'refs/heads/' + branch)) throw new Error('The task branch no longer matches its checkout.')
     branches.push(branch)
+    heads.set(branch, head)
     if (tip === head) continue
     const common = await git(repo, 'merge-base', tip, head)
     if (common === head) continue
@@ -369,14 +398,23 @@ export async function mergeAcceptedBranches(
     else {
       const tree = await git(repo, 'merge-tree', '--write-tree', tip, head)
       if (!/^[0-9a-f]{40,64}$/.test(tree)) throw new Error('Resolve the worktree conflicts before merging.')
+      assertCurrent?.()
       tip = await git(repo, 'commit-tree', tree, '-p', tip, '-p', head, '-m', 'Merge accepted ' + branch)
     }
   }
   if (!branches.length) throw new Error('There are no unmerged task branches.')
+  for (const { dir, branch } of checkouts) {
+    if (await git(dir, 'symbolic-ref', '--quiet', 'HEAD') !== 'refs/heads/' + branch ||
+        await git(dir, 'rev-parse', 'HEAD') !== heads.get(branch) ||
+        await git(dir, 'status', '--porcelain=v1', ...snapshotPaths)) {
+      throw new Error('A task branch changed during the merge. Review it again.')
+    }
+  }
   await cleanMain()
   if (await git(repo, 'rev-parse', 'HEAD') !== initial || await git(repo, 'symbolic-ref', '--quiet', '--short', 'HEAD') !== base) {
     throw new Error('The main checkout changed during review. Retry from the current revision.')
   }
+  assertCurrent?.()
   if (tip !== initial) await git(repo, 'merge', '--ff-only', tip)
   return { commit: tip, branches }
 }

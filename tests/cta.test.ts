@@ -79,6 +79,24 @@ describe('Wave 2: resolveTaskCta single primary CTA guardrail', () => {
     expect(afterReviewer.action).toBe('approve_review')
   })
 
+  it.each(['PASS', 'BLOCKING', 'CONCERNS', 'stale'] as const)('offers main acceptance only after checking %s and every branch', verdict => {
+    const task = makeTask({
+      taskKind: 'human', phase: 'needs_you', subPhase: 'review',
+      researchBranches: [{ id: 'child', phase: 'closed', subPhase: 'done', title: 'Count totals', refs: [] }],
+      conversations: [{ taskId: 't-1', conversationId: 'peer', role: 'reviewer', linkedAt: 2,
+        review: { planRevision: 1, requestedModel: 'default', verdict: verdict === 'stale' ? 'PASS' : verdict, stale: verdict === 'stale' } }],
+    })
+    const inspect = verdict !== 'PASS'
+    expect(resolveTaskCta(task).action).toBe(inspect ? 'verify_session' : 'complete_human')
+    expect(resolveTaskCta({ ...task, subPhase: 'human_turn' }).action).toBe(inspect ? 'verify_session' : 'complete_human')
+    expect(resolveTaskCta({ ...task, researchBranches: undefined }).action).toBe(inspect ? 'verify_session' : 'complete_human')
+    expect(resolveTaskCta({ ...task, researchBranches: [] })).toMatchObject({ disabled: true, labelEn: 'Waiting for branches' })
+    expect(resolveTaskCta({ ...task, schedule: { enabled: true, mode: 'cron', action: 'remind', cron: '0 8 * * *', runCount: 0 } })
+      .action).toBe(inspect ? 'verify_session' : 'accept_round')
+    task.researchBranches![0].subPhase = 'cancelled'
+    expect(resolveTaskCta(task).disabled).toBe(true)
+  })
+
   it('returns Mark Done for human tasks and switches baton CTAs for relay tasks', () => {
     const humanTask = makeTask({ taskKind: 'human', phase: 'todo', subPhase: 'ready' })
     const humanCta = resolveTaskCta(humanTask)

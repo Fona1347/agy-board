@@ -29,7 +29,7 @@ describe('End-to-end research relay', () => {
           await route.handler({
             taskId: stale.id, startSubgoalId: selection[0].id, endSubgoalId: selection[1].id,
             expectedStepIds: selection.map((s) => s.id), expectedRerun: rerunSelection(selection),
-            rerun: true, approvalDigest: stale.approvalDigest ?? null,
+            rerun: true, approvalDigest: stale.approvalDigest ?? null, planReceipt: stale.planReceipt,
           })
         },
       })

@@ -239,7 +239,8 @@ describe('Review receipt sanitization, freshness, write-chain fixes, and adversa
   it('writes explicit summary on board_subgoal_update & board_transition, clears blocked_reason, and prevents Stop race overwrite', async () => {
     const { bridge } = createMockBridge()
     const service = new BoardService(db, paths, { agentBridge: bridge })
-    const server = createBoardMcpServer(service)
+    let caller: string | undefined
+    const server = createBoardMcpServer(service, () => caller)
     const client = new Client({ name: 'test-receipt-mcp', version: '1.0.0' })
     const [ct, st] = InMemoryTransport.createLinkedPair()
     await Promise.all([server.connect(st), client.connect(ct)])
@@ -253,6 +254,7 @@ describe('Review receipt sanitization, freshness, write-chain fixes, and adversa
       })
       const d1 = await service.dispatchTask(tSub.id, { mode: 'new' }) // conv-mock-1
 
+      caller = d1.conversationId
       const upd = await client.callTool({
         name: 'board_subgoal_update',
         arguments: {
@@ -330,6 +332,7 @@ describe('Review receipt sanitization, freshness, write-chain fixes, and adversa
       // 3. No-subgoal task transitions cleanly to needs_you/review via board_transition with summary (no execution-open deadlock)
       const tNoSg = service.createTask({ title: 'No subgoal task', workspaceId: 'ws-1' })
       const d3 = await service.dispatchTask(tNoSg.id, { mode: 'new' }) // conv-mock-3
+      caller = d3.conversationId
       const transRes = await client.callTool({
         name: 'board_transition',
         arguments: {
@@ -402,7 +405,7 @@ describe('Review receipt sanitization, freshness, write-chain fixes, and adversa
     const revBefore = beforeReview.planRevision
     const execCountBefore = beforeReview.executions.length
 
-    const routeRes = (await reviewRoute.handler({ taskId: task.id })) as {
+    const routeRes = (await reviewRoute.handler({ taskId: task.id, planReceipt: beforeReview.planReceipt })) as {
       ok: boolean
       conversationId: string
       task: TaskRecord

@@ -317,6 +317,8 @@ const CARD_CSS = `
   .sg-list { display: flex; flex-direction: column; gap: 3px; }
   .runner-options { flex-wrap: wrap; gap: 4px; }
   .runner-options [aria-pressed="true"] { background: var(--s1); color: var(--accent); opacity: 1; }
+  .gate-commands label.row { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; cursor: pointer; }
+  .gate-commands .sg-check { margin-top: 2px; }
   .gate-commands pre, .sg-inspector pre { margin: 0; direction: ltr; unicode-bidi: isolate; }
   .gate-commands, .sg-inspector, .pre-wrap { overflow-wrap: anywhere; min-width: 0; }
   .gate-tag { margin-inline-start: 6px; color: var(--accent); font-size: var(--t-micro); }

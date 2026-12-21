@@ -103,9 +103,15 @@ export function ResearchTemplates({ locale, workspaces, defaultWorkspaceId, defa
 
   useEffect(() => {
     let disposed = false
+    setBusy(true)
     boardApi.researchTemplates(locale).then((items) => {
-      if (!disposed) { setCatalog(items); setActive(items.items[0]); setError('') }
+      if (disposed) return
+      setCatalog(items)
+      setActive(current => items.items.find(t => t.id === current?.id) ?? items.items[0])
+      setError('')
+      setMessage('')
     }).catch((err) => { if (!disposed) setError(String(err)) })
+      .finally(() => { if (!disposed) setBusy(false) })
     return () => { disposed = true }
   }, [locale, reload])
 
@@ -136,7 +142,8 @@ export function ResearchTemplates({ locale, workspaces, defaultWorkspaceId, defa
   const change = (t: ResearchTemplate, restore: boolean) => {
     if (!restore && !window.confirm(zh ? '删除此模板？已创建的卡片会保留。' : 'Delete this template? Existing cards will be kept.')) return
     void run(async () => {
-      await boardApi.changeTemplate(t.id, t.revision, restore)
+      const version = restore ? catalog?.deletedRevisions?.[t.id] ?? 0 : t.revision
+      await boardApi.changeTemplate(t.id, version, restore)
       const result = await boardApi.researchTemplates(locale)
       setCatalog(result)
       if (!restore || !active) setActive(result.items.find((s) => s.id === t.id) ?? result.items[0])
@@ -300,7 +307,15 @@ export function ResearchTemplates({ locale, workspaces, defaultWorkspaceId, defa
             : 'Approve before execution. Inputs stay read-only. Each step writes to its own directory under runs/.')}</small>
       </>}
     </fieldset>}
-    {error && <div role="alert" className="badge badge-danger">{error}</div>}
+    {error.includes('template-changed') ? <div className="row-wrap">
+      <small role="alert" className="text-danger">
+        {zh ? '模板已在其他窗口更改。刷新后会保留本次任务书。' : 'This template changed in another window. Reloading keeps your brief.'}
+      </small>
+      <button type="button" className="btn btn-xs" disabled={busy} data-testid="research-reload"
+        onClick={() => { if (mayLeave()) setReload(n => n + 1) }}>
+        {zh ? '刷新模板库' : 'Reload library'}
+      </button>
+    </div> : error && <div role="alert" className="badge badge-danger">{error}</div>}
     {active && <div className="row-wrap">
       <button type="submit" className="btn btn-primary" disabled={busy || !workspaceIds.length} data-testid="research-create">
         {group ? (zh ? '创建主线和支线草稿' : 'Create group and branch drafts') : (zh ? '创建接力草稿' : 'Create relay draft')}

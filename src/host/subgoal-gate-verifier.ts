@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process'
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
+import { checkDisplayedApproval, checkDisplayedPlan, commandHash } from './displayed-plan.ts'
 import { statSync } from 'node:fs'
 import { containedRealPath, executionDirectory, validateGatePath } from './gate-paths.ts'
 export { executionDirectory, validateGatePath } from './gate-paths.ts'
@@ -8,6 +9,11 @@ import {
   type SubgoalKind, type SubgoalRecord, type TaskRecord,
 } from '../core/index.ts'
 import type { BoardDatabase } from './db.ts'
+import { withdrawExecutions } from './withdrawn-sessions.ts'
+import { cancelPreparation } from './inspection-links.ts'
+import { cancelPlanner } from './planner-assignment.ts'
+import { cancelReviewLaunch } from './review-launch.ts'
+import { assertAssignment, type TaskAssignment } from './session-policy.ts'
 import type { StepInput } from '../core/research.ts'
 import { captureInputs, checkInputSnapshot, sealFiles, tracksInputs } from './research-evidence.ts'
 import { checkFigures } from './research-images.ts'
@@ -38,30 +44,11 @@ export function storeGate(db: BoardDatabase, taskId: string, id: string, gate: R
   ).run(gate.gateMode, gate.verifyCmd || null, JSON.stringify(gate.expectedRefs), taskId, id)
 }
 
-function commandHash(task: TaskRecord, sg: SubgoalRecord): string {
-  return createHash('sha256').update(JSON.stringify([
-    task.id, task.workspaceId, task.workspacePath, Boolean(task.useWorktree), task.runnerMode,
-    sg.id, sg.sandboxDir, sg.gateMode, sg.verifyCmd, sg.expectedRefs,
-  ])).digest('hex')
-}
-
-/** Bind a human click to the exact commands and execution context displayed by the client. */
-export function approvalDigest(task: TaskRecord): string | undefined {
-  const commands = task.subgoals.filter((s) => s.verifyCmd).map((s) => commandHash(task, s))
-  if (!commands.length) return undefined
-  return createHash('sha256').update(JSON.stringify([commands, task.handover?.permission ?? task.permission])).digest('hex')
-}
-
-export function checkDisplayedApproval(task: TaskRecord, digest: string | null): void {
-  if ((task.approvalDigest ?? null) !== digest) {
-    throw new DomainError('approval-changed', 'Verification changed. Refresh the task and review the current commands.')
-  }
-}
-
 /** Caller holds the same write transaction as the human Ready action. Network clients must supply the displayed digest or null. */
 export function approveGates(db: BoardDatabase, taskId: string, now: number, digest?: string | null): void {
   const task = db.getTask(taskId)!
   if (digest !== undefined) checkDisplayedApproval(task, digest)
+  cancelPlanner(db, taskId)
   db.db.prepare('UPDATE tasks SET approved_at=? WHERE id=?').run(now, taskId)
   const save = db.db.prepare(
     'UPDATE task_subgoals SET approved_command_hash=? WHERE task_id=? AND id=?',
@@ -71,7 +58,31 @@ export function approveGates(db: BoardDatabase, taskId: string, now: number, dig
   }
 }
 
+/** Retire only the outstanding review. Previously rejected rounds and their issue ledger survive. */
+export function discardOpenReviews(db: BoardDatabase, taskId: string, now: number): void {
+  db.db.prepare(`UPDATE task_subgoals SET status='open', attempt_count=MAX(0,attempt_count-1),
+    last_gate_receipt_json=NULL, input_fingerprints_json=NULL WHERE task_id=? AND status='verifying'`).run(taskId)
+  db.db.prepare("UPDATE task_baton_queue SET state='cancelled', finished_at=? WHERE task_id=? AND kind='review' AND state IN ('pending','claimed')")
+    .run(now, taskId)
+}
+
 export function revokeGates(db: BoardDatabase, taskId: string, now: number, returnToDraft = false): void {
+  cancelPlanner(db, taskId)
+  cancelPreparation(db, taskId)
+  cancelReviewLaunch(db, taskId, true)
+  withdrawExecutions(db, taskId, now)
+  discardOpenReviews(db, taskId, now)
+  // Withhold step-derived reminders with the plan. Keep separate card timers intact.
+  const rule = db.getTask(taskId)?.schedule
+  if (rule?.reminderStepId && (rule.enabled || rule.snoozedReminderAt !== undefined || rule.deferredDispatch?.enabled)) {
+    db.db.prepare('UPDATE tasks SET schedule_json=? WHERE id=?').run(JSON.stringify({
+      ...rule, enabled: false, suspendedStepAt: rule.nextRunAt ?? rule.suspendedStepAt, nextRunAt: undefined, snoozedReminderAt: undefined,
+      // A future approval must not silently start a dispatch held under a previous contract.
+      deferredDispatch: rule.deferredDispatch && {
+        ...rule.deferredDispatch, enabled: false, missedSlotAt: undefined, nextRunAt: undefined,
+      },
+    }), taskId)
+  }
   db.db.prepare('UPDATE tasks SET approved_at=NULL WHERE id=?').run(taskId)
   if (returnToDraft) {
     db.db.prepare("UPDATE tasks SET phase='todo', sub_phase='draft', status='pending', blocked_reason=NULL, updated_at=? WHERE id=?")
@@ -126,8 +137,10 @@ export function gateOutputTail(output: string): string {
 type CommandResult = Pick<GateReceipt, 'exitCode' | 'timedOut' | 'outputTail'>
 
 /** Only the exact approved command reaches a shell. No prompt, path or argument interpolation. */
-function runApprovedCommand(cmd: string, cwd: string, timeoutMs: number): Promise<CommandResult> {
-  return new Promise((resolveResult) => {
+function runApprovedCommand(
+  cmd: string, cwd: string, timeoutMs: number, isCurrent: () => boolean,
+): Promise<CommandResult> {
+  return new Promise((resolveResult, reject) => {
     let output = ''
     let timedOut = false
     const windows = process.platform === 'win32'
@@ -139,22 +152,39 @@ function runApprovedCommand(cmd: string, cwd: string, timeoutMs: number): Promis
     const append = (chunk: string) => { output = (output + chunk).slice(-MAX_OUTPUT_CHARS) }
     child.stdout.setEncoding('utf8').on('data', append)
     child.stderr.setEncoding('utf8').on('data', append)
-    const timer = setTimeout(() => {
-      timedOut = true
+    let withdrawn = false
+    const stop = () => {
+      clearTimeout(timer)
+      clearInterval(watch)
       stopProcessTree(child)
       // Descendants with inherited pipes cannot hold an MCP request forever.
       child.stdout.destroy()
       child.stderr.destroy()
+    }
+    const timer = setTimeout(() => {
+      timedOut = true
+      stop()
     }, timeoutMs)
+    // Limited to the lifetime of this MCP child. The window changing the task may
+    // use another connection or process, so in-memory cancellation alone is insufficient.
+    const watch = setInterval(() => {
+      try { if (isCurrent()) return } catch { /* no longer able to confirm ownership */ }
+      withdrawn = true
+      stop()
+    }, 250)
+    watch.unref()
     child.on('error', (err) => append(err.message))
     child.on('close', (exitCode) => {
       clearTimeout(timer)
+      clearInterval(watch)
+      if (withdrawn) return reject(new DomainError('gate-changed', 'The running check lost its approval.'))
       resolveResult({ exitCode, timedOut, outputTail: gateOutputTail(output) })
     })
   })
 }
 
 export interface GateClaim {
+  executionId?: string
   inputs?: StepInput[]
   lease: string
   receipt: GateReceipt
@@ -180,13 +210,41 @@ export class SubgoalGateVerifier {
     return !!this.db.db.prepare('SELECT 1 FROM task_subgoals WHERE task_id=? AND gate_lease IS NOT NULL').get(taskId)
   }
 
-  async verify(taskId: string, subgoalId: string): Promise<GateClaim> {
+  private startCheck(
+    task: TaskRecord, step: SubgoalRecord, lease: string, executionId: string | undefined, cwd: string,
+    planReceipt?: string | null,
+  ): Promise<CommandResult> {
+    const approvedAt = task.approvedAt
+    const command = step.verifyCmd
+    if (!command || approvedAt === undefined) throw new DomainError('gate-changed', 'No approved command to launch.')
+    const check = this.db.db.prepare(`SELECT 1 FROM task_subgoals s JOIN tasks t ON t.id=s.task_id
+      WHERE s.task_id=? AND s.id=? AND s.gate_lease=? AND s.approved_command_hash=? AND t.approved_at=?
+        AND t.archived_at IS NULL AND t.phase NOT IN ('closed','on_hold')
+        AND (SELECT e.id FROM task_executions e WHERE e.task_id=t.id AND e.ended_at IS NULL
+          AND (e.subgoal_id IS NULL OR e.subgoal_id=s.id)) IS ?`)
+    const hash = commandHash(task, step)
+    // Interactive checks are bound to the human's displayed plan throughout execution.
+    // Automatic checks continue to follow their own assignment and command lease.
+    const isCurrent = () => Boolean(check.get(task.id, step.id, lease, hash, approvedAt, executionId ?? null)) &&
+      (planReceipt === undefined || this.db.getTask(task.id)?.planReceipt === planReceipt)
+    // Input fingerprinting can yield to a withdrawal. Keep only the final check and
+    // synchronous spawn under the write lock, never the lifetime of the subprocess.
+    const { pending } = this.db.inTransaction(() => {
+      if (!isCurrent()) throw new DomainError('gate-changed', 'The check was withdrawn before launch.')
+      return { pending: runApprovedCommand(command, cwd, this.timeoutMs, isCurrent) }
+    })
+    return pending
+  }
+
+  async verify(taskId: string, subgoalId: string, assignment?: TaskAssignment, planReceipt?: string | null): Promise<GateClaim> {
     const lease = randomUUID()
     const { task, sg } = this.db.inTransaction(() => {
+      assertAssignment(this.db, taskId, assignment)
       const task = this.db.getTask(taskId)
       const sg = task?.subgoals.find((s) => s.id === subgoalId)
       if (!task || !sg) throw new DomainError('subgoal-not-found', 'No such subgoal.')
-      if (task.phase === 'closed' || task.archivedAt !== undefined || sg.status === 'done') {
+      if (planReceipt !== undefined) checkDisplayedPlan(task, planReceipt)
+      if (task.phase === 'closed' || task.phase === 'on_hold' || task.archivedAt !== undefined || sg.status === 'done') {
         throw new DomainError('gate-inactive', 'This step is no longer open.')
       }
       if (task.runScope && !availableSteps(task).some((s) => s.id === subgoalId)) {
@@ -207,21 +265,22 @@ export class SubgoalGateVerifier {
       if (!claim.changes) throw new DomainError('gate-running', 'Verification is already in progress.')
       return { task, sg }
     })
+    const run = task.executions.find((e) => (!e.subgoalId || e.subgoalId === sg.id) && e.endedAt === undefined)
     const attempt = (sg.attemptCount ?? 0) + 1
     let inputs: StepInput[] | undefined
     const result = (passed: boolean, summary: string, extra: Partial<GateReceipt> = {}): GateClaim => ({
-      lease, inputs: passed ? inputs : undefined, receipt: { passed, summary, attempt, checkedAt: this.now(), ...extra },
+      lease, executionId: run?.id, inputs: passed ? inputs : undefined, receipt: { passed, summary, attempt, checkedAt: this.now(), ...extra },
     })
     try {
       if (tracksInputs(task, sg)) {
         inputs = await captureInputs(task, sg)
-        const run = task.executions.find((e) => e.subgoalId === sg.id && e.endedAt === undefined)
         checkInputSnapshot(run?.contractSnapshot?.inputFingerprints, inputs)
       }
       const refs = sg.expectedRefs ?? []
       if (!sg.verifyCmd && !refs.length) return result(true, 'No automated checks configured.')
       const cwd = executionDirectory(task, sg)
-      const command: CommandResult & Pick<GateReceipt, 'submittedFiles'> = sg.verifyCmd ? await runApprovedCommand(sg.verifyCmd, cwd, this.timeoutMs) : {}
+      const command: CommandResult & Pick<GateReceipt, 'submittedFiles'> = sg.verifyCmd
+        ? await this.startCheck(task, sg, lease, run?.id, cwd, planReceipt) : {}
       if (command.timedOut) return result(false, 'Verification timed out.', command)
       if (sg.verifyCmd && command.exitCode !== 0) return result(false, 'Verification command failed.', command)
       if (inputs && sg.verifyCmd) checkInputSnapshot(inputs, await captureInputs(task, sg))
@@ -237,12 +296,25 @@ export class SubgoalGateVerifier {
       }
       return result(true, 'Verification passed.', command)
     } catch (error) {
+      if (error instanceof DomainError && error.code === 'gate-changed') {
+        this.release(taskId, subgoalId, lease)
+        if (planReceipt !== undefined) {
+          const current = this.db.getTask(taskId)
+          if (current) checkDisplayedPlan(current, planReceipt)
+        }
+        throw error
+      }
       return result(false, error instanceof DomainError ? error.message : 'Cannot access the verification workspace or run the command.')
     }
   }
 
   /** Call inside the state transition transaction. Ignore results for a superseded plan. */
   record(taskId: string, subgoalId: string, claim: GateClaim): void {
+    // Cancellation, retry or a baton can replace a worker without changing the command itself.
+    const current = this.db.db.prepare(
+      "SELECT id FROM task_executions WHERE task_id=? AND ended_at IS NULL AND (COALESCE(subgoal_id,'')='' OR subgoal_id=?)",
+    ).get(taskId, subgoalId)
+    if (current?.id !== claim.executionId) throw new DomainError('gate-changed', 'The execution changed during verification.')
     const saved = this.db.db.prepare(
       'UPDATE task_subgoals SET attempt_count=?, last_gate_receipt_json=?, input_fingerprints_json=?, ' +
       'stale_inputs_json=NULL, gate_lease=NULL, gate_started_at=NULL ' +

@@ -5,6 +5,7 @@ import { parseRunScope, type ExecutionIsolation, type SubgoalRecord, type TaskRe
 import type { BoardDatabase } from './db.ts'
 import { localToolName, readTools } from './session-policy.ts'
 import { DomainError } from './domain-error.ts'
+import { withdrawnExecution } from './withdrawn-sessions.ts'
 import { ensureTaskWorktree } from './worktree.ts'
 import { validateGatePath } from './subgoal-gate-verifier.ts'
 
@@ -125,12 +126,15 @@ export function checkIsolatedTool(
 export function checkExecutionScope(
   db: BoardDatabase, id: string, name: string, args: Record<string, unknown>, cwd?: string,
 ): void {
+  const tool = localToolName(name)
+  if (readTools.has(tool)) return
+  if (!tool.startsWith('board_app_') && withdrawnExecution(db, id)) {
+    throw new DomainError('approval-required', 'The approved task changed. Stop this turn and wait for a new assignment.')
+  }
   const run = db.db.prepare(`SELECT e.task_id, e.subgoal_id, e.isolation_json, e.run_scope, e.ended_at, t.archived_at, t.phase, t.approved_at, t.run_scope AS active_scope
     FROM task_executions e JOIN tasks t ON e.task_id=t.id WHERE e.conversation_id=?
     ORDER BY e.started_at DESC, e.rowid DESC LIMIT 1`).get(id)
   if (!run || (!run.isolation_json && !run.run_scope)) return
-  const tool = localToolName(name)
-  if (readTools.has(tool)) return
   if (run.ended_at !== null || run.archived_at !== null || run.phase === 'closed' ||
       run.phase === 'on_hold' || run.approved_at === null || run.run_scope !== run.active_scope) {
     throw new DomainError('inactive-execution', 'This assigned execution is no longer active.')

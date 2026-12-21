@@ -190,6 +190,18 @@ export type ScheduleStopReason =
   | 'skipped'
 
 export interface ScheduleRule {
+  /** Only the outer human reminder is runnable. Restore this series when the baton leaves the person. */
+  deferredDispatch?: Omit<ScheduleRule, 'deferredDispatch' | 'deferredReminder'>
+  /** The first recurring checklist alarm waits while a later step owns the timer. */
+  deferredReminder?: Omit<ScheduleRule, 'deferredDispatch' | 'deferredReminder'>
+  /** Optional owner of a synchronized human appointment. */
+  reminderStepId?: string
+  /** Preserve the exact slot on approval withdrawal, including explicit future dates. */
+  suspendedStepAt?: number
+  /** For the relative preset, evaluate the appointment start before subtracting the lead time. */
+  appointmentCron?: string
+  /** A deferred reminder, independent of the next regular slot and run count. */
+  snoozedReminderAt?: number
   enabled: boolean
   mode: ScheduleMode
   cron?: string
@@ -240,7 +252,7 @@ export interface GateReceipt {
   outputTail?: string
   missingRefs?: string[]
   reviewConversationId?: string
-  reviewState?: 'pending' | 'passed' | 'rejected' | 'needs_human'
+  reviewState?: 'pending' | 'awaiting_stop' | 'passed' | 'rejected' | 'needs_human'
   issues?: string[]
   requestedModel?: string
   actualModel?: string
@@ -298,6 +310,10 @@ export interface TaskRefRecord {
 export type ConversationRole = 'planner' | 'origin' | 'primary' | 'worker' | 'reviewer' | 'reference' | 'prep'
 
 export interface ConversationReview {
+  /** Whole-task review only. A changed execution contract invalidates the opinion. */
+  inputDigest?: string
+  stale?: boolean
+  exit?: 'completed' | 'interrupted'
   humanVerdict?: 'PASS' | 'BLOCKING'
   requestedModel: string
   actualModel?: string
@@ -309,6 +325,8 @@ export interface ConversationReview {
 }
 
 export interface ConversationLink {
+  /** Manual labels carry no independent verdict. Older links may predate turn tracking. */
+  inspectionState?: 'open' | 'ended' | 'manual'
   review?: ConversationReview
   taskId: string
   subgoalId?: string
@@ -335,6 +353,7 @@ export interface RunScopeRequest {
   expectedStepIds?: string[]
   expectedRerun?: string
   approvalDigest?: string | null
+  planReceipt?: string | null
 }
 
 export interface RunScope {
@@ -348,6 +367,8 @@ export interface RunScope {
 }
 
 export interface ExecutionContractSnapshot {
+  /** Reserved until admission. Session hooks use only the execution's live conversationId. */
+  resumeConversationId?: string
   inputFingerprints?: import('./research.ts').StepInput[]
   runScope?: RunScope
   planRevision: number
@@ -393,6 +414,8 @@ export interface ExecutionIsolation {
 }
 
 export interface ExecutionRecord {
+  /** Direct or child conversations still waiting for an answer on this live turn. */
+  pendingQuestions?: string[]
   runScope?: RunScope
   isolation?: ExecutionIsolation
   id: string
@@ -494,6 +517,10 @@ export interface SubgoalRollup {
   readyForReview: boolean
 }
 
+export const TASK_TEXT_FIELDS = ['title', 'description', 'prompt', 'nextAction', 'userNotes'] as const
+export type TaskTextField = typeof TASK_TEXT_FIELDS[number]
+export type TextReceipts = Partial<Record<TaskTextField, string>>
+
 export interface TaskRecord {
   research?: import('./research.ts').ResearchBrief
   researchBranches?: import('./research.ts').ResearchBranch[]
@@ -505,6 +532,10 @@ export interface TaskRecord {
   /** Independent of the visible phase. Only human actions approve a staged task. */
   approvedAt?: number
   approvalDigest?: string
+  /** The plan displayed in this snapshot. New approval cycles issue fresh receipts. */
+  planReceipt?: string
+  /** Per-field versions allow independent edits in two windows. */
+  textReceipts?: TextReceipts
   id: string
   title: string
   /** Concise 1-3 sentence brief summary (<=200 chars recommended) covering Why -> What -> Done. */
@@ -524,6 +555,12 @@ export interface TaskRecord {
   nextAction?: string
   dueAt?: number
   reminderAt?: number
+  /** An appointment shown for compatibility, never a second one-time alarm. */
+  reminderFromSchedule?: boolean
+  /** Opaque receipt for acknowledging only the reminder visible in this snapshot. */
+  reminderReceipt?: string
+  /** Opaque version of the schedule and the task shown to the user. */
+  scheduleReceipt?: string
   remindedAt?: number
   sortOrder: number
   writeGate: WriteGateMode
@@ -554,6 +591,8 @@ export interface TaskRecord {
   subgoalRollup: SubgoalRollup
   refs: TaskRefRecord[]
   conversations: ConversationLink[]
+  /** Only the read-only planner still assigned to this exact idea. History stays linked separately. */
+  plannerConversationId?: string
   executions: ExecutionRecord[]
   comments?: TaskCommentRecord[]
   userMarks?: TaskUserMarks
@@ -637,12 +676,34 @@ export function reconcilePhaseStatus(
   return { phase, subPhase: resolvedSub, status }
 }
 
+export function askingExecution(task: Partial<Pick<TaskRecord, 'executions'>>): ExecutionRecord | undefined {
+  return task.executions?.find((e) => e.endedAt === undefined && e.pendingQuestions?.length)
+}
+
 export function hasOpenExecution(task: Pick<TaskRecord, 'executions'>): boolean {
   return task.executions.some((e) => e.endedAt === undefined)
 }
 
 export function isRecurringSchedule(schedule?: Pick<ScheduleRule, 'mode'>): boolean {
   return Boolean(schedule && (schedule.mode === 'cron' || schedule.mode === 'after_completion'))
+}
+
+type RoundTask = { taskKind?: TaskKind; phase: string; subPhase?: string; schedule?: ScheduleRule }
+
+/** The first checklist alarm owns the series even while a later step owns the timer. */
+export function personalSeries(task: RoundTask) {
+  const series = task.schedule?.deferredReminder ?? task.schedule
+  if (task.taskKind === 'human' && series?.action === 'remind' && isRecurringSchedule(series) &&
+      (task.phase === 'needs_you' || (task.phase === 'todo' && task.subPhase === 'ready'))) return series
+}
+
+/** A card can finish a live round only at a personal reminder or a submitted review.
+ * An intermediate human baton must return to its worker, never reset the series. */
+export function activeRoundKind(task: RoundTask): 'personal' | 'review' | undefined {
+  if (task.schedule?.deferredDispatch || task.subPhase === 'permission_pending') return
+  if (personalSeries(task)?.enabled) return 'personal'
+  if (task.phase === 'needs_you' && task.subPhase === 'review' &&
+      task.schedule?.enabled && isRecurringSchedule(task.schedule)) return 'review'
 }
 
 /**

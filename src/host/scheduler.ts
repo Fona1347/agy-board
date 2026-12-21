@@ -244,7 +244,12 @@ export class BoardScheduler {
   }
 
   async tick(): Promise<{ firedReminders: string[]; firedSchedules: string[] }> {
-    if (this.ticking) return { firedReminders: [], firedSchedules: [] }
+    if (this.ticking) {
+      // Keep heartbeating while a slow asynchronous file scan or launch is in flight.
+      // Never reclaim an expired lease here or restart work after stop().
+      if (this.timer && this.owner.isOwner()) this.owner.tryAcquireOrRenew()
+      return { firedReminders: [], firedSchedules: [] }
+    }
     if (!this.owner.tryAcquireOrRenew()) {
       return { firedReminders: [], firedSchedules: [] }
     }

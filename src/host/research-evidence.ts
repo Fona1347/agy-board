@@ -8,19 +8,50 @@ import { executionDirectory } from './gate-paths.ts'
 import { evidencePath, sameFile } from './research-files.ts'
 
 type Source = Pick<StepInput, 'path' | 'sourceStepId'>
-export type InputReadCache = Map<string, EvidenceFile>
+const READ_CHUNK = 256 * 1024
+const FULL_RECHECK_MS = 5 * 60 * 1000
+export interface InputReadCache {
+  get(key: string, reusable?: boolean): EvidenceFile | undefined
+  set(key: string, file: EvidenceFile): void
+}
+
+/** In-memory only. Keep large-file hashes from the last scheduler pass, never from
+ * a task submission. Drop unwatched entries and periodically re-read even unchanged files. */
+export class ScheduledInputHashes {
+  private recent = new Map<string, { file: EvidenceFile; readAt: number }>()
+
+  beginScan(now: number): InputReadCache {
+    const previous = this.recent
+    const retained: typeof this.recent = new Map()
+    this.recent = retained
+    const current = new Map<string, EvidenceFile>()
+    return {
+      get(key, reusable) {
+        if (!reusable || current.has(key)) return current.get(key)
+        const entry = previous.get(key)
+        if (!entry || now < entry.readAt || now - entry.readAt >= FULL_RECHECK_MS) return
+        retained.set(key, entry)
+        return entry.file
+      },
+      set(key, file) {
+        current.set(key, file)
+        if (file.bytes > READ_CHUNK) retained.set(key, { file, readAt: now })
+      },
+    }
+  }
+}
 
 /** Hash in bounded chunks off the Stop path. Detect a replacement before or during the read. */
 async function fingerprint(root: string, path: string, cache: InputReadCache): Promise<EvidenceFile> {
   const { absolute, stat } = evidencePath(root, path)
   const key = JSON.stringify([absolute, stat.dev, stat.ino, stat.size, stat.ctimeMs, stat.mtimeMs])
-  const previous = cache.get(key)
-  if (previous) return previous
+  const previous = cache.get(key, stat.size > READ_CHUNK && stat.ino > 0 && stat.ctimeMs > 0)
+  if (previous) return previous.path === path ? previous : { ...previous, path }
   const handle = await open(absolute, 'r')
   const changed = () => new DomainError('unstable-input', 'The file changed while reading ' + path)
   try {
     if (!sameFile(stat, await handle.stat())) throw changed()
-    const chunk = Buffer.allocUnsafe(Math.min(stat.size, 256 * 1024))
+    const chunk = Buffer.allocUnsafe(Math.min(stat.size, READ_CHUNK))
     const hash = createHash('sha256')
     let offset = 0
     while (offset < stat.size) {

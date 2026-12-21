@@ -3,6 +3,7 @@ import { samplePath } from './fixture-paths.ts'
 import '@testing-library/jest-dom/vitest'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { TaskDetailView } from '../src/client/components/TaskDetailDrawer.tsx'
 import { App } from '../src/client/App.tsx'
 import { FocusView } from '../src/client/components/FocusView.tsx'
 import { ListView } from '../src/client/components/ListView.tsx'
@@ -296,8 +297,41 @@ describe('Review Receipt UI: FocusView, TaskCard, ListView, and TaskDetailDrawer
     expect(container).not.toHaveTextContent('AI 回执')
   })
 
+  it('offers the accepted branch on a closed card with no other alerts and sends its receipt only on confirmation', async () => {
+    const task = buildReceiptSnapshot().tasks[0]
+    task.phase = 'closed'
+    task.subPhase = 'done'
+    task.status = 'done'
+    task.approvedAt = task.createdAt
+    task.blockedReason = undefined
+    task.planReceipt = 'accepted'
+    task.executions[0].isolation = {
+      worktreeBranch: task.worktreeBranch, worktreePath: task.worktreePath, workspacePath: task.workspacePath,
+    }
+    const calls: unknown[] = []
+    globalThis.fetch = vi.fn(async (url: RequestInfo | URL, options?: RequestInit) => {
+      if (String(url).includes('/worktree/merge')) {
+        calls.push(JSON.parse(String(options?.body)))
+        task.executions[0].isolation!.mergedAt = Date.now()
+      }
+      return new Response(JSON.stringify({ task, events: [] }))
+    })
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true)
+    try {
+      render(<TaskDetailView task={task} locale="en" workspaces={[]} recentConversations={[]}
+        sessionDefaultPermission="read-only" onClose={vi.fn()} onTaskUpdated={vi.fn()} onToast={vi.fn()} />)
+      const merge = await screen.findByRole('button', { name: 'Merge accepted branches' })
+      fireEvent.click(merge)
+      expect(calls).toHaveLength(0)
+      fireEvent.click(merge)
+      await waitFor(() => expect(calls).toEqual([{ taskId: task.id, includeChanges: true, planReceipt: 'accepted' }]))
+      await waitFor(() => expect(screen.queryByRole('button', { name: 'Merge accepted branches' })).toBeNull())
+    } finally { confirm.mockRestore() }
+  })
+
   it('suppresses boilerplate AlertTriangle callout, elevates receipt to Tab 1, and dispatches on-demand Adversarial Review', async () => {
     const snap = buildReceiptSnapshot()
+    snap.tasks[0].planReceipt = 'result-on-screen'
     let dispatchedReview = false
 
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -312,8 +346,9 @@ describe('Review Receipt UI: FocusView, TaskCard, ListView, and TaskDetailDrawer
         return new Response(JSON.stringify({ task: snap.tasks[0], events: [] }), { status: 200 })
       }
       if (url.includes('/api/tasks/review/dispatch')) {
-        const body = JSON.parse(String(init?.body)) as { taskId: string }
+        const body = JSON.parse(String(init?.body)) as { taskId: string; planReceipt?: string }
         expect(body.taskId).toBe('t-code-review')
+        expect(body.planReceipt).toBe('result-on-screen')
         dispatchedReview = true
         snap.tasks[0] = {
           ...snap.tasks[0],
@@ -326,6 +361,7 @@ describe('Review Receipt UI: FocusView, TaskCard, ListView, and TaskDetailDrawer
               linkedAt: Date.now(),
               title: '[Review] Code Change Review Task',
               summary: 'CONCERNS: Edge case found on empty ref list.',
+              review: { planRevision: 2, requestedModel: 'review-pro', actualModel: 'light', modelDowngraded: true },
               isIdle: true,
             },
           ],
@@ -365,5 +401,9 @@ describe('Review Receipt UI: FocusView, TaskCard, ListView, and TaskDetailDrawer
     expect(within(drawer).getByTestId('detail-reviewer-summary')).toHaveTextContent(
       'CONCERNS: Edge case found on empty ref list.',
     )
+    expect(within(drawer).getByTestId('detail-primary-cta')).toHaveTextContent('查看复核意见')
+    expect(within(drawer).queryByText('直接验收')).toBeNull()
+    expect(advBtn.closest('.detail-status-banner')).toHaveClass('is-warn')
+    expect(drawer).toHaveTextContent('复核 · 请求 review-pro → 实跑 light')
   })
 })

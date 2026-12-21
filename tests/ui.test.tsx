@@ -4,6 +4,7 @@ import '@testing-library/jest-dom/vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { App } from '../src/client/App.tsx'
+import { ListView } from '../src/client/components/ListView.tsx'
 import { KanbanView } from '../src/client/components/KanbanView.tsx'
 import { NewTaskModal, type NewTaskPayload } from '../src/client/components/NewTaskModal.tsx'
 import { RefPreviewModal } from '../src/client/components/RefPreviewModal.tsx'
@@ -1367,6 +1368,82 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('resets deletion when the selected IDs change and rejects an old group after refresh', async () => {
+    const snap = buildSampleSnapshot()
+    const tasks: TaskRecord[] = ['First', 'Second'].map(title => ({
+      ...snap.tasks[1], title, id: title, phase: 'todo', subPhase: 'ready', planReceipt: title + '-old',
+    }))
+    const onToast = vi.fn()
+    const requests: Array<Record<string, unknown>> = []
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      requests.push(JSON.parse(String(init?.body)))
+      return Response.json({ error: 'approval-changed: Refresh this task.' }, { status: 409 })
+    }) as unknown as typeof fetch
+    const list = (rows: TaskRecord[]) => <ListView
+      tasks={rows} workspaces={snap.workspaces} recentConversations={[]} activeWorkspacePaths={[]}
+      hasActiveFilter={false} locale="en" now={snap.serverTime} groupBy="status" isNarrow={false}
+      selectedTask={null} sessionDefaultPermission="read-only" onChangeGroupBy={vi.fn()} onSelectTask={vi.fn()}
+      onCreateInWorkspace={vi.fn()} onToggleManualComplete={vi.fn()} onTaskUpdated={async () => {}} onToast={onToast}
+    />
+    const { rerender } = render(list(tasks))
+    const select = (name: string) => fireEvent.click(screen.getByRole('checkbox', { name: 'Select ' + name }))
+    const press = (name: string) => fireEvent.click(within(screen.getByTestId('list-batch-bar')).getByRole('button', { name }))
+    select('First')
+    press('Delete')
+    select('Second')
+    press('Delete')
+    select('First')
+    select('First')
+    press('Delete')
+    expect(requests).toEqual([])
+    rerender(list(tasks.map(t => ({ ...t, planReceipt: t.id + '-new' }))))
+    press('Confirm Delete')
+    await waitFor(() => expect(onToast).toHaveBeenCalledWith(expect.stringContaining('Select the tasks again')))
+    expect(requests).toEqual([expect.objectContaining({
+      action: 'delete', planReceipts: { First: 'First-old', Second: 'Second-old' },
+    })])
+    expect(screen.queryByTestId('list-batch-bar')).not.toBeInTheDocument()
+  })
+
+  it.each(['range', 'group'] as const)('keeps the original selection on refresh and %s extension', async extend => {
+    const snap = buildSampleSnapshot()
+    const tasks: TaskRecord[] = ['First', 'Second', 'Third'].map((title, i) => ({
+      ...snap.tasks[1], title, id: title, dueAt: snap.serverTime + 10_000 + i,
+      phase: 'todo', subPhase: 'draft', planReceipt: title + '-old',
+    }))
+    const onToast = vi.fn()
+    const requests: Array<Record<string, unknown>> = []
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      requests.push(JSON.parse(String(init?.body)))
+      return Response.json({
+        ok: true, action: 'set_sub_phase', affectedIds: ['Second', 'Third'], skippedIds: ['First'], tasks: [],
+      })
+    }) as unknown as typeof fetch
+    const list = (rows: TaskRecord[]) => <ListView
+      tasks={rows} workspaces={snap.workspaces} recentConversations={[]} activeWorkspacePaths={[]}
+      hasActiveFilter={false} locale="en" now={snap.serverTime} groupBy="status" isNarrow={false}
+      selectedTask={null} sessionDefaultPermission="read-only" onChangeGroupBy={vi.fn()} onSelectTask={vi.fn()}
+      onCreateInWorkspace={vi.fn()} onToggleManualComplete={vi.fn()} onTaskUpdated={async () => {}} onToast={onToast}
+    />
+    const { rerender, container } = render(list(tasks))
+    const select = (name: string) => screen.getByRole('checkbox', { name: 'Select ' + name })
+    fireEvent.click(select('First'))
+    rerender(list(tasks.map(t => ({ ...t, planReceipt: t.id + '-new' }))))
+    if (extend === 'range') fireEvent.click(select('Third'), { shiftKey: true })
+    else fireEvent.click(container.querySelector('.list-group-select-btn')!)
+    const approve = () => fireEvent.click(screen.getByRole('button', { name: 'Set Ready' }))
+    approve()
+    await waitFor(() => expect(onToast).toHaveBeenCalledWith('Approved 2. Review 1 individually.'))
+    expect(requests[0]).toMatchObject({
+      taskIds: ['First', 'Second', 'Third'], action: 'set_sub_phase', subPhase: 'ready',
+      planReceipts: { First: 'First-old', Second: 'Second-new', Third: 'Third-new' },
+    })
+    expect(screen.queryByTestId('list-batch-bar')).not.toBeInTheDocument()
+    fireEvent.click(select('First'))
+    approve()
+    await waitFor(() => expect(requests[1]).toMatchObject({ taskIds: ['First'], planReceipts: { First: 'First-new' } }))
   })
 
   it('supports ListView 4-axis grouping (workspace/status/schedule/tag), sort, Ready<->Backlog toggle, Shift+Click multi-select, Batch Bar, and Arrow stepping', async () => {

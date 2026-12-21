@@ -20,7 +20,9 @@ import type {
   SubgoalRecord,
   TaskRecord,
 } from '../../core/types.ts'
+import { appointmentStart, BEFORE_SLOT } from '../../core/schedule.ts'
 import type { Locale } from '../i18n.ts'
+import { useDraftField, useReportDirty } from '../useDraftField.ts'
 import { GateControls, type GateControlProps, type StepGatePatch } from './RunnerControls.tsx'
 
 export interface StepInspectorProps extends GateControlProps {
@@ -29,11 +31,12 @@ export interface StepInspectorProps extends GateControlProps {
   index: number
   total: number
   refs: TaskRecord['refs']
-  taskPrompt?: string
   linkedConv?: ConversationLink
   locale: Locale
   busy?: boolean
   disabledDispatch?: boolean
+  preparationHint?: string
+  removalLock?: 'assigned' | 'selection'
   onUpdateSubgoal: (
     patch: StepGatePatch & {
       title?: string
@@ -59,11 +62,11 @@ export interface StepInspectorProps extends GateControlProps {
 
 const REMINDER_PRESETS: ReadonlyArray<{ labelZh: string; labelEn: string; value: string }> = [
   { labelZh: '不提醒', labelEn: 'None', value: '' },
-  { labelZh: '提前 30m', labelEn: '-30m', value: 'offset:-30m' },
+  { labelZh: '提前 30 分钟', labelEn: '30 min before', value: BEFORE_SLOT },
   { labelZh: '14:00', labelEn: '14:00', value: '14:00' },
   { labelZh: '15:30', labelEn: '15:30', value: '15:30' },
   { labelZh: '19:00', labelEn: '19:00', value: '19:00' },
-  { labelZh: '明早 09:00', labelEn: '09:00', value: '09:00' },
+  { labelZh: '09:00', labelEn: '09:00', value: '09:00' },
 ]
 
 const CYCLE_OPTIONS: ReadonlyArray<{ value: RemindCycle; zh: string; en: string }> = [
@@ -85,15 +88,18 @@ export function StepInspector({
   steps,
   maxAttempts,
   onVerdict,
+  onDirtyChange,
+  taskId,
   subgoal,
   index,
   total,
   refs,
-  taskPrompt,
   linkedConv,
   locale,
   busy = false,
   disabledDispatch = false,
+  preparationHint,
+  removalLock,
   onUpdateSubgoal,
   onMove,
   onDelete,
@@ -103,27 +109,17 @@ export function StepInspector({
   onJumpSession,
 }: StepInspectorProps) {
   const containerRef = useRef<HTMLDivElement>(null)
-  const [titleDraft, setTitleDraft] = useState(subgoal.title)
-  const [stepNoteDraft, setStepNoteDraft] = useState(subgoal.stepNote ?? '')
-  const [stepPromptDraft, setStepPromptDraft] = useState(subgoal.stepPrompt ?? taskPrompt ?? '')
-  const [timeSlotDraft, setTimeSlotDraft] = useState(subgoal.timeSlot ?? '')
-  const [sandboxDraft, setSandboxDraft] = useState(subgoal.sandboxDir ?? '')
-
-  useEffect(() => {
-    setTitleDraft(subgoal.title)
-    setStepNoteDraft(subgoal.stepNote ?? '')
-    setStepPromptDraft(subgoal.stepPrompt ?? taskPrompt ?? '')
-    setTimeSlotDraft(subgoal.timeSlot ?? '')
-    setSandboxDraft(subgoal.sandboxDir ?? '')
-  }, [
-    subgoal.id,
-    subgoal.title,
-    subgoal.stepNote,
-    subgoal.stepPrompt,
-    subgoal.timeSlot,
-    subgoal.sandboxDir,
-    taskPrompt,
-  ])
+  const owner = taskId + '/' + subgoal.id
+  const [titleDraft, setTitleDraft] = useDraftField(owner, subgoal.title)
+  const [stepNoteDraft, setStepNoteDraft] = useDraftField(owner, subgoal.stepNote ?? '')
+  const [stepPromptDraft, setStepPromptDraft] = useDraftField(owner, subgoal.stepPrompt ?? '')
+  const [timeSlotDraft, setTimeSlotDraft] = useDraftField(owner, subgoal.timeSlot ?? '')
+  const [sandboxDraft, setSandboxDraft] = useDraftField(owner, subgoal.sandboxDir ?? '')
+  const [gateDirty, setGateDirty] = useState(false)
+  const dirty = gateDirty || titleDraft.trim() !== subgoal.title ||
+    stepNoteDraft.trim() !== (subgoal.stepNote ?? '') || stepPromptDraft.trim() !== (subgoal.stepPrompt ?? '') ||
+    timeSlotDraft.trim() !== (subgoal.timeSlot ?? '') || sandboxDraft.trim() !== (subgoal.sandboxDir ?? '')
+  useReportDirty(dirty, onDirtyChange)
 
   useEffect(() => {
     const el = containerRef.current
@@ -139,8 +135,17 @@ export function StepInspector({
   }, [subgoal.id])
 
   const isZh = locale === 'zh'
+  const editingDisabled = busy || subgoal.status === 'verifying'
+  const deleteHint = removalLock === 'assigned'
+    ? (isZh ? '请等当前步骤结束或先停止执行' : 'Finish or stop this worker before deleting the step')
+    : removalLock === 'selection'
+      ? (isZh ? '请先解除选步范围' : 'Release the selected range before deleting a step')
+      : (isZh ? '删除步骤' : 'Delete step')
   const assignee: StepAssignee = subgoal.assignee ?? 'agent'
   const curReminder = subgoal.reminderTime ?? ''
+  const validSlot = appointmentStart(timeSlotDraft) !== undefined
+  const slotHint = isZh ? '先填写预约开始时间，例如 14:30-16:30' : 'Set the start time first, e.g. 14:30-16:30'
+  const invalidOffset = curReminder === BEFORE_SLOT && Boolean(timeSlotDraft.trim()) && !validSlot
   const curCycle: RemindCycle = subgoal.remindCycle ?? 'once'
   const curTrigger: HandoffTrigger = subgoal.handoffTrigger ?? 'manual'
 
@@ -170,6 +175,7 @@ export function StepInspector({
         <input
           type="text"
           data-role="subgoal-title-input"
+          disabled={editingDisabled}
           aria-label={isZh ? '编辑子目标标题' : 'Edit step title'}
           className="step-title-input"
           value={titleDraft}
@@ -199,7 +205,7 @@ export function StepInspector({
                 type="button"
                 data-assignee-opt="agent"
                 className={`seg-btn seg-btn-compact${assignee === 'agent' ? ' active' : ''}`}
-                disabled={busy}
+                disabled={editingDisabled}
                 onClick={() => {
                   if (assignee !== 'agent') void onUpdateSubgoal({ assignee: 'agent' })
                 }}
@@ -211,7 +217,7 @@ export function StepInspector({
                 type="button"
                 data-assignee-opt="human"
                 className={`seg-btn seg-btn-compact${assignee === 'human' ? ' active' : ''}`}
-                disabled={busy}
+                disabled={editingDisabled}
                 onClick={() => {
                   if (assignee !== 'human') void onUpdateSubgoal({ assignee: 'human' })
                 }}
@@ -225,7 +231,7 @@ export function StepInspector({
               type="button"
               data-role="subgoal-req-toggle"
               className={`choice-chip${subgoal.required ? ' is-on' : ''}`}
-              disabled={busy}
+              disabled={editingDisabled}
               onClick={() => void onUpdateSubgoal({ required: !subgoal.required })}
             >
               <span>{subgoal.required ? (isZh ? '必达项' : 'Required') : isZh ? '可选项' : 'Optional'}</span>
@@ -239,7 +245,7 @@ export function StepInspector({
               className="choice-chip"
               title={isZh ? '上移步骤' : 'Move up'}
               aria-label={isZh ? '上移步骤' : 'Move up'}
-              disabled={busy || index <= 0}
+              disabled={busy || removalLock === 'selection' || index <= 0}
               onClick={() => void onMove(-1)}
             >
               <ArrowUp size={11} />
@@ -250,7 +256,7 @@ export function StepInspector({
               className="choice-chip"
               title={isZh ? '下移步骤' : 'Move down'}
               aria-label={isZh ? '下移步骤' : 'Move down'}
-              disabled={busy || index >= total - 1}
+              disabled={busy || removalLock === 'selection' || index >= total - 1}
               onClick={() => void onMove(1)}
             >
               <ArrowDown size={11} />
@@ -259,9 +265,9 @@ export function StepInspector({
               type="button"
               data-role="subgoal-delete"
               className="choice-chip is-danger"
-              title={isZh ? '删除步骤' : 'Delete step'}
-              aria-label={isZh ? '删除步骤' : 'Delete step'}
-              disabled={busy}
+              title={deleteHint}
+              aria-label={deleteHint}
+              disabled={busy || Boolean(removalLock)}
               onClick={() => void onDelete()}
             >
               <Trash2 size={11} />
@@ -272,7 +278,7 @@ export function StepInspector({
       </div>
 
       <GateControls step={subgoal} steps={steps} locale={locale} busy={busy} save={onUpdateSubgoal}
-        maxAttempts={maxAttempts} onVerdict={onVerdict} />
+        maxAttempts={maxAttempts} onVerdict={onVerdict} onDirtyChange={setGateDirty} />
 
       {assignee === 'human' ? (
         <div className="step-inspector-body">
@@ -283,22 +289,25 @@ export function StepInspector({
                 <Bell size={11} />
                 <span>{isZh ? '本步提醒（修改自动同步到日程规则）' : 'Step reminder (syncs with schedule)'}</span>
               </span>
-              {curReminder && <span className="mono">{curReminder}</span>}
+              {curReminder && curReminder !== BEFORE_SLOT && <span className="mono">{curReminder}</span>}
             </div>
             <div className="step-chip-wrap">
               {REMINDER_PRESETS.map((p) => {
                 const isActive = p.value === curReminder
+                const needsTime = p.value === BEFORE_SLOT && !validSlot
                 return (
                   <button
                     key={p.labelEn}
                     type="button"
                     data-reminder-preset={p.value}
+                    title={needsTime ? slotHint : undefined}
+                    aria-pressed={isActive}
                     className={`choice-chip${isActive ? ' is-on' : ''}`}
-                    disabled={busy}
+                    disabled={editingDisabled || needsTime}
                     onClick={() =>
                       void onUpdateSubgoal(
                         { reminderTime: p.value ? p.value : null },
-                        p.value ? (isZh ? '已更新步骤提醒并同步调度' : 'Reminder updated & synced') : isZh ? '已清除提醒' : 'Reminder cleared',
+                        p.value ? (isZh ? '已更新步骤提醒' : 'Step reminder updated') : isZh ? '已清除提醒' : 'Reminder cleared',
                       )
                     }
                   >
@@ -333,7 +342,7 @@ export function StepInspector({
                     type="button"
                     data-cycle-opt={c.value}
                     className={`choice-chip${curCycle === c.value ? ' is-on' : ''}`}
-                    disabled={busy}
+                    disabled={editingDisabled}
                     onClick={() => void onUpdateSubgoal({ remindCycle: c.value })}
                   >
                     {isZh ? c.zh : c.en}
@@ -355,7 +364,7 @@ export function StepInspector({
                     key={slot}
                     type="button"
                     className={`choice-chip mono${timeSlotDraft === slot ? ' is-on' : ''}`}
-                    disabled={busy}
+                    disabled={editingDisabled}
                     onClick={() => {
                       const nextSlot = timeSlotDraft === slot ? '' : slot
                       setTimeSlotDraft(nextSlot)
@@ -371,16 +380,19 @@ export function StepInspector({
                   style={{ width: 108, flexShrink: 0 }}
                   placeholder="14:30-16:30"
                   aria-label={isZh ? '自定义时段' : 'Custom time slot'}
+                  aria-invalid={invalidOffset}
                   value={timeSlotDraft}
                   onChange={(e) => setTimeSlotDraft(e.target.value)}
-                  onBlur={() => {
-                    const clean = timeSlotDraft.trim()
+                  onBlur={(e) => {
+                    const clean = e.currentTarget.value.trim()
+                    if (curReminder === BEFORE_SLOT && clean && appointmentStart(clean) === undefined) return
                     if (clean !== (subgoal.timeSlot ?? '')) {
                       void onUpdateSubgoal({ timeSlot: clean || null })
                     }
                   }}
                 />
               </div>
+              {invalidOffset && <span role="alert" className="text-warn">{slotHint}</span>}
             </div>
           </div>
 
@@ -429,7 +441,8 @@ export function StepInspector({
               type="button"
               data-role="step-prep-btn"
               className="btn btn-xs"
-              disabled={busy}
+              title={preparationHint}
+              disabled={editingDisabled || Boolean(preparationHint)}
               onClick={() =>
                 void onPrepStep(
                   isZh
@@ -449,12 +462,14 @@ export function StepInspector({
             <div className="step-field-label">
               <span className="step-label-with-icon">
                 <Bot size={11} />
-                <span>{isZh ? '本步 AI 执行指令' : 'Agent step instructions'}</span>
+                <span>{isZh ? '本步补充指令（选填）' : 'Additional instructions (optional)'}</span>
               </span>
               <span className="step-hint-subtle">{isZh ? '失焦自动保存' : 'Saves on blur'}</span>
             </div>
             <textarea
               data-role="step-prompt-input"
+              aria-label={isZh ? '本步补充指令' : 'Additional instructions for this step'}
+              disabled={editingDisabled}
               rows={2}
               className="step-textarea mono"
               value={stepPromptDraft}
@@ -464,7 +479,9 @@ export function StepInspector({
                   void onUpdateSubgoal({ stepPrompt: stepPromptDraft.trim() || null })
                 }
               }}
-              placeholder={isZh ? '补充本步专属执行提示词…' : 'Instructions for this step…'}
+              placeholder={subgoal.detail?.trim()
+                ? (isZh ? '留空时，AI 会按本步的「完成要求」执行。' : 'Leave blank to use the step requirements.')
+                : (isZh ? '未填写「完成要求」时，AI 会使用本步标题。' : 'Without requirements, the step title is used.')}
             />
           </div>
 
@@ -477,7 +494,7 @@ export function StepInspector({
                   type="button"
                   data-handoff-trigger={opt.value}
                   className={`choice-chip${curTrigger === opt.value ? ' is-on' : ''}`}
-                  disabled={busy}
+                  disabled={editingDisabled}
                   onClick={() => void onUpdateSubgoal({ handoffTrigger: opt.value })}
                 >
                   {isZh ? opt.zh : opt.en}
@@ -492,6 +509,7 @@ export function StepInspector({
               <input
                 type="text"
                 data-role="step-sandbox-input"
+                disabled={editingDisabled}
                 className="step-input mono"
                 readOnly={Boolean(subgoal.research)}
                 value={sandboxDraft}

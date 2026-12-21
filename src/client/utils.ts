@@ -1,10 +1,16 @@
-import type { ConversationLink, SubgoalRecord, TaskRecord, WorkspaceRecord } from '../core/types.ts'
+import { askingExecution, type ConversationLink, type SubgoalRecord, type TaskRecord, type WorkspaceRecord } from '../core/types.ts'
 import { isPathEqualOrInside, normalizeFsPath, pathComparisonKey } from '../core/workspace.ts'
 import type { Locale } from './i18n.ts'
 
 export function latestPrimaryConversation(
-  task: Pick<TaskRecord, 'conversations'>,
+  task: Pick<TaskRecord, 'conversations'> & Partial<Pick<TaskRecord, 'executions'>>,
 ): ConversationLink | undefined {
+  const live = askingExecution(task) ?? task.executions?.findLast((e) => e.endedAt === undefined && e.conversationId)
+  if (live?.conversationId) {
+    const worker = task.conversations.find((c) => c.conversationId === live.conversationId &&
+      (c.role === 'primary' || c.role === 'worker'))
+    if (worker) return worker
+  }
   const primaries = task.conversations.filter((c) => c.role === 'primary')
   if (primaries.length > 0) return primaries.at(-1)
   return task.conversations

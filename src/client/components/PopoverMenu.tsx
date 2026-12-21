@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom'
 import { Calendar, Check, ChevronDown, Clock, X } from 'lucide-react'
 import { resolveHostTimeZone, zonedEpoch, partsInZone } from '../../core/schedule.ts'
 import { dateTimeLocalToEpoch, epochToDateTimeLocal } from '../utils.ts'
+import { computeQuickOnceTimestamp, parseZonedDateInput, quickEveningLabel, zonedDateInput } from '../schedule-time.ts'
 import type { Locale } from '../i18n.ts'
 
 export interface PopoverMenuOption<T extends string = string> {
@@ -196,7 +197,7 @@ export function PopoverMenu<T extends string = string>({
                 top: coords.top,
                 left: coords.left,
                 minWidth: coords.width,
-                maxWidth: 'calc(100vw - 24px)',
+                maxWidth: `calc(100vw - ${coords.left + 12}px)`,
               }}
               onClick={(e) => e.stopPropagation()}
             >
@@ -244,6 +245,7 @@ export interface DateTimePopoverProps {
   disabled?: boolean
   testId?: string
   allowClear?: boolean
+  timeZone?: string
 }
 
 function pad2(n: number): string {
@@ -263,6 +265,7 @@ export function DateTimePopover({
   disabled = false,
   testId,
   allowClear = true,
+  timeZone,
 }: DateTimePopoverProps) {
   const [open, setOpen] = useState(false)
   const [coords, setCoords] = useState<{ top: number; left: number; width: number }>({
@@ -283,9 +286,9 @@ export function DateTimePopover({
         time: `${m[4]}:${m[5]}`,
       }
     }
-    const p = partsInZone(resolveHostTimeZone(), Date.now())
+    const p = partsInZone(timeZone || resolveHostTimeZone(), Date.now())
     return { year: p.year, month: p.month, day: p.day, time: '09:00' }
-  }, [value])
+  }, [value, timeZone])
 
   const [viewYear, setViewYear] = useState(parsedInitial.year)
   const [viewMonth, setViewMonth] = useState(parsedInitial.month)
@@ -339,16 +342,17 @@ export function DateTimePopover({
 
   const displayValue = useMemo(() => {
     if (!value.trim()) return placeholder ?? (locale === 'zh' ? '选择日期时间…' : 'Pick date & time…')
-    const ep = dateTimeLocalToEpoch(value)
+    const ep = timeZone ? parseZonedDateInput(timeZone, value) : dateTimeLocalToEpoch(value)
     if (!ep) return value
     return new Date(ep).toLocaleString(locale === 'zh' ? 'zh-CN' : 'en-US', {
       month: '2-digit',
       day: '2-digit',
       hour: '2-digit',
       minute: '2-digit',
-      hour12: false,
+      hourCycle: 'h23',
+      timeZone,
     })
-  }, [value, placeholder, locale])
+  }, [value, placeholder, locale, timeZone])
 
   const commitYmdTime = (y: number, m: number, d: number, hhmm: string) => {
     const cleanTime = /^\d{2}:\d{2}$/.test(hhmm) ? hhmm : '09:00'
@@ -356,6 +360,11 @@ export function DateTimePopover({
   }
 
   const applyQuickPreset = (kind: 'tonight' | 'tomorrow9' | 'nextMon9') => {
+    if (timeZone) {
+      onChange(zonedDateInput(timeZone, computeQuickOnceTimestamp(kind, Date.now(), timeZone)))
+      setOpen(false)
+      return
+    }
     const tz = resolveHostTimeZone()
     const now = Date.now()
     const p = partsInZone(tz, now)
@@ -445,7 +454,7 @@ export function DateTimePopover({
             >
               <div className="dt-quick-row">
                 <button type="button" className="choice-chip" onClick={() => applyQuickPreset('tonight')}>
-                  {locale === 'zh' ? '今晚 20:00' : 'Tonight 20:00'}
+                  {timeZone ? quickEveningLabel(locale, Date.now(), timeZone) : locale === 'zh' ? '今晚 20:00' : 'Tonight 20:00'}
                 </button>
                 <button type="button" className="choice-chip" onClick={() => applyQuickPreset('tomorrow9')}>
                   {locale === 'zh' ? '明早 09:00' : 'Tmrw 09:00'}

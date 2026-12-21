@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -61,11 +62,13 @@ import { requiresPermissionConfirmation } from '../../core/handover.ts'
 import {
   formatObjectiveReceipt,
   isSystemReviewBoilerplate,
+  latestReviewState,
+  reviewInUse,
   resolveReviewReceipt,
 } from '../../core/review-receipt.ts'
 import {
   CURATED_BOARD_TAGS,
-  hasOpenExecution,
+  askingExecution,
   type ConversationLink,
   type ConversationRole,
   type DiscoveredConversation,
@@ -83,6 +86,7 @@ import {
   type WorkspaceRecord,
 } from '../../core/types.ts'
 import { isPathEqualOrInside, matchWorkspaceForPath, pathComparisonKey } from '../../core/workspace.ts'
+import { plannerStopNotice } from '../planner-notice.ts'
 import {
   boardApi,
   getSidecar,
@@ -90,7 +94,8 @@ import {
   type TaskCommentRecord,
   type WorktreeDiffResponse,
 } from '../api.ts'
-import { resolveTaskCta } from '../cta.ts'
+import { exhaustedGate, hasPendingPersonalWork, isPersonalRound, needsRangeRelease, resolveTaskCta } from '../cta.ts'
+import { acceptedRoundMessage } from '../schedule-time.ts'
 import {
   formatConversationRole,
   formatPhaseLabel,
@@ -99,6 +104,7 @@ import {
   tr,
   type Locale,
 } from '../i18n.ts'
+import { undoPhase, undoPlanChange } from '../plan-undo.ts'
 import { isEditableElement, type UndoActionEntry } from '../shortcuts.ts'
 import {
   buildWorkspaceFolderChoices,
@@ -120,13 +126,17 @@ import { computeSnoozeTarget, isTaskSnoozed } from '../viewFilters.ts'
 import { MarkdownText } from './MarkdownText.tsx'
 import { DateTimePopover, PopoverMenu } from './PopoverMenu.tsx'
 import { RefPreviewModal, type PreviewData } from './RefPreviewModal.tsx'
+import { BEFORE_SLOT } from '../../core/schedule.ts'
 import { isRecurringActiveSchedule, TaskScheduleBar } from './ScheduleComposer.tsx'
 import { StatusGlyph } from './StatusGlyph.tsx'
+import { acceptedWorktrees } from '../../core/accepted-work.ts'
 import { availableSteps, hasStaleInputs, nextExecutableStep, researchNeedsCheck } from '../../core/subgoals.ts'
-import { gateLabel, modelLabel } from '../runner-display.ts'
+import { gateLabel, modelLabel, pendingQuestionLabel, reviewModelLabel } from '../runner-display.ts'
 import { ResearchBrief } from './ResearchBrief.tsx'
 import { RunScopeControl } from './RunScopeControl.tsx'
 import { RunnerSelect, type GateControlProps } from './RunnerControls.tsx'
+import { useDraftField, useReportDirty, useTextDraft } from '../useDraftField.ts'
+import { DraftConflict } from './DraftConflict.tsx'
 import { StepInspector } from './StepInspector.tsx'
 
 const SUBPHASES_BY_PHASE: Record<TaskPhase, readonly TaskSubPhase[]> = {
@@ -162,7 +172,7 @@ function formatHumanBatonPill(sg: SubgoalRecord, locale: Locale): string {
   const isZh = locale === 'zh'
   const who = isZh ? '我' : 'Me'
   if (sg.reminderTime) {
-    if (sg.reminderTime === 'offset:-30m') return isZh ? `${who} · 提前30m` : `${who} · -30m`
+    if (sg.reminderTime === BEFORE_SLOT) return isZh ? `${who} · 提前30m` : `${who} · -30m`
     return `${who} · ${sg.reminderTime}`
   }
   if (sg.timeSlot) return `${who} · ${sg.timeSlot}`
@@ -176,13 +186,16 @@ interface SortableSubgoalItemProps extends GateControlProps {
   index: number
   total: number
   refs: TaskRecord['refs']
-  taskPrompt?: string
   linkedConv?: ConversationLink
   locale: Locale
   busy: boolean
   expanded: boolean
+  pendingEdit: boolean
   disabledDispatch: boolean
+  preparationHint?: string
   selectionLocked?: boolean
+  assignedWorker: boolean
+  paused: boolean
   onToggleDone: (sg: SubgoalRecord, next: SubgoalStatus) => void
   onToggleExpand: (subgoalId: string) => void
   onUpdateSubgoal: (
@@ -202,19 +215,23 @@ function SortableSubgoalItem({
   steps,
   maxAttempts,
   onVerdict,
+  onDirtyChange,
+  pendingEdit,
   taskId,
   taskKind,
   subgoal,
   index,
   total,
   refs,
-  taskPrompt,
   linkedConv,
   locale,
   busy,
   expanded,
   disabledDispatch,
+  preparationHint,
   selectionLocked,
+  assignedWorker,
+  paused,
   onToggleDone,
   onToggleExpand,
   onUpdateSubgoal,
@@ -261,7 +278,7 @@ function SortableSubgoalItem({
           aria-checked={isDone}
           aria-label={`${locale === 'zh' ? '勾选完成' : 'Toggle done'} ${subgoal.title}`}
           data-role="subgoal-checkbox"
-          disabled={busy || subgoal.status === 'verifying'}
+          disabled={busy || pendingEdit || (paused && !isDone) || subgoal.status === 'verifying'}
           data-task-id={taskId}
           data-sub-id={subgoal.id}
           className={`sg-checkbox-btn${isDone ? ' is-checked' : ''}`}
@@ -337,17 +354,19 @@ function SortableSubgoalItem({
         <StepInspector
           steps={steps}
           maxAttempts={maxAttempts}
-          onVerdict={onVerdict}
+          onVerdict={paused || pendingEdit ? undefined : onVerdict}
+          onDirtyChange={onDirtyChange}
           taskId={taskId}
           subgoal={subgoal}
           index={index}
           total={total}
           refs={refs}
-          taskPrompt={taskPrompt}
           linkedConv={conv}
           locale={locale}
           busy={busy}
           disabledDispatch={disabledDispatch}
+          preparationHint={preparationHint}
+          removalLock={selectionLocked ? 'selection' : assignedWorker ? 'assigned' : undefined}
           onUpdateSubgoal={(patch, toastMsg) => onUpdateSubgoal(subgoal.id, { ...patch }, toastMsg)}
           onMove={(delta) => onMove(subgoal.id, delta)}
           onDelete={() => onDelete(subgoal.id)}
@@ -363,6 +382,7 @@ function SortableSubgoalItem({
 
 export interface TaskDetailViewProps {
   task: TaskRecord
+  boardRevision?: number
   allTasks?: readonly TaskRecord[]
   locale: Locale
   workspaces: WorkspaceRecord[]
@@ -388,6 +408,7 @@ export interface TaskDetailViewProps {
 
 export function TaskDetailView({
   task: initialTask,
+  boardRevision,
   allTasks,
   locale,
   workspaces,
@@ -412,33 +433,33 @@ export function TaskDetailView({
 }: TaskDetailViewProps) {
   const initialClientTask = initialTask as ClientTaskRecord
   const [task, setTask] = useState<ClientTaskRecord>(initialClientTask)
+  const detailRequest = useRef(0)
+  const detailRevision = useRef(boardRevision)
   const [events, setEvents] = useState<TaskEventRecord[]>([])
   const [comments, setComments] = useState<TaskCommentRecord[]>(initialClientTask.comments ?? [])
 
-  const [titleDraft, setTitleDraft] = useState(initialTask.title)
+  const [titleDraft, setTitleDraft, titleConflict] = useTextDraft(task.id, task.title)
   const [titleFocused, setTitleFocused] = useState(false)
   const titleInputRef = useRef<HTMLTextAreaElement>(null)
-  const [descDraft, setDescDraft] = useState(initialTask.description)
+  const [descDraft, setDescDraft, descConflict] = useTextDraft(task.id, task.description)
   const [descEditing, setDescEditing] = useState(false)
-  const [userNotesDraft, setUserNotesDraft] = useState(initialTask.userNotes ?? '')
+  const [userNotesDraft, setUserNotesDraft, userNotesConflict] = useTextDraft(task.id, task.userNotes ?? '')
   const [notesEditing, setNotesEditing] = useState(false)
-  const [promptDraft, setPromptDraft] = useState(initialTask.prompt)
+  const [promptDraft, setPromptDraft, promptConflict] = useTextDraft(task.id, task.prompt)
   const [contractEditing, setContractEditing] = useState(false)
   const [contractExpanded, setContractExpanded] = useState(false)
   const [humanPromptOpen, setHumanPromptOpen] = useState(false)
 
-  const [nextActionDraft, setNextActionDraft] = useState(initialTask.nextAction ?? '')
+  const [nextActionDraft, setNextActionDraft, nextActionConflict] = useTextDraft(task.id, task.nextAction ?? '')
   const [dueAtDraft, setDueAtDraft] = useState(epochToDateTimeLocal(initialTask.dueAt))
   const [priorityDraft, setPriorityDraft] = useState<TaskPriority>(initialTask.priority)
-  const [permissionDraft, setPermissionDraft] = useState<TaskPermission | ''>(initialTask.permission ?? '')
-  const [tagsDraft, setTagsDraft] = useState(initialTask.tags.map((t) => t.name).join(', '))
-  const [reuseDraft, setReuseDraft] = useState(initialTask.reuseSession)
-  const [modeDraft, setModeDraft] = useState(initialTask.mode ?? '')
-  const [modelDraft, setModelDraft] = useState(initialTask.model ?? '')
-  const [effortDraft, setEffortDraft] = useState(initialTask.reasoningEffort ?? '')
-  const [useWorktreeDraft, setUseWorktreeDraft] = useState(Boolean(initialClientTask.useWorktree))
-  const [workspacePathDraft, setWorkspacePathDraft] = useState(initialTask.workspacePath ?? '')
+  const [tagsDraft, setTagsDraft] = useDraftField(task.id, task.tags.map((t) => t.name).join(', '))
+  const [modeDraft, setModeDraft] = useDraftField(task.id, task.mode ?? '')
+  const [modelDraft, setModelDraft] = useDraftField(task.id, task.model ?? '')
+  const [effortDraft, setEffortDraft] = useDraftField(task.id, task.reasoningEffort ?? '')
+  const [workspacePathDraft, setWorkspacePathDraft] = useDraftField(task.id, task.workspacePath ?? '')
 
+  const [stepDirty, setStepDirty] = useState(false)
   const [expandedStepId, setExpandedStepId] = useState<string | null>(null)
   const [subgoalInput, setSubgoalInput] = useState('')
   const [newSgAssignee, setNewSgAssignee] = useState<StepAssignee>(
@@ -462,16 +483,16 @@ export function TaskDetailView({
   const [convHasMore, setConvHasMore] = useState(false)
   const [convLoading, setConvLoading] = useState(false)
 
-  const [freezeGoal, setFreezeGoal] = useState(initialTask.freeze?.goal ?? '')
-  const [freezeProgress, setFreezeProgress] = useState(initialTask.freeze?.progress ?? '')
-  const [freezeNext, setFreezeNext] = useState(initialTask.freeze?.next ?? '')
+  const [freezeGoal, setFreezeGoal] = useDraftField(task.id, task.freeze?.goal ?? '')
+  const [freezeProgress, setFreezeProgress] = useDraftField(task.id, task.freeze?.progress ?? '')
+  const [freezeNext, setFreezeNext] = useDraftField(task.id, task.freeze?.next ?? '')
   const [freezePaste, setFreezePaste] = useState('')
   const [showPasteBox, setShowPasteBox] = useState(false)
 
-  const [handoverWsId, setHandoverWsId] = useState(initialTask.handover?.workspaceId ?? '')
-  const [handoverMode, setHandoverMode] = useState(initialTask.handover?.mode ?? '')
-  const [handoverPerm, setHandoverPerm] = useState<TaskPermission | ''>(initialTask.handover?.permission ?? '')
-  const [handoverRefsRaw, setHandoverRefsRaw] = useState((initialTask.handover?.references ?? []).join('\n'))
+  const [handoverWsId, setHandoverWsId] = useDraftField(task.id, task.handover?.workspaceId ?? '')
+  const [handoverMode, setHandoverMode] = useDraftField(task.id, task.handover?.mode ?? '')
+  const [handoverPerm, setHandoverPerm] = useDraftField<TaskPermission | ''>(task.id, task.handover?.permission ?? '')
+  const [handoverRefsRaw, setHandoverRefsRaw] = useDraftField(task.id, (task.handover?.references ?? []).join('\n'))
 
   const [commentBodyDraft, setCommentBodyDraft] = useState('')
   const [commentAuthorDraft, setCommentAuthorDraft] = useState('user')
@@ -480,7 +501,8 @@ export function TaskDetailView({
   const [showFullDiff, setShowFullDiff] = useState(false)
 
   const [preview, setPreview] = useState<PreviewData | null>(null)
-  const [confirmDelete, setConfirmDelete] = useState(false)
+  const [deleteCandidate, setDeleteCandidate] = useState<TaskRecord>()
+  const confirmDelete = deleteCandidate?.id === task.id && deleteCandidate.planReceipt === task.planReceipt
   const [showMorePopover, setShowMorePopover] = useState(false)
   const [busy, setBusy] = useState(false)
   const [activeTab, setActiveTab] = useState<'human' | 'agent'>('human')
@@ -489,17 +511,9 @@ export function TaskDetailView({
   const [isBriefTruncated, setIsBriefTruncated] = useState(false)
   const briefLineRef = useRef<HTMLSpanElement>(null)
   const [showFullReceipt, setShowFullReceipt] = useState(false)
-  const [sessionViewedMap, setSessionViewedMap] = useState<Record<string, boolean>>({})
+  const [viewedReview, setViewedReview] = useState<string>()
   const [prepPromptInput, setPrepPromptInput] = useState('')
   const [showPrepComposer, setShowPrepComposer] = useState(false)
-
-  const syncedDraftsRef = useRef({
-    taskId: initialTask.id,
-    title: initialTask.title,
-    description: initialTask.description,
-    userNotes: initialTask.userNotes ?? '',
-    prompt: initialTask.prompt,
-  })
 
   // Reset transient UI state cleanly when switching tasks
   useEffect(() => {
@@ -510,6 +524,7 @@ export function TaskDetailView({
     setCommentBodyDraft('')
     setShowBulkPlan(false)
     setBulkPlanText('')
+    setSubgoalInput('')
     setShowPasteBox(false)
     setFreezePaste('')
     setDescEditing(false)
@@ -533,60 +548,26 @@ export function TaskDetailView({
     setConvHasMore(false)
     setWorktreeDiff(null)
     setShowFullDiff(false)
-    setConfirmDelete(false)
+    setDeleteCandidate(undefined)
     setShowMorePopover(false)
     setShowPrepComposer(false)
     setPrepPromptInput('')
   }, [initialTask.id])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (boardRevision !== undefined && detailRevision.current !== undefined && boardRevision < detailRevision.current) return
+    detailRevision.current = boardRevision
     const ct = initialTask as ClientTaskRecord
     setTask(ct)
     if (ct.comments) setComments(ct.comments)
 
-    const nextSynced = {
-      taskId: initialTask.id,
-      title: initialTask.title,
-      description: initialTask.description,
-      userNotes: initialTask.userNotes ?? '',
-      prompt: initialTask.prompt,
-    }
-    const prevSynced = syncedDraftsRef.current
-    const switchedTask = prevSynced.taskId !== nextSynced.taskId
-    syncedDraftsRef.current = nextSynced
-
-    if (switchedTask) {
-      setTitleDraft(nextSynced.title)
-      setDescDraft(nextSynced.description)
-      setUserNotesDraft(nextSynced.userNotes)
-      setPromptDraft(nextSynced.prompt)
-    } else {
-      setTitleDraft((cur) => (cur === prevSynced.title ? nextSynced.title : cur))
-      setDescDraft((cur) => (cur === prevSynced.description ? nextSynced.description : cur))
-      setUserNotesDraft((cur) => (cur === prevSynced.userNotes ? nextSynced.userNotes : cur))
-      setPromptDraft((cur) => (cur === prevSynced.prompt ? nextSynced.prompt : cur))
-    }
-
-    setNextActionDraft(initialTask.nextAction ?? '')
     setDueAtDraft(epochToDateTimeLocal(initialTask.dueAt))
     setPriorityDraft(initialTask.priority)
-    setPermissionDraft(initialTask.permission ?? '')
-    setTagsDraft(initialTask.tags.map((t) => t.name).join(', '))
-    setReuseDraft(initialTask.reuseSession)
-    setModeDraft(initialTask.mode ?? '')
-    setModelDraft(initialTask.model ?? '')
-    setEffortDraft(initialTask.reasoningEffort ?? '')
-    setUseWorktreeDraft(Boolean(ct.useWorktree))
-    setWorkspacePathDraft(initialTask.workspacePath ?? '')
-    setFreezeGoal(initialTask.freeze?.goal ?? '')
-    setFreezeProgress(initialTask.freeze?.progress ?? '')
-    setFreezeNext(initialTask.freeze?.next ?? '')
-    setHandoverWsId(initialTask.handover?.workspaceId ?? '')
-    setHandoverMode(initialTask.handover?.mode ?? '')
-    setHandoverPerm(initialTask.handover?.permission ?? '')
-    setHandoverRefsRaw((initialTask.handover?.references ?? []).join('\n'))
-    setConfirmDelete(false)
-  }, [initialTask])
+  }, [initialTask, boardRevision])
+
+  useEffect(() => {
+    setDeleteCandidate(undefined)
+  }, [showMorePopover, task.planReceipt])
 
   useLayoutEffect(() => {
     const el = titleInputRef.current
@@ -601,30 +582,43 @@ export function TaskDetailView({
   const briefDirty = descDraft !== task.description
   const notesDirty = userNotesDraft !== (task.userNotes ?? '')
   const contractDirty = promptDraft !== task.prompt
-  const detailIsDirty = titleDirty || briefDirty || notesDirty || contractDirty
+  const savedTagsJoined = task.tags.map((t) => t.name).join(', ')
+  const execMetaDirty =
+    nextActionDraft.trim() !== (task.nextAction ?? '') ||
+    tagsDraft.trim() !== savedTagsJoined.trim() ||
+    modeDraft.trim() !== (task.mode ?? '') ||
+    modelDraft.trim() !== (task.model ?? '') ||
+    effortDraft.trim() !== (task.reasoningEffort ?? '')
 
-  useEffect(() => {
-    onDirtyChange?.(detailIsDirty)
-  }, [detailIsDirty, onDirtyChange])
+  const handoverDirty = handoverWsId !== (task.handover?.workspaceId ?? '') ||
+    handoverMode.trim() !== (task.handover?.mode ?? '') || handoverPerm !== (task.handover?.permission ?? '') ||
+    handoverRefsRaw.split(/\r?\n/).map(s => s.trim()).filter(Boolean).join('\n') !== (task.handover?.references ?? []).join('\n')
+  const freezeDirty = freezeGoal.trim() !== (task.freeze?.goal ?? '') ||
+    freezeProgress.trim() !== (task.freeze?.progress ?? '') || freezeNext.trim() !== (task.freeze?.next ?? '')
+  const folderDirty = workspacePathDraft.trim() !== (task.workspacePath ?? '')
+  const detailIsDirty = titleDirty || briefDirty || notesDirty || contractDirty || execMetaDirty ||
+    stepDirty || handoverDirty || freezeDirty || folderDirty || !!subgoalInput.trim() || (showBulkPlan && !!bulkPlanText.trim())
+  const editHint = tr(locale, 'savePlanFirst')
 
-  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange])
+  useReportDirty(detailIsDirty || busy, onDirtyChange)
 
-  useEffect(() => {
-    let cancelled = false
-    void boardApi
-      .getTaskDetail(initialTask.id)
-      .then((res) => {
-        if (cancelled) return
-        setTask(res.task)
-        setEvents(res.events)
-        const nextComments = res.comments ?? res.task.comments
-        if (nextComments) setComments(nextComments)
-      })
-      .catch(() => {})
-    return () => {
-      cancelled = true
+  const refreshDetail = useCallback(async () => {
+    const order = ++detailRequest.current
+    const res = await boardApi.getTaskDetail(initialTask.id).catch(() => null)
+    if (!res || order !== detailRequest.current || res.task.id !== initialTask.id) return
+    if (res.revision !== undefined) {
+      if (detailRevision.current !== undefined && res.revision < detailRevision.current) return
+      detailRevision.current = res.revision
     }
-  }, [initialTask.id, initialTask.updatedAt])
+    setTask(res.task)
+    setEvents(res.events)
+    setComments(res.comments ?? res.task.comments ?? [])
+  }, [initialTask.id])
+
+  useEffect(() => {
+    void refreshDetail()
+    return () => { detailRequest.current++ }
+  }, [refreshDetail, initialTask.updatedAt, initialTask.planReceipt, initialTask.scheduleReceipt, initialTask.reminderReceipt, initialTask.plannerConversationId])
 
   useEffect(() => {
     if (activeTab !== 'agent') return
@@ -696,7 +690,13 @@ export function TaskDetailView({
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }))
   const needsPerm = requiresPermissionConfirmation(task, sessionDefaultPermission)
   const primaryConv = latestPrimaryConversation(task)
-  const openExecution = hasOpenExecution(task)
+  const review = latestReviewState(task)
+  const lastRun = task.executions.at(-1)
+  const inspectionTarget = review?.current || review?.stale ? review.link.conversationId
+    : lastRun?.conversationId ?? task.conversations.findLast((c) => c.role === 'primary' || c.role === 'worker')?.conversationId
+  const reviewKey = JSON.stringify([task.id, task.planRevision, lastRun?.id, inspectionTarget])
+  const running = task.executions.filter((e) => e.endedAt === undefined)
+  const openExecution = running.length > 0
   const sidecar = getSidecar()
   const folderChoices = useMemo(() => buildWorkspaceFolderChoices(workspaces), [workspaces])
   const taskKind: TaskKind = task.taskKind ?? 'agent'
@@ -723,53 +723,49 @@ export function TaskDetailView({
   const runAction = async (
     fn: () => Promise<unknown>,
     toastMsg?: string,
-    undoEntry?: Omit<UndoActionEntry, 'id'>,
+    undoEntry?: Omit<UndoActionEntry, 'id'> | ((result: unknown) => Omit<UndoActionEntry, 'id'>),
   ) => {
     setBusy(true)
     try {
-      await fn()
+      const result = await fn()
       await onTaskUpdated()
-      const refreshed = await boardApi.getTaskDetail(task.id).catch(() => null)
-      if (refreshed) {
-        setTask(refreshed.task)
-        setEvents(refreshed.events)
-        const nextComments = refreshed.comments ?? refreshed.task.comments
-        if (nextComments) setComments(nextComments)
-      }
+      await refreshDetail()
       if (undoEntry && onPushUndo) {
         onPushUndo({
           id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          ...undoEntry,
+          ...(typeof undoEntry === 'function' ? undoEntry(result) : undoEntry),
         })
       }
       if (toastMsg) onToast(toastMsg, undoEntry && onPushUndo ? { canUndo: true } : undefined)
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err))
+      if (err instanceof Error && err.message.includes('text-changed')) {
+        onToast(locale === 'zh' ? '文字已更新，已保留你的编辑，请核对后再保存。' : 'Text changed. Compare your edit with the latest version before saving.')
+        await refreshDetail()
+      } else if (err instanceof Error && err.message.includes('step-in-use')) {
+        onToast(tr(locale, 'stepInUse'))
+        await onTaskUpdated()
+      } else if (err instanceof Error && /reminder-changed|schedule-changed|approval-changed|dispatch-changed/.test(err.message)) {
+        onToast(tr(locale, /approval-changed|dispatch-changed/.test(err.message) ? 'approvalChanged'
+          : err.message.includes('schedule-changed') ? 'scheduleChanged' : 'reminderChanged'))
+        await onTaskUpdated()
+      } else onToast(err instanceof Error ? err.message : String(err))
     } finally {
       setBusy(false)
     }
   }
 
-  const makeTransitionUndo = (
-    prevPhase: TaskPhase,
-    prevSubPhase: TaskSubPhase,
-    prevBlockedReason: string | undefined,
-    labelZh: string,
-    labelEn: string,
-  ): Omit<UndoActionEntry, 'id'> => ({
-    labelZh,
-    labelEn,
-    undo: async () => {
-      await boardApi.transitionTask(task.id, prevPhase, {
-        subPhase: prevSubPhase,
-        blockedReason: prevBlockedReason ?? null,
-      })
-    },
-  })
+  const makeTransitionUndo = (labelZh: string, labelEn: string) =>
+    (result: unknown): Omit<UndoActionEntry, 'id'> => ({
+      labelZh,
+      labelEn,
+      ...undoPhase(task, (result as { task?: TaskRecord } | undefined)?.task ?? task),
+    })
 
   const jumpFromTask = async (conversationId: string, opts?: { split?: 'right' }) => {
-    setSessionViewedMap((prev) => ({ ...prev, [task.id]: true }))
-    return boardApi.jumpToConversation(conversationId, { ...opts, taskId: task.id })
+    const result = await boardApi.jumpToConversation(conversationId, { ...opts, taskId: task.id })
+      .catch((err: unknown) => ({ ok: false, message: err instanceof Error ? err.message : String(err) }))
+    if (result.ok && task.subPhase === 'review' && conversationId === inspectionTarget) setViewedReview(reviewKey)
+    return result
   }
 
   const handleDispatchFromDetail = async (options: {
@@ -778,11 +774,10 @@ export function TaskDetailView({
     conversationId?: string
     reworkInstructions?: string
   }) => {
+    if (detailIsDirty) throw new Error(editHint)
     const res = await boardApi.dispatch(task.id, {
-      ...options,
-      ...(useWorktreeDraft !== Boolean(task.useWorktree) || useWorktreeDraft
-        ? { useWorktree: useWorktreeDraft }
-        : {}),
+      ...options, planReceipt: task.planReceipt,
+      ...(task.useWorktree ? { useWorktree: true } : {}),
       ...(effortDraft.trim() ? { reasoningEffort: effortDraft.trim() } : {}),
     })
     if (autoOpenSession && res.conversationId) {
@@ -866,7 +861,9 @@ export function TaskDetailView({
     }
   }
 
-  const commitInlineField = async (field: 'title' | 'description' | 'userNotes' | 'prompt', rawVal?: string) => {
+  const conflicts = { title: titleConflict, description: descConflict, userNotes: userNotesConflict, prompt: promptConflict }
+  const commitInlineField = async (field: keyof typeof conflicts, rawVal?: string) => {
+    if (busy || conflicts[field]) return
     const val = rawVal ?? (
       field === 'title'
         ? titleDraft
@@ -885,7 +882,7 @@ export function TaskDetailView({
       setTitleDraft(next)
       if (next === task.title) return
       await runAction(
-        () => boardApi.updateTask(task.id, { title: next }),
+        () => boardApi.updateTask(task.id, { title: next }, task.textReceipts),
         openExecution ? tr(locale, 'savedNextRoundHint') : tr(locale, 'saveSuccess'),
       )
       return
@@ -903,24 +900,16 @@ export function TaskDetailView({
       return
     }
     const patch: Record<string, unknown> = { [field]: trimmed }
-    await runAction(
-      () => boardApi.updateTask(task.id, patch),
-      openExecution ? tr(locale, 'savedNextRoundHint') : tr(locale, 'saveSuccess'),
-    )
-    if (field === 'description') setDescEditing(false)
-    if (field === 'userNotes') setNotesEditing(false)
-    if (field === 'prompt') setContractEditing(false)
+    await runAction(async () => {
+      await boardApi.updateTask(task.id, patch, task.textReceipts)
+      if (field === 'description') setDescEditing(false)
+      if (field === 'userNotes') setNotesEditing(false)
+      if (field === 'prompt') setContractEditing(false)
+    }, openExecution ? tr(locale, 'savedNextRoundHint') : tr(locale, 'saveSuccess'))
   }
 
-  const savedTagsJoined = task.tags.map((t) => t.name).join(', ')
-  const execMetaDirty =
-    nextActionDraft.trim() !== (task.nextAction ?? '') ||
-    tagsDraft.trim() !== savedTagsJoined.trim() ||
-    modeDraft.trim() !== (task.mode ?? '') ||
-    modelDraft.trim() !== (task.model ?? '') ||
-    effortDraft.trim() !== (task.reasoningEffort ?? '')
-
   const handleSaveExecMeta = () => {
+    if (busy || nextActionConflict) return
     const patch: Record<string, unknown> = {}
     if (nextActionDraft.trim() !== (task.nextAction ?? '')) {
       patch.nextAction = nextActionDraft.trim() || null
@@ -947,7 +936,7 @@ export function TaskDetailView({
     }
     if (Object.keys(patch).length === 0) return
     const saveToast = openExecution ? tr(locale, 'savedNextRoundHint') : tr(locale, 'saveSuccess')
-    void runAction(() => boardApi.updateTask(task.id, patch), saveToast)
+    void runAction(() => boardApi.updateTask(task.id, patch, task.textReceipts), saveToast)
   }
 
   const handleCancelExecMeta = () => {
@@ -970,18 +959,24 @@ export function TaskDetailView({
   }
 
   const handleDelete = async () => {
+    if (detailIsDirty) return onToast(editHint)
     if (!confirmDelete) {
-      setConfirmDelete(true)
+      setDeleteCandidate(task)
       return
     }
+    setDeleteCandidate(undefined)
     setBusy(true)
     try {
-      await boardApi.deleteTask(task.id)
+      await boardApi.deleteTask(task.id, deleteCandidate.planReceipt)
       await onTaskUpdated()
       onToast(locale === 'zh' ? '已删除' : 'Deleted')
       onClose()
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err))
+      if (err instanceof Error && err.message.includes('approval-changed')) {
+        setShowMorePopover(false)
+        onToast(tr(locale, 'approvalChanged'))
+        await onTaskUpdated()
+      } else onToast(err instanceof Error ? err.message : String(err))
     } finally {
       setBusy(false)
     }
@@ -1076,26 +1071,32 @@ export function TaskDetailView({
   )
 
   const staleInputs = researchNeedsCheck(task)
-  const canManualToggle = (!staleInputs || task.phase === 'closed') && !needsPerm && !openExecution && task.phase !== 'active'
+  const personalRound = isPersonalRound(task)
+  const canManualToggle = (!staleInputs || task.phase === 'closed') && !needsPerm && !openExecution &&
+    task.phase !== 'active' && !hasPendingPersonalWork(task)
   const wsShortName = task.workspaceLabel || pathBasename(task.workspacePath) || ''
   const isReminderDue = Boolean(
-    task.phase !== 'closed' &&
+    task.phase !== 'closed' && task.archivedAt === undefined && task.subPhase !== 'paused' &&
       ((task.phase === 'needs_you' && task.subPhase === 'reminder_due') ||
-        (task.reminderAt !== undefined && task.reminderAt <= Date.now())),
+        (!task.reminderFromSchedule && task.reminderAt !== undefined && task.reminderAt <= Date.now() &&
+          (task.remindedAt === undefined || task.remindedAt < task.reminderAt))),
   )
   const rawBlocked = task.blockedReason?.trim() ?? ''
+  const questions = pendingQuestionLabel(task, locale === 'zh')
   const showBlockedCallout = Boolean(
-    rawBlocked &&
+    !questions && rawBlocked &&
       !isSystemReviewBoilerplate(rawBlocked) &&
       !(isReminderDue && /^reminder\s+due$/i.test(rawBlocked)),
   )
   const reviewReceipt = useMemo(() => resolveReviewReceipt(task), [task])
   const latestReviewerConv = latestReviewerConversation(task)
-  const modelsChanged = [...new Set(task.executions.map((e) => modelLabel(e, locale === 'zh')).filter(Boolean))]
-  const mergeable = !staleInputs && task.phase === 'closed' && task.subPhase === 'done' && task.subgoalRollup.allRequiredDone &&
-    task.executions.some((e) => e.isolation?.worktreeBranch && !e.isolation.mergedAt && e.result === 'succeeded')
+  const inspectReview = review?.needsInspection
+  const reviewWarning = review?.stale && task.subPhase === 'review' ? '' : reviewModelLabel(review, locale === 'zh')
+  const modelsChanged = [...new Set([reviewWarning,
+    ...task.executions.map((e) => modelLabel(e, locale === 'zh'))].filter(Boolean))]
+  const mergeable = acceptedWorktrees(task).length > 0
   const canApproveReview = Boolean(
-    !staleInputs && task.phase === 'needs_you' && !needsPerm && !openExecution && task.subgoalRollup.requiredRemaining === 0,
+    !staleInputs && !hasPendingPersonalWork(task) && !needsRangeRelease(task) && task.phase === 'needs_you' && !needsPerm && !openExecution && task.subgoalRollup.requiredRemaining === 0,
   )
   const isRecurringReview = canApproveReview && isRecurringActiveSchedule(task)
   const isDraft = task.phase === 'todo' && task.subPhase === 'draft'
@@ -1118,14 +1119,19 @@ export function TaskDetailView({
     [allTasks, task.id],
   )
   const isSnoozed = isTaskSnoozed(task, Date.now())
+  const plannerNotice = task.subPhase === 'idea' && !task.plannerConversationId && events[0]?.taskId === task.id
+    ? plannerStopNotice(events[0], locale === 'zh') : undefined
   const hasUnifiedStatusBanner = Boolean(
-    needsPerm ||
+    plannerNotice ||
+      needsPerm ||
       showBlockedCallout ||
       isReminderDue ||
       openExecution ||
       task.phase === 'active' ||
       isDraft ||
       worktreeDiff ||
+      mergeable ||
+      modelsChanged.length > 0 ||
       (task.phase === 'needs_you' && task.subPhase === 'review' && !needsPerm),
   )
   const memoSourceText = descDraft
@@ -1150,23 +1156,32 @@ export function TaskDetailView({
     return () => ro?.disconnect()
   }, [briefExpanded, isCompactBriefPhase, memoInfo.hasMore, memoSourceText])
   const advancedBadges = [
-    useWorktreeDraft || task.worktreePath ? 'Worktree' : null,
+    task.useWorktree || task.worktreePath ? 'Worktree' : null,
     task.schedule?.enabled ? 'Cron' : null,
     task.freeze ? 'Freeze' : null,
     task.writeGate === 'locked' ? tr(locale, 'writeGateLocked') : null,
     comments.length > 0 ? `${comments.length} ${tr(locale, 'comments')}` : null,
   ].filter(Boolean)
 
-  const sessionViewed = Boolean(sessionViewedMap[task.id])
+  const sessionViewed = viewedReview === reviewKey
   const primaryCta = resolveTaskCta(task, {
     sessionDefaultPermission,
     sessionViewed,
   })
 
   const prepConvs = task.conversations.filter((c) => c.role === 'prep')
+  const preparationHint = task.phase === 'on_hold' || task.phase === 'closed' || task.archivedAt !== undefined
+    ? (locale === 'zh' ? '恢复任务后可请求准备方案' : 'Resume the task to request preparation')
+    : task.approvedAt === undefined || (task.phase === 'todo' && task.subPhase !== 'ready')
+      ? (locale === 'zh' ? '审校通过后可请求准备方案' : 'Approve the task to request preparation')
+      : needsPerm ? (locale === 'zh' ? '请先确认执行权限' : 'Confirm permissions first') : undefined
   const expandedSubgoal = expandedStepId ? task.subgoals.find((s) => s.id === expandedStepId) : undefined
   const hideHumanReminderDedup = Boolean(expandedSubgoal && (expandedSubgoal.assignee ?? 'agent') === 'human')
-  const activeStepReminder = task.subgoals.find((s) => s.reminderTime)?.reminderTime
+  const appointment = task.subgoals.find((s) => s.id === task.schedule?.reminderStepId && s.reminderTime)
+    ?? task.subgoals.find((s) => s.reminderTime && (s.status === 'open' || s.status === 'in_progress'))
+  const activeStepReminder = appointment?.reminderTime === BEFORE_SLOT
+    ? (locale === 'zh' ? '提前 30 分钟' : '30 min before')
+    : appointment?.reminderTime
 
   const renderPromptEditor = (opts: {
     inputTestId: string
@@ -1201,6 +1216,7 @@ export function TaskDetailView({
             }
           }}
         />
+        <DraftConflict field="prompt" conflict={promptConflict} busy={busy} locale={locale} />
         {contractDirty && (
           <div className="detail-dirty-actions">
             <button
@@ -1219,7 +1235,7 @@ export function TaskDetailView({
               type="button"
               className="btn btn-xs btn-primary"
               data-testid={opts.saveTestId}
-              disabled={busy}
+              disabled={busy || !!promptConflict}
               onClick={() => void commitInlineField('prompt', promptDraft)}
             >
               {tr(locale, 'save')}
@@ -1250,34 +1266,27 @@ export function TaskDetailView({
 
   const handleAcceptRecurringRound = () =>
     void runAction(async () => {
-      const res = await boardApi.completeScheduleCycle(task.id)
-      const nextAt = res.task.schedule?.nextRunAt
-      const nextText = nextAt
-        ? new Date(nextAt).toLocaleString(locale === 'zh' ? 'zh-CN' : 'en-US', {
-            month: '2-digit',
-            day: '2-digit',
-            hour: '2-digit',
-            minute: '2-digit',
-            hour12: false,
-          })
-        : ''
-      onToast(
-        locale === 'zh'
-          ? `已验收本轮${nextText ? ` · 下次：${nextText}` : ''}`
-          : `Accepted round${nextText ? ` · Next: ${nextText}` : ''}`,
-      )
+      const res = await boardApi.completeScheduleCycle(task.id, { scheduleReceipt: task.scheduleReceipt })
+      onToast(acceptedRoundMessage(locale, res.task.schedule))
     })
 
+  const settleTurn = (executionId: string) =>
+    void runAction(() => boardApi.settle(task.id, 'succeeded', { executionId }),
+      locale === 'zh' ? '已结算所选轮次' : 'Selected turn settled')
+
+  const needsSavedPlan = detailIsDirty && ['approve_draft', 'move_ready', 'confirm_permission', 'dispatch',
+    'dispatch_next_baton', 'complete_human_baton', 'plan_idea', 'resume_steps', 'approve_review', 'complete_human', 'accept_round'].includes(primaryCta.action)
+
   const handleTriggerPrimaryCta = () => {
+    if (needsSavedPlan) return onToast(editHint)
     switch (primaryCta.action) {
       case 'completed':
         return
       case 'plan_idea': {
-        const planner = [...task.conversations].reverse().find((link) => link.role === 'planner')
-        if (planner) {
-          void jumpFromTask(planner.conversationId).then((r) => onToast(r.message))
+        if (task.plannerConversationId) {
+          void jumpFromTask(task.plannerConversationId).then((r) => onToast(r.message))
         } else {
-          void runAction(() => boardApi.planIdea(task.id), locale === 'zh' ? '已启动只读规划' : 'Read-only planner started')
+          void runAction(() => boardApi.planIdea(task.id, task.planReceipt), locale === 'zh' ? '已启动只读规划' : 'Read-only planner started')
         }
         return
       }
@@ -1292,29 +1301,44 @@ export function TaskDetailView({
         requestAnimationFrame(() => document.querySelector('[data-testid="scope-status"]')?.scrollIntoView?.({ block: 'nearest' }))
         return
       }
+      case 'resume_steps': {
+        const step = task.subgoals.find((s) => s.status === 'verifying') ?? nextExecutableStep(task)
+        void runAction(async () => {
+          await boardApi.transitionTask(task.id, 'needs_you', {
+            subPhase: step?.assignee === 'human' ? 'human_turn' : 'needs_input', blockedReason: null,
+          }, task)
+          setActiveTab('human')
+          setExpandedStepId(step?.id ?? null)
+        }, locale === 'zh' ? '已恢复，等待你确认' : 'Resumed. Waiting for your confirmation.')
+        return
+      }
       case 'inspect_gate': {
-        const step = task.subgoals.find((s) => s.status === 'verifying')
+        const step = task.subgoals.find((s) => s.status === 'verifying') ?? exhaustedGate(task)
         if (step) {
           setActiveTab('human')
           setExpandedStepId(step.id)
         }
         return
       }
+      case 'move_ready':
       case 'approve_draft':
         void runAction(
-          () => boardApi.transitionTask(task.id, 'todo', { subPhase: 'ready' }),
+          () => boardApi.transitionTask(task.id, 'todo', { subPhase: 'ready' }, task),
           locale === 'zh' ? '已审校，移入 Ready' : 'Approved to Ready',
-          makeTransitionUndo(task.phase, task.subPhase, task.blockedReason, '放行草稿', 'Approve draft'),
+          makeTransitionUndo('移入 Ready', 'Move to Ready'),
         )
         return
       case 'confirm_permission':
-        void runAction(() => boardApi.confirmPermission(task.id), 'Permission confirmed')
+        void runAction(() => boardApi.confirmPermission(task), 'Permission confirmed')
+        return
+      case 'accept_round':
+        handleAcceptRecurringRound()
         return
       case 'complete_human':
         void runAction(
-          () => boardApi.transitionTask(task.id, 'closed', { subPhase: 'done' }),
+          () => boardApi.transitionTask(task.id, 'closed', { subPhase: 'done' }, task),
           locale === 'zh' ? '已完成本人事项' : 'Completed',
-          makeTransitionUndo(task.phase, task.subPhase, task.blockedReason, '完成事项', 'Complete item'),
+          makeTransitionUndo('完成事项', 'Complete item'),
         )
         return
       case 'complete_human_baton': {
@@ -1324,7 +1348,7 @@ export function TaskDetailView({
           return
         }
         void runAction(async () => {
-          const res = await boardApi.updateSubgoal(task.id, currentHumanSg.id, { status: 'done' })
+          const res = await boardApi.updateSubgoal(task.id, currentHumanSg.id, { status: 'done' }, task.planReceipt)
           if (res.dispatchedConversationId) {
             onToast(
               locale === 'zh'
@@ -1353,28 +1377,25 @@ export function TaskDetailView({
         return
       }
       case 'verify_session':
-      case 'open_session':
-        if (primaryCta.action === 'verify_session' && latestReviewerConv) {
-          void jumpFromTask(latestReviewerConv.conversationId).then((r) => onToast(r.message))
-          return
-        }
-        if (primaryConv) {
-          void jumpFromTask(primaryConv.conversationId).then((r) => onToast(r.message))
+      case 'open_session': {
+        const current = askingExecution(task)?.conversationId ?? running.findLast((e) => e.conversationId)?.conversationId
+        const target = primaryCta.action === 'verify_session' ? inspectionTarget
+          : current ?? (!openExecution && (primaryConv?.role === 'worker' || primaryConv?.role === 'primary') ? primaryConv.conversationId : undefined)
+        if (target) {
+          void jumpFromTask(target).then((r) => onToast(r.message))
         } else {
-          void runAction(async () => {
-            const res = await handleDispatchFromDetail({ mode: 'new' })
-            onToast(`Started conversation ${res.conversationId.slice(0, 8)}`)
-          })
+          onToast(locale === 'zh' ? '当前没有可打开的会话' : 'No session is available yet.')
         }
         return
+      }
       case 'approve_review':
         if (isRecurringReview) {
           handleAcceptRecurringRound()
         } else {
           void runAction(
-            () => boardApi.transitionTask(task.id, 'closed', { subPhase: 'done' }),
+            () => boardApi.transitionTask(task.id, 'closed', { subPhase: 'done' }, task),
             tr(locale, 'approvePass'),
-            makeTransitionUndo(task.phase, task.subPhase, task.blockedReason, '验收通过', 'Approve review'),
+            makeTransitionUndo('验收通过', 'Approve review'),
           )
         }
         return
@@ -1515,10 +1536,10 @@ export function TaskDetailView({
                     <button
                       type="button"
                       className="popover-menu-option"
-                      disabled={openExecution}
+                      disabled={busy || openExecution || detailIsDirty}
                       onClick={() => {
                         setShowMorePopover(false)
-                        void runAction(() => boardApi.archiveTask(task.id), 'Archived')
+                        void runAction(() => boardApi.archiveTask(task.id, task.planReceipt), 'Archived')
                       }}
                     >
                       <span className="row-wrap">
@@ -1530,9 +1551,10 @@ export function TaskDetailView({
                     <button
                       type="button"
                       className="popover-menu-option"
+                      disabled={busy || detailIsDirty}
                       onClick={() => {
                         setShowMorePopover(false)
-                        void runAction(() => boardApi.restoreTask(task.id), 'Restored')
+                        void runAction(() => boardApi.restoreTask(task.id, task.planReceipt), 'Restored')
                       }}
                     >
                       <span className="row-wrap">
@@ -1545,7 +1567,7 @@ export function TaskDetailView({
                     type="button"
                     className="popover-menu-option"
                     style={{ color: 'var(--danger-ink, var(--agy-danger-fg))' }}
-                    disabled={busy || openExecution}
+                    disabled={busy || openExecution || detailIsDirty}
                     onClick={() => void handleDelete()}
                   >
                     <span className="row-wrap">
@@ -1569,26 +1591,24 @@ export function TaskDetailView({
               type="button"
               className="status-icon-btn"
               style={{ marginTop: 3 }}
-              disabled={!canManualToggle}
+              disabled={!canManualToggle || detailIsDirty}
               onClick={() => {
+                if (personalRound) return handleAcceptRecurringRound()
                 const nextPhase = task.phase === 'closed' ? 'todo' : 'closed'
                 const nextSub = task.phase === 'closed' ? 'ready' : 'done'
                 void runAction(
                   () =>
                     boardApi.transitionTask(task.id, nextPhase, {
                       subPhase: nextSub,
-                    }),
+                    }, task),
                   nextPhase === 'closed' ? tr(locale, 'approvePass') : tr(locale, 'restore'),
                   makeTransitionUndo(
-                    task.phase,
-                    task.subPhase,
-                    task.blockedReason,
                     nextPhase === 'closed' ? '标记完成' : '恢复未完成',
                     nextPhase === 'closed' ? 'Mark complete' : 'Reopen',
                   ),
                 )
               }}
-              aria-label={task.phase === 'closed' ? tr(locale, 'restore') : tr(locale, 'approvePass')}
+              aria-label={task.phase === 'closed' ? tr(locale, 'restore') : tr(locale, personalRound ? 'completeRound' : 'approvePass')}
             >
               <StatusGlyph phase={task.phase} subPhase={task.subPhase} size={17} />
             </button>
@@ -1619,6 +1639,7 @@ export function TaskDetailView({
                   }
                 }}
               />
+              <DraftConflict field="title" conflict={titleConflict} busy={busy} locale={locale} />
               {(titleFocused || titleDirty) && (
                 <div
                   className="row-wrap"
@@ -1651,7 +1672,7 @@ export function TaskDetailView({
                         type="button"
                         className="btn btn-xs btn-primary"
                         data-testid="save-title-btn"
-                        disabled={busy || !titleDraft.trim()}
+                        disabled={busy || !!titleConflict || !titleDraft.trim()}
                         onClick={() => void commitInlineField('title', titleDraft)}
                       >
                         {tr(locale, 'save')}
@@ -1691,19 +1712,18 @@ export function TaskDetailView({
                     ]
                   : []),
                 { value: 'todo:backlog', label: formatPhaseSubPhaseLabel('todo', 'backlog', locale) },
-                { value: 'closed', label: formatPhaseLabel('closed', locale) },
+                { value: 'closed', label: isRecurringActiveSchedule(task) || task.schedule?.deferredDispatch || task.schedule?.deferredReminder
+                  ? tr(locale, 'endSeries') : formatPhaseLabel('closed', locale) },
               ]}
               onChange={(nextVal) => {
+                if (detailIsDirty) return onToast(editHint)
                 const undoEntry = makeTransitionUndo(
-                  task.phase,
-                  task.subPhase,
-                  task.blockedReason,
                   '变更状态',
                   'Status change',
                 )
                 if (nextVal === 'todo:backlog') {
                   void runAction(
-                    () => boardApi.transitionTask(task.id, 'todo', { subPhase: 'backlog' }),
+                    () => boardApi.transitionTask(task.id, 'todo', { subPhase: 'backlog' }, task),
                     tr(locale, 'saveSuccess'),
                     undoEntry,
                   )
@@ -1711,14 +1731,14 @@ export function TaskDetailView({
                 }
                 if (nextVal === 'todo:draft') {
                   void runAction(
-                    () => boardApi.transitionTask(task.id, 'todo', { subPhase: 'draft' }),
+                    () => boardApi.transitionTask(task.id, 'todo', { subPhase: 'draft' }, task),
                     tr(locale, 'returnToDraft'),
                     undoEntry,
                   )
                   return
                 }
                 void runAction(
-                  () => boardApi.transitionTask(task.id, nextVal as TaskPhase),
+                  () => boardApi.transitionTask(task.id, nextVal as TaskPhase, {}, task),
                   tr(locale, 'saveSuccess'),
                   undoEntry,
                 )
@@ -1736,12 +1756,13 @@ export function TaskDetailView({
                     value: sp,
                     label: formatPhaseSubPhaseLabel(task.phase, sp, locale),
                   }))}
-                  onChange={(nextSp) =>
+                  onChange={(nextSp) => {
+                    if (detailIsDirty) return onToast(editHint)
                     void runAction(
-                      () => boardApi.transitionTask(task.id, task.phase, { subPhase: nextSp as TaskSubPhase }),
+                      () => boardApi.transitionTask(task.id, task.phase, { subPhase: nextSp as TaskSubPhase }, task),
                       tr(locale, 'saveSuccess'),
                     )
-                  }
+                  }}
                 />
               )}
 
@@ -1865,6 +1886,11 @@ export function TaskDetailView({
         {/* Contextual Status Slot (Draft / Perm / Blocked / Running / Review / Reminder) */}
         {hasUnifiedStatusBanner && (
           <div className="detail-status-slot" data-testid="detail-status-slot">
+            {plannerNotice && (
+              <div className="detail-status-banner is-warn" role="status" data-testid="planner-stop">
+                <AlertTriangle size={13} /><span>{plannerNotice}</span>
+              </div>
+            )}
             {isDraft && (
               <div className="detail-status-banner is-warn detail-draft-bar" data-testid="draft-banner">
                 <span className="row-wrap text-warn" style={{ fontSize: 12, fontWeight: 600, gap: 5 }}>
@@ -1875,12 +1901,12 @@ export function TaskDetailView({
                   <button
                     type="button"
                     className="btn btn-xs btn-ok"
-                    disabled={busy}
+                    disabled={busy || detailIsDirty}
                     onClick={() =>
                       void runAction(
-                        () => boardApi.transitionTask(task.id, 'todo', { subPhase: 'ready' }),
+                        () => boardApi.transitionTask(task.id, 'todo', { subPhase: 'ready' }, task),
                         locale === 'zh' ? '已审校，移入 Ready' : 'Approved to Ready',
-                        makeTransitionUndo(task.phase, task.subPhase, task.blockedReason, '放行草稿', 'Approve draft'),
+                        makeTransitionUndo('移入 Ready', 'Move to Ready'),
                       )
                     }
                   >
@@ -1890,12 +1916,12 @@ export function TaskDetailView({
                   <button
                     type="button"
                     className="btn btn-xs"
-                    disabled={busy}
+                    disabled={busy || detailIsDirty}
                     onClick={() =>
                       void runAction(
-                        () => boardApi.transitionTask(task.id, 'todo', { subPhase: 'backlog' }),
+                        () => boardApi.transitionTask(task.id, 'todo', { subPhase: 'backlog' }, task),
                         locale === 'zh' ? '已移入备选池' : 'Moved to Backlog',
-                        makeTransitionUndo(task.phase, task.subPhase, task.blockedReason, '移入备选池', 'Move to backlog'),
+                        makeTransitionUndo('移入备选池', 'Move to backlog'),
                       )
                     }
                   >
@@ -1914,8 +1940,8 @@ export function TaskDetailView({
                 <button
                   type="button"
                   className="btn btn-xs btn-primary"
-                  disabled={busy}
-                  onClick={() => void runAction(() => boardApi.confirmPermission(task.id), 'Permission confirmed')}
+                  disabled={busy || detailIsDirty}
+                  onClick={() => void runAction(() => boardApi.confirmPermission(task), 'Permission confirmed')}
                 >
                   <Check size={11} />
                   <span>{tr(locale, 'confirmPermission')}</span>
@@ -1926,12 +1952,12 @@ export function TaskDetailView({
             {modelsChanged.map((label) => <div key={label} className="gate-receipt" data-result="attention">{label}</div>)}
             {mergeable && (
               <div className="step-chip-wrap">
-                <button type="button" data-role="merge-accepted" className="btn btn-xs" disabled={busy}
+                <button type="button" data-role="merge-accepted" className="btn btn-xs" disabled={busy || detailIsDirty}
                   onClick={() => {
                     const msg = locale === 'zh'
                       ? '合回已验收分支？分支中尚未提交的改动也会在本地提交。请先核对改动。'
                       : 'Merge accepted branches? This also commits pending changes on those branches locally. Review the changes first.'
-                    if (window.confirm(msg)) void runAction(() => boardApi.mergeAcceptedWork(task.id, true),
+                    if (window.confirm(msg)) void runAction(() => boardApi.mergeAcceptedWork(task.id, true, task.planReceipt),
                       locale === 'zh' ? '已合回本地主线' : 'Merged locally')
                   }}>{locale === 'zh' ? '合回已验收分支' : 'Merge accepted branches'}</button>
               </div>
@@ -1960,24 +1986,19 @@ export function TaskDetailView({
                     disabled={busy}
                     onClick={() =>
                       void runAction(
-                        () => boardApi.setReminder(task.id, Date.now() + 3_600_000),
-                        locale === 'zh' ? '已延后 1 小时提醒' : 'Snoozed reminder 1h',
+                        () => boardApi.respondToReminder(task, 'snooze'),
+                        tr(locale, 'reminderSnoozed'),
                       )
                     }
                   >
-                    {tr(locale, 'snooze1h')}
+                    {tr(locale, 'snooze4h')}
                   </button>
                   <button
                     type="button"
                     className="btn btn-xs"
                     disabled={busy}
                     onClick={() =>
-                      void runAction(async () => {
-                        await boardApi.setReminder(task.id, null)
-                        if (task.phase === 'needs_you' && task.subPhase === 'reminder_due') {
-                          await boardApi.transitionTask(task.id, 'todo', { subPhase: 'ready' })
-                        }
-                      }, tr(locale, 'ackDismiss'))
+                      void runAction(() => boardApi.respondToReminder(task, 'ack'), tr(locale, 'reminderAcknowledged'))
                     }
                   >
                     {tr(locale, 'ackDismiss')}
@@ -1987,10 +2008,10 @@ export function TaskDetailView({
             )}
 
             {(openExecution || task.phase === 'active') && (
-              <div className="detail-status-banner is-active">
-                <span className="row-wrap" style={{ color: 'var(--agy-active-fg)', fontWeight: 600 }}>
-                  <StatusGlyph phase="active" size={13} />
-                  <span>{tr(locale, 'agentRunningNow')}</span>
+              <div className={`detail-status-banner ${questions ? 'is-warn' : 'is-active'}`}>
+                <span className="row-wrap" style={{ color: questions ? 'var(--agy-warn-fg)' : 'var(--agy-active-fg)', fontWeight: 600 }}>
+                  <StatusGlyph phase={questions ? 'needs_you' : 'active'} size={13} />
+                  <span>{questions || tr(locale, 'agentRunningNow')}</span>
                 </span>
                 <div className="row-wrap">
                   <button
@@ -2013,14 +2034,30 @@ export function TaskDetailView({
                       <span>{tr(locale, 'openSession')}</span>
                     </button>
                   )}
-                  {openExecution && (
+                  {running.length > 1 ? (
+                    <PopoverMenu
+                      compact
+                      value=""
+                      testId="settle-branch"
+                      menuWidth={304}
+                      placeholder={locale === 'zh' ? '选择结算步骤' : 'Settle a step'}
+                      ariaLabel={tr(locale, 'settleTurn')}
+                      disabled={busy}
+                      options={running.map((ex) => ({
+                        value: ex.id,
+                        label: task.subgoals.find((s) => s.id === ex.subgoalId)?.title ?? ex.subgoalId ?? ex.id,
+                        hint: ex.subgoalId,
+                        disabled: !ex.conversationId,
+                      }))}
+                      onChange={settleTurn}
+                    />
+                  ) : running.length === 1 && (
                     <button
                       type="button"
                       className="btn btn-xs btn-ok"
-                      disabled={busy}
-                      onClick={() =>
-                        void runAction(() => boardApi.settle(task.id, 'succeeded', 'Settled from UI'), 'Execution settled')
-                      }
+                      data-testid="settle-turn"
+                      disabled={busy || !running[0].conversationId}
+                      onClick={() => settleTurn(running[0].id)}
                     >
                       {tr(locale, 'settleTurn')}
                     </button>
@@ -2030,11 +2067,29 @@ export function TaskDetailView({
             )}
 
             {!needsPerm && !openExecution && task.phase === 'needs_you' && task.subPhase === 'review' && (
-              <div className="detail-status-banner is-ok">
-                <span className="row-wrap" style={{ color: 'var(--agy-ok-fg)', fontWeight: 600 }}>
-                  <CheckCircle2 size={13} />
-                  <span>{tr(locale, 'reviewSubmitted')}</span>
-                </span>
+              <div className={`detail-status-banner ${!canApproveReview || inspectReview ? 'is-warn' : 'is-ok'}`}>
+                {inspectReview ? (
+                  <span className="row-wrap text-warn">
+                    <ShieldAlert size={14} />
+                    <span>{review?.stale
+                      ? (locale === 'zh' ? '复核已过期，请重新核对' : 'Review out of date')
+                      : (locale === 'zh' ? '复核尚未通过，请查看意见' : 'Review pending or flagged')}</span>
+                  </span>
+                ) : needsRangeRelease(task) ? (
+                  <span className="text-warn">
+                    {locale === 'zh' ? '检查并解除选步范围后再验收本轮' : 'Review and release the selection before accepting this round.'}
+                  </span>
+                ) : !canApproveReview ? (
+                  <span className="row-wrap text-warn">
+                    <ShieldAlert size={14} />
+                    <span>{locale === 'zh' ? '还有步骤需要确认' : 'Check remaining steps'}</span>
+                  </span>
+                ) : (
+                  <span className="row-wrap" style={{ color: 'var(--agy-ok-fg)', fontWeight: 600 }}>
+                    <CheckCircle2 size={13} />
+                    <span>{tr(locale, 'reviewSubmitted')}</span>
+                  </span>
+                )}
                 <div className="row-wrap">
                   {task.worktreePath && (
                     <button
@@ -2051,11 +2106,12 @@ export function TaskDetailView({
                   <button
                     type="button"
                     className="btn btn-xs"
-                    disabled={busy}
+                    disabled={busy || detailIsDirty}
+                    title={detailIsDirty ? editHint : undefined}
                     data-testid="adversarial-review-btn"
                     onClick={() =>
                       void runAction(async () => {
-                        const res = await boardApi.dispatchAdversarialReview(task.id)
+                        const res = await boardApi.dispatchAdversarialReview(task.id, { planReceipt: task.planReceipt })
                         if (autoOpenSession && res.conversationId) {
                           void jumpFromTask(res.conversationId).catch(() => {})
                         }
@@ -2233,6 +2289,7 @@ export function TaskDetailView({
                       }
                     }}
                   />
+                  <DraftConflict field="description" conflict={descConflict} busy={busy} locale={locale} />
                   {briefDirty && (
                     <div className="detail-dirty-actions">
                       <button
@@ -2251,7 +2308,7 @@ export function TaskDetailView({
                         type="button"
                         className="btn btn-xs btn-primary"
                         data-testid="save-brief-btn"
-                        disabled={busy}
+                        disabled={busy || !!descConflict}
                         onClick={() => void commitInlineField('description', descDraft)}
                       >
                         {tr(locale, 'save')}
@@ -2347,6 +2404,7 @@ export function TaskDetailView({
                       }
                     }}
                   />
+                  <DraftConflict field="userNotes" conflict={userNotesConflict} busy={busy} locale={locale} />
                   {notesDirty && (
                     <div className="detail-dirty-actions">
                       <button
@@ -2365,7 +2423,7 @@ export function TaskDetailView({
                         type="button"
                         className="btn btn-xs btn-primary"
                         data-testid="save-notes-btn"
-                        disabled={busy}
+                        disabled={busy || !!userNotesConflict}
                         onClick={() => void commitInlineField('userNotes', userNotesDraft)}
                       >
                         {tr(locale, 'save')}
@@ -2495,14 +2553,16 @@ export function TaskDetailView({
                     <button
                       type="button"
                       className="choice-chip"
-                      disabled={busy}
+                      disabled={busy || Boolean(preparationHint)}
+                      title={preparationHint}
                       onClick={() => setShowPrepComposer((v) => !v)}
                     >
                       {locale === 'zh' ? '+ 让 AI 准备方案' : '+ AI Prep'}
                     </button>
                   </div>
 
-                  {showPrepComposer && (
+                  {preparationHint && <span className="card-meta-line">{preparationHint}</span>}
+                  {showPrepComposer && !preparationHint && (
                     <div className="row-wrap" style={{ gap: 6 }}>
                       <input
                         className="input-field"
@@ -2518,11 +2578,12 @@ export function TaskDetailView({
                       <button
                         type="button"
                         className="btn btn-xs btn-primary"
-                        disabled={busy || !prepPromptInput.trim()}
+                        disabled={busy || detailIsDirty || !prepPromptInput.trim()}
+                        title={detailIsDirty ? editHint : undefined}
                         onClick={() =>
                           void runAction(async () => {
                             const res = await boardApi.dispatchPrepConversation(task.id, {
-                              prompt: prepPromptInput.trim(),
+                              planReceipt: task.planReceipt, prompt: prepPromptInput.trim(),
                             })
                             setPrepPromptInput('')
                             setShowPrepComposer(false)
@@ -2625,7 +2686,7 @@ export function TaskDetailView({
                 key={task.id}
                 task={task}
                 locale={locale}
-                busy={busy || needsPerm}
+                busy={busy || needsPerm || detailIsDirty}
                 onStart={(selection) => void runAction(() => boardApi.startRunScope(task.id, selection),
                   locale === 'zh' ? '已设置本次执行范围' : 'Selection started')}
                 onRelease={(scopeId) => void runAction(() => boardApi.releaseRunScope(task.id, scopeId),
@@ -2702,22 +2763,26 @@ export function TaskDetailView({
                           subgoal={sg}
                           steps={task.subgoals}
                           maxAttempts={task.maxSubgoalAttempts}
-                          onVerdict={(pass, summary) => runAction(() => boardApi.confirmStepReview(task.id, sg.id, pass, summary),
+                          onVerdict={(pass, summary) => runAction(() => boardApi.confirmStepReview(task.id, sg.id, pass, summary, task.planReceipt),
                             locale === 'zh' ? '已记录人工复核' : 'Review recorded')}
                           index={idx}
                           total={task.subgoals.length}
                           refs={task.refs}
-                          taskPrompt={task.prompt}
                           linkedConv={latestSubgoalConversation(task, sg)}
                           locale={locale}
                           busy={busy || Boolean(task.runScope && (task.runScope.finishedAt !== undefined || !task.runScope.subgoalIds.includes(sg.id)))}
                           selectionLocked={Boolean(task.runScope)}
+                          paused={task.phase === 'on_hold'}
+                          preparationHint={detailIsDirty ? editHint : preparationHint}
+                          assignedWorker={task.executions.some((e) => e.subgoalId === sg.id && e.endedAt === undefined)}
                           expanded={expandedStepId === sg.id}
-                          disabledDispatch={needsPerm || openExecution || isDraft || task.phase === 'closed' ||
-                            task.subPhase === 'idea' || !availableSteps(task).some((s) => s.id === sg.id)}
+                          onDirtyChange={setStepDirty}
+                          pendingEdit={detailIsDirty}
+                          disabledDispatch={detailIsDirty || needsPerm || openExecution || isDraft || task.phase === 'closed' ||
+                            task.subPhase === 'idea' || task.subPhase === 'backlog' || !availableSteps(task).some((s) => s.id === sg.id)}
                           onToggleDone={(item, next) =>
                             void runAction(
-                              () => boardApi.updateSubgoal(task.id, item.id, { status: next }),
+                              () => boardApi.updateSubgoal(task.id, item.id, { status: next }, task.planReceipt),
                               next === 'done'
                                 ? item.gateMode === 'review'
                                   ? (locale === 'zh' ? '已提交独立复核' : 'Submitted for review')
@@ -2725,18 +2790,17 @@ export function TaskDetailView({
                                 : locale === 'zh'
                                   ? `已重开：${item.title}`
                                   : `Reopened: ${item.title}`,
-                              {
+                              result => ({
                                 labelZh: '步骤状态',
                                 labelEn: 'Step status',
-                                undo: async () => {
-                                  await boardApi.updateSubgoal(task.id, item.id, { status: item.status })
-                                },
-                              },
+                                ...undoPlanChange(task, (result as { task?: TaskRecord })?.task ?? task,
+                                  displayed => boardApi.updateSubgoal(task.id, item.id, { status: item.status }, displayed.planReceipt)),
+                              }),
                             )
                           }
                           onToggleExpand={(id) => setExpandedStepId((cur) => (cur === id ? null : id))}
                           onUpdateSubgoal={(sgId, patch, toastMsg) =>
-                            runAction(() => boardApi.updateSubgoal(task.id, sgId, patch), toastMsg)
+                            runAction(() => boardApi.updateSubgoal(task.id, sgId, patch, patch.status ? task.planReceipt : undefined), toastMsg)
                           }
                           onMove={handleMoveSubgoal}
                           onDelete={(id) =>
@@ -2754,8 +2818,7 @@ export function TaskDetailView({
                           onPrepStep={(item, prompt) =>
                             runAction(async () => {
                               const res = await boardApi.dispatchPrepConversation(task.id, {
-                                subgoalId: item.id,
-                                prompt,
+                                planReceipt: task.planReceipt, subgoalId: item.id, prompt,
                               })
                               onToast(
                                 locale === 'zh'
@@ -3077,6 +3140,10 @@ export function TaskDetailView({
                 </div>
 
                 {task.conversations.map((c) => {
+                  const requiredForReview = reviewInUse(task, c)
+                  const unlinkLabel = requiredForReview
+                    ? (locale === 'zh' ? '本步骤复核完成后才能解除关联' : 'Finish the step review before unlinking')
+                    : (locale === 'zh' ? '解除会话关联' : 'Unlink conversation')
                   const linkedSg = c.subgoalId ? task.subgoals.find((s) => s.id === c.subgoalId) : undefined
                   return (
                     <div key={`${c.subgoalId ?? ''}:${c.conversationId}`} className="row-wrap" style={{ justifyContent: 'space-between' }}>
@@ -3123,6 +3190,9 @@ export function TaskDetailView({
                         <button
                           type="button"
                           className="btn btn-xs btn-ghost"
+                          disabled={busy || requiredForReview}
+                          aria-label={unlinkLabel}
+                          title={unlinkLabel}
                           onClick={() =>
                             void runAction(() => boardApi.unlinkConversation(task.id, c.conversationId, c.subgoalId ?? ''))
                           }
@@ -3369,6 +3439,7 @@ export function TaskDetailView({
                           onKeyDown={handleExecMetaKeyDown}
                         />
                       </label>
+                      <DraftConflict field="nextAction" conflict={nextActionConflict} busy={busy} locale={locale} />
                       <div className="row-wrap">
                         <input
                           className="input-field"
@@ -3376,11 +3447,17 @@ export function TaskDetailView({
                           value={workspacePathDraft}
                           onChange={(e) => setWorkspacePathDraft(e.target.value)}
                           placeholder="Workspace subfolder path (optional)"
+                          onKeyDown={(e) => {
+                            if (e.key !== 'Escape') return
+                            e.preventDefault()
+                            e.stopPropagation()
+                            setWorkspacePathDraft(task.workspacePath ?? '')
+                          }}
                         />
                         <button
                           type="button"
                           className="btn btn-xs"
-                          disabled={busy || workspacePathDraft.trim() === (task.workspacePath ?? '')}
+                          disabled={busy || !folderDirty}
                           onClick={() =>
                             void runAction(
                               () => boardApi.updateTask(task.id, resolveWorkspacePatchForDraft(workspacePathDraft)),
@@ -3458,11 +3535,10 @@ export function TaskDetailView({
                           <label className="row-wrap" style={{ fontSize: 11.5 }}>
                             <input
                               type="checkbox"
-                              checked={reuseDraft}
+                              checked={task.reuseSession}
                               disabled={busy}
                               onChange={(e) => {
                                 const next = e.target.checked
-                                setReuseDraft(next)
                                 void runAction(() => boardApi.updateTask(task.id, { reuseSession: next }), tr(locale, 'saveSuccess'))
                               }}
                             />
@@ -3471,11 +3547,10 @@ export function TaskDetailView({
                           <label className="row-wrap" style={{ fontSize: 11.5 }}>
                             <input
                               type="checkbox"
-                              checked={useWorktreeDraft}
+                              checked={Boolean(task.useWorktree)}
                               disabled={busy}
                               onChange={(e) => {
                                 const next = e.target.checked
-                                setUseWorktreeDraft(next)
                                 void runAction(() => boardApi.updateTask(task.id, { useWorktree: next }), tr(locale, 'saveSuccess'))
                               }}
                             />
@@ -3487,7 +3562,7 @@ export function TaskDetailView({
                             <button type="button" className="btn btn-xs btn-ghost" disabled={busy} onClick={handleCancelExecMeta}>
                               {tr(locale, 'cancel')} Esc
                             </button>
-                            <button type="button" className="btn btn-xs btn-primary" disabled={busy} onClick={handleSaveExecMeta}>
+                            <button type="button" className="btn btn-xs btn-primary" disabled={busy || !!nextActionConflict} onClick={handleSaveExecMeta}>
                               {tr(locale, 'save')}
                             </button>
                           </div>
@@ -3509,7 +3584,7 @@ export function TaskDetailView({
                         <PopoverMenu
                           compact
                           ariaLabel={tr(locale, 'permission')}
-                          value={permissionDraft}
+                          value={task.permission ?? ''}
                           options={[
                             { value: '', label: 'inherit' },
                             { value: 'read-only', label: 'read-only' },
@@ -3518,7 +3593,6 @@ export function TaskDetailView({
                           ]}
                           onChange={(val) => {
                             const nextPerm = val as TaskPermission | ''
-                            setPermissionDraft(nextPerm)
                             void runAction(
                               () => boardApi.updateTask(task.id, { permission: nextPerm || null }),
                               tr(locale, 'saveSuccess'),
@@ -3570,6 +3644,14 @@ export function TaskDetailView({
                           placeholder="src/client/App.tsx"
                         />
                         <div className="row-wrap" style={{ justifyContent: 'flex-end' }}>
+                          {handoverDirty && (
+                            <button type="button" className="btn btn-xs btn-ghost" disabled={busy} onClick={() => {
+                              setHandoverWsId(task.handover?.workspaceId ?? '')
+                              setHandoverMode(task.handover?.mode ?? '')
+                              setHandoverPerm(task.handover?.permission ?? '')
+                              setHandoverRefsRaw((task.handover?.references ?? []).join('\n'))
+                            }}>{tr(locale, 'cancel')}</button>
+                          )}
                           {task.handover && (
                             <button
                               type="button"
@@ -3646,6 +3728,13 @@ export function TaskDetailView({
                       <input className="input-field" value={freezeGoal} onChange={(e) => setFreezeGoal(e.target.value)} placeholder={tr(locale, 'goal')} />
                       <input className="input-field" value={freezeProgress} onChange={(e) => setFreezeProgress(e.target.value)} placeholder={tr(locale, 'progress')} />
                       <input className="input-field" value={freezeNext} onChange={(e) => setFreezeNext(e.target.value)} placeholder={tr(locale, 'next')} />
+                      {freezeDirty && (
+                        <button type="button" className="btn btn-xs btn-ghost" disabled={busy} onClick={() => {
+                          setFreezeGoal(task.freeze?.goal ?? '')
+                          setFreezeProgress(task.freeze?.progress ?? '')
+                          setFreezeNext(task.freeze?.next ?? '')
+                        }}>{tr(locale, 'cancel')}</button>
+                      )}
                       <button
                         type="button"
                         className="btn btn-xs"
@@ -3757,6 +3846,9 @@ export function TaskDetailView({
       </div>
 
       {/* 3. FLOATING GLASS BOTTOM ACTION ISLAND (Unique Solid Primary CTA Guardrail) */}
+      {needsSavedPlan && (
+        <div className="detail-nonblocking-hint" role="status" data-testid="approval-edit-hint">{editHint}</div>
+      )}
       <footer className="detail-bottom-dock" data-role="detail-bottom-dock" data-testid="detail-sticky-footer">
         <div className="detail-dock-left">
           {taskKind !== 'human' && task.phase !== 'closed' && task.subPhase !== 'idea' && (
@@ -3821,12 +3913,12 @@ export function TaskDetailView({
               type="button"
               className="btn btn-xs btn-ghost"
               data-testid="return-to-draft-btn"
-              disabled={busy}
+              disabled={busy || detailIsDirty}
               onClick={() =>
                 void runAction(
-                  () => boardApi.transitionTask(task.id, 'todo', { subPhase: 'draft' }),
+                  () => boardApi.transitionTask(task.id, 'todo', { subPhase: 'draft' }, task),
                   tr(locale, 'returnToDraft'),
-                  makeTransitionUndo(task.phase, task.subPhase, task.blockedReason, '退回 AI 草稿', 'Return to draft'),
+                  makeTransitionUndo('退回 AI 草稿', 'Return to draft'),
                 )
               }
             >
@@ -3870,14 +3962,14 @@ export function TaskDetailView({
             <button
               type="button"
               className="btn btn-xs"
-              disabled={busy}
+              disabled={busy || detailIsDirty}
               onClick={() =>
                 isRecurringReview
                   ? handleAcceptRecurringRound()
                   : void runAction(
-                      () => boardApi.transitionTask(task.id, 'closed', { subPhase: 'done' }),
+                      () => boardApi.transitionTask(task.id, 'closed', { subPhase: 'done' }, task),
                       tr(locale, 'approvePass'),
-                      makeTransitionUndo(task.phase, task.subPhase, task.blockedReason, '直接验收', 'Pass directly'),
+                      makeTransitionUndo('直接验收', 'Pass directly'),
                     )
               }
             >
@@ -3888,9 +3980,10 @@ export function TaskDetailView({
           <button
             type="button"
             className="btn btn-primary"
-            disabled={busy || primaryCta.disabled}
+            disabled={busy || primaryCta.disabled || needsSavedPlan}
             data-testid={primaryCta.action === 'approve_draft' ? 'footer-approve-draft-btn' : 'detail-primary-cta'}
-            title={primaryCta.kbd ? `(${primaryCta.kbd})` : undefined}
+            data-session-shortcut={primaryCta.action === 'verify_session' || primaryCta.action === 'open_session' ? task.id : undefined}
+            title={needsSavedPlan ? editHint : primaryCta.kbd ? `(${primaryCta.kbd})` : undefined}
             onClick={handleTriggerPrimaryCta}
           >
             {primaryCta.icon === 'check' ? (
@@ -3902,7 +3995,9 @@ export function TaskDetailView({
             ) : (
               <Play size={12} />
             )}
-            <span>{locale === 'zh' ? primaryCta.labelZh : primaryCta.labelEn}</span>
+            <span>{primaryCta.action === 'approve_review' && isRecurringReview
+              ? tr(locale, 'acceptRound')
+              : locale === 'zh' ? primaryCta.labelZh : primaryCta.labelEn}</span>
           </button>
         </div>
       </footer>

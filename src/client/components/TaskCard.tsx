@@ -23,8 +23,9 @@ import {
   resolveReviewReceipt,
 } from '../../core/review-receipt.ts'
 import { nextExecutableStep, researchNeedsCheck } from '../../core/subgoals.ts'
-import { modelLabel } from '../runner-display.ts'
+import { modelLabel, pendingQuestionLabel, reviewModelLabel } from '../runner-display.ts'
 import { hasOpenExecution, type TaskPermission, type TaskRecord } from '../../core/types.ts'
+import { hasPendingPersonalWork, isPersonalRound, needsRangeRelease } from '../cta.ts'
 import { formatPhaseSubPhaseLabel, tr, type Locale } from '../i18n.ts'
 import {
   firstLinePreview,
@@ -118,7 +119,7 @@ export function TaskCard({
 
   const staleInputs = researchNeedsCheck(task)
   const canManualToggle = Boolean(
-    (!staleInputs || task.phase === 'closed') && onToggleManualComplete && !needsPerm && !openExecution && task.phase !== 'active',
+    !hasPendingPersonalWork(task) && (!staleInputs || task.phase === 'closed') && onToggleManualComplete && !needsPerm && !openExecution && task.phase !== 'active',
   )
 
   const handleToggleCircle = (e: React.MouseEvent) => {
@@ -144,13 +145,13 @@ export function TaskCard({
   const tintClass = resolveTaskTintClass(task, needsPerm)
   const receipt = resolveReviewReceipt(task)
   const review = latestReviewState(task)
-  const model = modelLabel(task.executions.at(-1), locale === 'zh')
+  const model = reviewModelLabel(review, locale === 'zh') || modelLabel(task.executions.at(-1), locale === 'zh')
   const fileCount = receipt ? receipt.fileRefCount : task.refs.filter((r) => r.kind === 'file').length
   const activeSubgoal = nextExecutableStep(task)
   const sandboxLabel = task.worktreeBranch || activeSubgoal?.sandboxDir || ''
   const reminderClock = task.reminderAt !== undefined && task.phase !== 'closed' ? formatReminderClock(task.reminderAt) : ''
   const safeBlocked =
-    task.blockedReason && !isSystemReviewBoilerplate(task.blockedReason) ? task.blockedReason : ''
+    pendingQuestionLabel(task, locale === 'zh') || (task.blockedReason && !isSystemReviewBoilerplate(task.blockedReason) ? task.blockedReason : '')
   const safeNext =
     task.nextAction && !isSystemReviewBoilerplate(task.nextAction) ? task.nextAction : ''
   const safeDesc = firstLinePreview(task.description)
@@ -314,7 +315,7 @@ export function TaskCard({
               </span>
             )}
 
-            {!staleInputs && !needsPerm && !openExecution && (!review?.current || review.passed) && rollup.requiredRemaining === 0 && (
+            {!staleInputs && !hasPendingPersonalWork(task) && !needsRangeRelease(task) && !needsPerm && !openExecution && !review?.needsInspection && rollup.requiredRemaining === 0 && (
               isRecurringActiveSchedule(task) && (onAcceptScheduleCycle || onApproveAndClose) ? (
                 <button
                   type="button"
@@ -322,7 +323,7 @@ export function TaskCard({
                   onClick={() => (onAcceptScheduleCycle ?? onApproveAndClose)!(task.id)}
                 >
                   <CheckCircle2 size={11} />
-                  <span>{tr(locale, 'acceptRound')}</span>
+                  <span>{tr(locale, isPersonalRound(task) ? 'completeRound' : 'acceptRound')}</span>
                 </button>
               ) : onApproveAndClose ? (
                 <button
@@ -369,7 +370,7 @@ export function TaskCard({
             type="button"
             className="status-icon-btn"
             disabled={!canManualToggle}
-            aria-label={task.phase === 'closed' ? tr(locale, 'restore') : tr(locale, 'approvePass')}
+            aria-label={task.phase === 'closed' ? tr(locale, 'restore') : tr(locale, isPersonalRound(task) ? 'completeRound' : 'approvePass')}
             onPointerDown={(e) => e.stopPropagation()}
             onClick={handleToggleCircle}
             style={{ marginTop: 1 }}

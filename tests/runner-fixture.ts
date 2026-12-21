@@ -8,7 +8,7 @@ import { createBoardMcpServer } from '../src/entry/mcp.ts'
 import { BoardDatabase, BoardService, resolveHostPaths, type AgentBridge } from '../src/host/index.ts'
 
 /** All board, project, transcript and user settings stay under an isolated temporary root. */
-export function createRunnerFixture(options: { gateTimeoutMs?: number; defaultModel?: string } = {}) {
+export function createRunnerFixture(options: { gateTimeoutMs?: number; defaultModel?: string; now?: () => number } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'board-runner-'))
   const workspace = join(root, 'workspace')
   const paths = resolveHostPaths({
@@ -44,17 +44,17 @@ export function createRunnerFixture(options: { gateTimeoutMs?: number; defaultMo
   const asCaller = (id?: string) => { conversationId = id }
   const client = new Client({ name: 'board-runner-test', version: '1.0' })
   let connected = false
-  async function tool(name: string, args: Record<string, unknown> = {}) {
+  async function tool(name: string, args: Record<string, unknown> = {}, meta?: Record<string, unknown>) {
     if (!connected) {
       const [c, s] = InMemoryTransport.createLinkedPair()
       await server.connect(s)
       await client.connect(c)
       connected = true
     }
-    return client.callTool({ name, arguments: args })
+    return client.callTool({ name, arguments: args, _meta: meta })
   }
-  async function call(name: string, args: Record<string, unknown> = {}) {
-    const response = await tool(name, args)
+  async function call(name: string, args: Record<string, unknown> = {}, meta?: Record<string, unknown>) {
+    const response = await tool(name, args, meta)
     return JSON.parse((response.content as Array<{ text: string }>)[0].text)
   }
   async function cleanup() {

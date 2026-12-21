@@ -195,6 +195,86 @@ describe('TaskDetailView dual-tab separation (Brief / Human Notes / Agent Contra
     expect(drawer).toHaveTextContent('Snapshot human note')
   })
 
+  it.each(['title', 'userNotes', 'description', 'prompt', 'nextAction'] as const)(
+    'keeps both versions of %s and asks again if the text changes after a choice', async field => {
+      let current: TaskRecord = {
+        ...buildRunningTaskWithFreeze(), description: 'Initial brief', nextAction: 'Initial action',
+        textReceipts: { [field]: 'v1' },
+      }
+      const updates: unknown[] = []
+      globalThis.fetch = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+        if (String(url).includes('/api/tasks/update')) updates.push(JSON.parse(String(init?.body)))
+        return Response.json({ task: current, events: [] })
+      }) as typeof fetch
+      const view = () => <TaskDetailView task={current} locale="en" workspaces={[]} recentConversations={[]}
+        sessionDefaultPermission="read-only" onClose={vi.fn()} onTaskUpdated={vi.fn()} onToast={vi.fn()} />
+      const { rerender, container } = render(view())
+      if (field === 'prompt' || field === 'nextAction') fireEvent.click(screen.getByRole('tab', { name: /Agent/ }))
+      if (field === 'prompt') fireEvent.click(screen.getByRole('heading', { name: 'Execution Contract' }))
+      if (field === 'description') {
+        fireEvent.click(screen.getByTestId('brief-collapsed-summary'))
+        fireEvent.click(within(screen.getByTestId('detail-memo-card')).getByText('Initial brief'))
+      }
+      if (field === 'userNotes') fireEvent.click(screen.getByTestId('human-notes-card').querySelector('.note-callout')!)
+      const editor = () => field === 'title' ? container.querySelector('.frameless-title-input')!
+        : field === 'userNotes' ? screen.getByTestId('human-notes-input')
+        : field === 'description' ? screen.getByTestId('detail-memo-card').querySelector('textarea')!
+        : field === 'prompt' ? screen.getByTestId('agent-contract-input') : screen.getByLabelText('Next Action')
+      const changeElsewhere = (version: string) => {
+        current = { ...current, [field]: version, textReceipts: { [field]: version } }
+        rerender(view())
+      }
+      fireEvent.change(editor(), { target: { value: 'Local' } })
+      changeElsewhere('v2')
+      const conflict = () => screen.getByTestId('text-conflict-' + field)
+      expect(conflict()).toHaveTextContent('v2')
+      expect(editor()).toHaveValue('Local')
+      fireEvent.keyDown(editor(), { key: 'Enter', ctrlKey: true })
+      fireEvent.click(conflict().querySelector('[data-action="keep-local"]')!)
+      expect(screen.queryByTestId('text-conflict-' + field)).toBeNull()
+      expect(editor()).toHaveValue('Local')
+      changeElsewhere('v3')
+      expect(conflict()).toHaveTextContent('v3')
+      fireEvent.click(conflict().querySelector('[data-action="use-latest"]')!)
+      expect(editor()).toHaveValue('v3')
+      expect(updates).toHaveLength(0)
+      await waitFor(() => expect(screen.queryByTestId('text-conflict-' + field)).toBeNull())
+    },
+  )
+
+  it('refreshes after a rejected save and retries only on demand with the newer version', async () => {
+    const task = { ...buildRunningTaskWithFreeze(), textReceipts: { title: 'initial' } }
+    let current = task
+    const writes: string[] = []
+    globalThis.fetch = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      if (String(url).includes('/api/tasks/update')) {
+        const body = JSON.parse(String(init?.body))
+        writes.push(body.textReceipts.title)
+        if (writes.length === 1) {
+          current = { ...task, title: 'Peer', textReceipts: { title: 'new' } }
+          return Response.json({ error: 'text-changed' }, { status: 409 })
+        }
+        current = { ...current, ...body.patch }
+      }
+      return Response.json({ task: current, events: [] })
+    }) as typeof fetch
+    const { container } = render(<TaskDetailView task={task} locale="en" workspaces={[]} recentConversations={[]}
+      sessionDefaultPermission="read-only" onClose={vi.fn()} onTaskUpdated={vi.fn()} onToast={vi.fn()} />)
+    const input = container.querySelector('.frameless-title-input')!
+    fireEvent.change(input, { target: { value: 'Mine' } })
+    fireEvent.click(screen.getByTestId('save-title-btn'))
+    const conflict = await screen.findByTestId('text-conflict-title')
+    expect(input).toHaveValue('Mine')
+    expect(conflict).toHaveTextContent('Peer')
+    expect(screen.getByTestId('save-title-btn')).toBeDisabled()
+    fireEvent.click(conflict.querySelector('[data-action="keep-local"]')!)
+    expect(writes).toEqual(['initial'])
+    fireEvent.click(screen.getByTestId('save-title-btn'))
+    await waitFor(() => expect(screen.queryByTestId('save-title-btn')).toBeNull())
+    expect(writes).toEqual(['initial', 'new'])
+    expect(current.title).toBe('Mine')
+  })
+
   it('preserves dirty title, brief, human notes, and contract drafts across polling updates and resets when switching tasks', async () => {
     const taskV1 = buildRunningTaskWithFreeze()
     taskV1.description = 'Short initial brief.'

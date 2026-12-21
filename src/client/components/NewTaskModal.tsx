@@ -26,7 +26,7 @@ import {
   decodeWorkspaceFolderValue,
 } from '../utils.ts'
 import { DateTimePopover, PopoverMenu } from './PopoverMenu.tsx'
-import { computeQuickOnceTimestamp, ScheduleComposer } from './ScheduleComposer.tsx'
+import { computeQuickOnceTimestamp, quickEveningLabel, ScheduleComposer } from './ScheduleComposer.tsx'
 
 export interface NewTaskPayload {
   title: string
@@ -180,6 +180,11 @@ export function NewTaskModal({
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
+  const parsedSubgoals = useMemo(() => idea ? [] :
+    parseSubgoalLines(subgoalsRaw, taskKind === 'human' ? 'human' : 'agent'), [idea, subgoalsRaw, taskKind])
+  const remindOnly = taskKind === 'human' || (parsedSubgoals[0]?.assignee === 'human' &&
+    (runnerMode !== 'parallel' || !parsedSubgoals.some(step => step.assignee === 'agent')))
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!title.trim()) {
@@ -208,7 +213,7 @@ export function NewTaskModal({
           enabled: true,
           mode: 'once',
           at: computeQuickOnceTimestamp('tonight'),
-          action: taskKind === 'human' || !hasBoundWorkspace ? 'remind' : 'dispatch',
+          action: remindOnly || !hasBoundWorkspace ? 'remind' : 'dispatch',
           sessionMode: 'auto',
         }
       } else if (scheduleModeChoice === 'tomorrow9') {
@@ -216,25 +221,18 @@ export function NewTaskModal({
           enabled: true,
           mode: 'once',
           at: computeQuickOnceTimestamp('tomorrow9'),
-          action: taskKind === 'human' || !hasBoundWorkspace ? 'remind' : 'dispatch',
+          action: remindOnly || !hasBoundWorkspace ? 'remind' : 'dispatch',
           sessionMode: 'auto',
         }
-      } else if (scheduleModeChoice === 'custom' && customSchedulePatch) {
-        if (!customScheduleValid) {
+      } else if (scheduleModeChoice === 'custom') {
+        if (!customSchedulePatch || !customScheduleValid) {
           setError(locale === 'zh' ? '请先完善定时计划设置' : 'Complete schedule configuration before saving')
           setSubmitting(false)
           return
         }
-        schedule = customSchedulePatch
+        schedule = remindOnly ? { ...customSchedulePatch, action: 'remind' } : customSchedulePatch
       }
 
-      const parsedSubgoals = !idea && subgoalsRaw.trim()
-        ? parseSubgoalLines(subgoalsRaw, taskKind === 'human' ? 'human' : 'agent').map((s) => ({
-            title: s.title,
-            required: s.required,
-            ...(s.assignee !== 'agent' ? { assignee: s.assignee } : {}),
-          }))
-        : []
       const payload: NewTaskPayload = {
         title: title.trim(),
         taskKind,
@@ -256,7 +254,9 @@ export function NewTaskModal({
         ...(model.trim() ? { model: model.trim() } : {}),
         ...(useWorktree && runnerMode !== 'parallel' ? { useWorktree: true } : {}),
         tags: tags.length > 0 ? tags : undefined,
-        ...(parsedSubgoals.length > 0 ? { subgoals: parsedSubgoals } : {}),
+        ...(parsedSubgoals.length > 0 ? { subgoals: parsedSubgoals.map(({ title, required, assignee }) => ({
+          title, required, ...(assignee !== 'agent' ? { assignee } : {}),
+        })) } : {}),
         ...(defaultRefs && defaultRefs.length > 0 ? { refs: defaultRefs } : {}),
         ...(defaultDiscoveredFromTaskId ? { discoveredFromTaskId: defaultDiscoveredFromTaskId } : {}),
         ...(defaultOriginSummary?.trim() ? { originSummary: defaultOriginSummary.trim() } : {}),
@@ -343,8 +343,8 @@ export function NewTaskModal({
               {taskKind !== 'human' && <RunnerSelect mode={runnerMode} locale={locale} onChange={setRunnerMode} />}
             </div>
             {idea && <span className="step-hint-subtle">
-              {locale === 'zh' ? '先记下来。打开详情后可让 AI 只读拆计划，审校后再执行。'
-                : 'Save now. Request a read-only plan in details and approve it before execution.'}
+              {locale === 'zh' ? '写下目标和执行时要遵守的限制。拆计划时 AI 自动只读，审校后才能执行。'
+                : 'Describe the goal and any limits on execution. Planning is read-only. Work requires your approval.'}
             </span>}
           </div>
 
@@ -510,7 +510,7 @@ export function NewTaskModal({
                 className={`btn btn-xs btn-pill${scheduleModeChoice === 'tonight' ? ' is-active' : ''}`}
                 onClick={() => setScheduleModeChoice('tonight')}
               >
-                {locale === 'zh' ? '今晚 20:00' : 'Tonight 20:00'}
+                {quickEveningLabel(locale)}
               </button>
               <button
                 type="button"
@@ -532,7 +532,8 @@ export function NewTaskModal({
               <ScheduleComposer
                 locale={locale}
                 compact
-                workspacePath={customPath.trim() || undefined}
+                workspacePath={customPath.trim() || workspaces.find(ws => ws.id === workspaceId)?.rootPath}
+                remindOnly={remindOnly}
                 onChange={(patch, valid) => {
                   setCustomSchedulePatch(patch)
                   setCustomScheduleValid(valid)

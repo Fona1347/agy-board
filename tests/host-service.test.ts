@@ -593,7 +593,7 @@ describe('host/BoardService integration', () => {
     const service = new BoardService(db, paths, { now: () => fakeNow, agentBridge: flakyBridge })
 
     const t = service.createTask({ title: 'Subgoal & Schedule Edge', workspaceId: 'proj-alpha' })
-    service.planBreakdown({
+    const draft = service.planBreakdown({
       taskId: t.id,
       subgoals: [
         { id: 's0', title: 'Done req', required: true },
@@ -601,6 +601,9 @@ describe('host/BoardService integration', () => {
         { id: 's2', title: 'Second', required: false, dependencies: ['s1'] },
       ],
     })
+    expect(draft.subPhase).toBe('draft')
+    expect(draft.approvedAt).toBeUndefined()
+    service.transitionPhase(t.id, 'todo', { subPhase: 'ready', planReceipt: draft.planReceipt })
     service.updateSubgoal(t.id, 's0', { status: 'done' })
     expect(() =>
       service.planBreakdown({ taskId: t.id, subgoals: [{ id: 's1', title: 'Dup' }] }),
@@ -1304,6 +1307,8 @@ describe('host/BoardService integration', () => {
       expect(svcDiff.status).toContain('feature.ts')
     }
 
+    await expect(service.cleanupTaskWorktree(task.id, true)).rejects.toThrow(/worktree-busy/)
+    service.settleExecution(task.id, 'succeeded')
     const afterCleanup = await service.cleanupTaskWorktree(task.id, true)
     expect(afterCleanup.worktreePath).toBeUndefined()
     expect(afterCleanup.worktreeBranch).toBeUndefined()

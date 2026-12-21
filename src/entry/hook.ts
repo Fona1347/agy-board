@@ -7,6 +7,7 @@ import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { pathComparisonKey } from '../core/index.ts'
 import { BoardDatabase, BoardService, resolveHostPaths, type HostPathOverrides } from '../host/index.ts'
+import { planStop } from '../host/goal-runner.ts'
 import { installEpipeGuard } from './server-core.ts'
 
 export function processHookInput(
@@ -26,22 +27,28 @@ export function processHookInput(
   }
 
   let db: BoardDatabase | undefined
+  let response: Record<string, unknown> = { decision: 'allow' }
   try {
     const paths = resolveHostPaths(pathOverrides)
     if (paths.dbPath !== ':memory:' && !existsSync(paths.dbPath)) {
       return { decision: 'allow' }
     }
-    const stopping = payload.hookEventName === 'Stop'
-    db = new BoardDatabase(paths.dbPath, { recoverOrphans: false, hookOnly: stopping })
-    const service = new BoardService(db, paths)
-    if (!stopping) return service.handleHookEvent(payload)
-    const plan = service.prepareStopHook(payload)
-    emitDecision?.(plan.decision)
-    service.applyStop(plan)
-    service.flushHookEffects()
-    return plan.decision
+    if (payload.hookEventName !== 'Stop') {
+      db = new BoardDatabase(paths.dbPath, { recoverOrphans: false })
+      return new BoardService(db, paths).handleHookEvent(payload)
+    }
+    const plan = BoardDatabase.readForStop(paths.dbPath, (reader) => planStop(reader, payload, Date.now()))
+    if (plan) response = plan.decision
+    emitDecision?.(response)
+    if (plan && (plan.run || plan.withdrawnId || plan.auxiliary?.length)) {
+      db = new BoardDatabase(paths.dbPath, { hookOnly: true })
+      const service = new BoardService(db, paths)
+      service.applyStop(plan)
+      service.flushHookEffects()
+    }
+    return response
   } catch {
-    return { decision: 'allow' }
+    return response
   } finally {
     try {
       db?.close()

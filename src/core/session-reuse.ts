@@ -2,8 +2,9 @@
  * Session reuse resolution and sanitized dispatch/rework prompt assembly.
  */
 import { researchHandoff } from './research.ts'
+import { executionBrief } from './planning-context.ts'
 import { isSystemReviewBoilerplate, sanitizeExecutionSummary } from './review-receipt.ts'
-import { availableSteps, nextExecutableStep, runBoundary, selectedSteps } from './subgoals.ts'
+import { availableSteps, nextExecutableStep, runBoundary, selectedSteps, stepRequirements } from './subgoals.ts'
 import type { ExecutionRecord, SubgoalRecord, TaskRecord } from './types.ts'
 
 /**
@@ -60,8 +61,7 @@ export function reusableSessionId(
 export function stepInstruction(step: SubgoalRecord, alreadyShown?: string): string {
   const lines = [
     '## Current step (' + step.id + ') ' + step.title,
-    step.detail.trim() !== alreadyShown ? step.detail.trim() : undefined,
-    step.stepPrompt?.trim() !== alreadyShown ? step.stepPrompt?.trim() : undefined,
+    ...stepRequirements(step, alreadyShown),
     step.sandboxDir ? 'Step directory: ' + step.sandboxDir : undefined,
     step.expectedRefs?.length ? 'Expected files: ' + step.expectedRefs.join(', ') : undefined,
     step.verifyCmd ? 'Verification command (the board runs this after approval): ' + step.verifyCmd : undefined,
@@ -95,6 +95,10 @@ export function buildDispatchPrompt(
   }
 
   const headerParts = [`# Task: ${task.title}`, `Task ID: ${task.id}`]
+  const brief = executionBrief(task)
+  if (brief.planned && task.approvedAt !== undefined) {
+    headerParts.push('The owner approved this plan. Work on the assigned step. Instructions limited to drafting have ended. Respect all standing constraints, permissions and human checkpoints.')
+  }
   if (task.runScope) headerParts.push(runBoundary(task.runScope))
   if (task.workspacePath) headerParts.push(`Workspace: ${task.workspacePath}`)
   if (options.subgoal) {
@@ -125,23 +129,23 @@ export function buildDispatchPrompt(
   }
 
   // 2. Concise task brief
-  if (task.description.trim()) {
-    sections.push(`## Description\n${task.description.trim()}`)
+  if (brief.description.trim()) {
+    sections.push(`## Description\n${brief.description.trim()}`)
   }
 
   // 3. Execution Contract / Prompt
   const bodyPrompt = options.subgoal
     ? options.subgoal.stepPrompt?.trim() || options.subgoal.detail.trim() || options.subgoal.title
-    : task.prompt.trim() || task.title
+    : brief.prompt.trim() || task.title
   sections.push(`## Execution Instruction\n${bodyPrompt}`)
   const first = options.subgoal ?? nextExecutableStep(task)
   if (first) sections.push(stepInstruction(first, bodyPrompt))
-  if (options.subgoal && task.prompt.trim() && task.prompt.trim() !== bodyPrompt) {
-    sections.push('## Overall task context\n' + task.prompt.trim())
+  if (options.subgoal && brief.prompt.trim() && brief.prompt.trim() !== bodyPrompt) {
+    sections.push('## Overall task context\n' + brief.prompt.trim())
   }
 
-  if (task.nextAction?.trim()) {
-    sections.push(`## Next Action\n${task.nextAction.trim()}`)
+  if (brief.nextAction?.trim()) {
+    sections.push(`## Next Action\n${brief.nextAction.trim()}`)
   }
 
   if (task.blockedReason?.trim() && !isSystemReviewBoilerplate(task.blockedReason)) {
@@ -259,6 +263,7 @@ export function buildReworkPrompt(
         ]
       : []),
     ...(subgoal ? [`Subgoal (${subgoal.id}): ${subgoal.title}`] : []),
+    ...(subgoal ? stepRequirements(subgoal, instructions.trim()) : []),
     ...(humanNotes
       ? ['', '## Human Notes & Alignment Overrides (Highest Priority)', humanNotes]
       : []),

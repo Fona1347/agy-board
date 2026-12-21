@@ -3,6 +3,13 @@
  */
 import type { RunScope, StepAssignee, SubgoalRecord, SubgoalRollup, TaskRecord } from './types.ts'
 
+/** Requirements remain the source of truth. A step prompt can add instructions
+ * without making a second, independently editable copy of the requirements. */
+export function stepRequirements(step: { detail?: string; stepPrompt?: string }, alreadyShown?: string): string[] {
+  const text = [step.detail?.trim(), step.stepPrompt?.trim()]
+  return [...new Set(text.filter((line): line is string => !!line && line !== alreadyShown))]
+}
+
 export interface ParsedSubgoalLine {
   title: string
   assignee: StepAssignee

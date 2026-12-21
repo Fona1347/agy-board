@@ -14,7 +14,7 @@ function setup() {
   const original = createDemoSandboxSnapshot().tasks.find((t) => t.subgoals.length)!
   const task: TaskRecord = {
     ...original, taskKind: 'relay', phase: 'todo', subPhase: 'ready', archivedAt: undefined,
-    approvalDigest: 'displayed', workspaceId: 'fixture', executions: [], runScope: undefined,
+    approvalDigest: 'displayed', planReceipt: 'current', workspaceId: 'fixture', executions: [], runScope: undefined,
     subgoals: ['a', 'b', 'c'].map((id, i) => ({
       ...original.subgoals[0], title: 'Step ' + id, id, status: i ? 'open' : 'done', expectedRefs: [id + '.csv'],
     })),
@@ -33,7 +33,7 @@ describe('Selected steps in the detail drawer', () => {
     fireEvent.change(to, { target: { value: 'c' } })
     fireEvent.click(screen.getByTestId('scope-start'))
     expect(props.onStart).toHaveBeenCalledWith({ startSubgoalId: 'b', endSubgoalId: 'c',
-      expectedStepIds: ['b', 'c'], approvalDigest: 'displayed', rerun: false })
+      expectedStepIds: ['b', 'c'], approvalDigest: 'displayed', planReceipt: 'current', rerun: false })
   })
 
   it('shows only the affected files and does nothing on cancellation', () => {
@@ -76,7 +76,7 @@ describe('Selected steps in the detail drawer', () => {
     confirm.mockReturnValue(true)
     fireEvent.click(screen.getByTestId('rerun-affected'))
     expect(props.onStart).toHaveBeenCalledWith({ startSubgoalId: 'b', endSubgoalId: 'c',
-      expectedStepIds: ['b', 'c'], expectedRerun: rerunSelection(task.subgoals.slice(1)), approvalDigest: 'displayed', rerun: true })
+      expectedStepIds: ['b', 'c'], expectedRerun: rerunSelection(task.subgoals.slice(1)), approvalDigest: 'displayed', planReceipt: 'current', rerun: true })
   })
 
   it('does not include an unaffected checkpoint or silently rerun an unavailable input', () => {

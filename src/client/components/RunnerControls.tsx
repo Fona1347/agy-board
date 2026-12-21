@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useDraftField, useReportDirty } from '../useDraftField.ts'
 import { RUNNER_MODES, type GateMode, type GateSpec, type RunnerMode, type SubgoalRecord } from '../../core/types.ts'
 import { ResearchEvidence } from './ResearchEvidence.tsx'
 import { gateLabel, modelLabel, runnerLabel } from '../runner-display.ts'
@@ -30,24 +30,32 @@ export function RunnerSelect({ mode = 'goal_continuous', locale, compact, disabl
 
 export type StepGatePatch = GateSpec & { detail?: string; dependencies?: string[]; status?: 'open' }
 export interface GateControlProps {
+  onDirtyChange?: (dirty: boolean) => void
   steps?: readonly SubgoalRecord[]
   maxAttempts?: number
   onVerdict?: (pass: boolean, summary?: string) => Promise<void>
 }
 
-export function GateControls({ step, steps, locale, busy, maxAttempts = 3, save, onVerdict }: GateControlProps & {
+export function GateControls({ step, steps, locale, busy, maxAttempts = 3, save, onVerdict, onDirtyChange }: GateControlProps & {
   step: SubgoalRecord
   locale: Locale
   busy?: boolean
   save: (patch: StepGatePatch) => Promise<void>
 }) {
   const zh = locale === 'zh'
-  const [reason, setReason] = useState('')
   const receipt = step.lastGateReceipt
+  const reviewId = [step.id, receipt?.attempt, receipt?.reviewConversationId, receipt?.reviewState].join('/')
+  const [reason, setReason] = useDraftField<string>(reviewId, '')
   const pending = step.status === 'verifying'
   const researchReview = step.research?.role === 'figure' || step.research?.role === 'writing'
   const held = receipt?.reviewState === 'needs_human'
   const refs = (step.expectedRefs ?? []).join('\n')
+  const [detailDraft, setDetailDraft] = useDraftField(step.id, step.detail ?? '')
+  const [commandDraft, setCommandDraft] = useDraftField(step.id, step.verifyCmd ?? '')
+  const [refsDraft, setRefsDraft] = useDraftField(step.id, refs)
+  const parseRefs = (value: string) => [...new Set(value.split('\n').map(line => line.trim()).filter(Boolean))]
+  useReportDirty(detailDraft.trim() !== (step.detail ?? '').trim() ||
+    commandDraft.trim() !== (step.verifyCmd ?? '') || parseRefs(refsDraft).join('\n') !== refs, onDirtyChange)
   const model = modelLabel(receipt, zh)
   return (
     <div className="step-inspector-body" data-role="gate-controls">
@@ -72,6 +80,11 @@ export function GateControls({ step, steps, locale, busy, maxAttempts = 3, save,
               </div>
             </div>
           )}
+          {pending && !held && (
+            <button type="button" className="btn btn-xs" disabled={busy} onClick={() => void save({ status: 'open' })}>
+              {zh ? '撤回复核并重开' : 'Withdraw review and reopen'}
+            </button>
+          )}
           {!pending && !receipt.passed && receipt.attempt >= maxAttempts && (
             <button type="button" className="btn btn-xs" disabled={busy} onClick={() => void save({ status: 'open' })}>
               {zh ? '重开此步并清零次数' : 'Reopen and reset attempts'}
@@ -82,7 +95,8 @@ export function GateControls({ step, steps, locale, busy, maxAttempts = 3, save,
       <ResearchEvidence step={step} locale={locale} />
       <label className="step-field-group">
         <span className="step-field-label">{zh ? '完成要求' : 'Requirements'}</span>
-        <textarea className="step-textarea" rows={2} key={step.detail} defaultValue={step.detail || ''} disabled={pending}
+        <textarea className="step-textarea" rows={2} value={detailDraft} disabled={pending}
+          onChange={e => setDetailDraft(e.target.value)}
           onBlur={(e) => {
             const detail = e.target.value.trim()
             if (detail !== (step.detail || '')) void save({ detail })
@@ -102,7 +116,8 @@ export function GateControls({ step, steps, locale, busy, maxAttempts = 3, save,
       <label className="step-field-group">
         <span className="step-field-label">{zh ? '验证命令 · 修改后需重新审校' : 'Command · changes require approval'}</span>
         <textarea rows={2} className="step-textarea mono" data-role="verify-cmd" dir="ltr" spellCheck={false}
-          key={'cmd-' + step.verifyCmd} defaultValue={step.verifyCmd ?? ''} disabled={pending} maxLength={4096}
+          value={commandDraft} disabled={pending} maxLength={4096}
+          onChange={e => setCommandDraft(e.target.value)}
           onBlur={(e) => {
             const verifyCmd = e.target.value.trim()
             if (verifyCmd !== (step.verifyCmd ?? '')) void save({ verifyCmd })
@@ -110,9 +125,10 @@ export function GateControls({ step, steps, locale, busy, maxAttempts = 3, save,
       </label>
       <label className="step-field-group">
         <span className="step-field-label">{zh ? '必交文件 · 每行一个相对路径' : 'Required files · one relative path per line'}</span>
-        <textarea rows={2} className="step-textarea mono" data-role="expected-refs" key={'refs-' + refs} defaultValue={refs}
+        <textarea rows={2} className="step-textarea mono" data-role="expected-refs" value={refsDraft}
+          onChange={e => setRefsDraft(e.target.value)}
           disabled={pending} onBlur={(e) => {
-            const expectedRefs = e.target.value.split('\n').map((line) => line.trim()).filter(Boolean)
+            const expectedRefs = parseRefs(e.target.value)
             if (expectedRefs.join('\n') !== refs) void save({ expectedRefs })
           }} />
       </label>
