@@ -1,35 +1,43 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="328" height="64" viewBox="0 0 328 64" role="img" aria-labelledby="title desc">
-  <title id="title">MIT + NO CLAUDE · MITNC-1.0</title>
-  <desc id="desc">Source available. Read the license for the Anthropic exclusion and independent user terms.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="328" height="88" viewBox="0 0 328 88" role="img" aria-labelledby="title desc">
+  <title id="title">NO CLAUDE · MITNC-1.0 License</title>
+  <desc id="desc">MIT + NO CLAUDE License (MITNC-1.0). See the license for the Anthropic exclusion and independent user terms.</desc>
   <defs>
-    <linearGradient id="ink" x1="0" y1="0" x2="1" y2="0.7">
-      <stop stop-color="#232936"/>
-      <stop offset="1" stop-color="#11151f"/>
+    <linearGradient id="nc-graphite" x2=".2" y2="1">
+      <stop stop-color="#21242b"/><stop offset="1" stop-color="#111318"/>
     </linearGradient>
-    <pattern id="grid" width="6" height="6" patternUnits="userSpaceOnUse">
-      <circle cx="1" cy="1" r=".8" fill="#65728a" opacity=".48"/>
-    </pattern>
-  </defs>
-  <rect x=".5" y=".5" width="327" height="63" rx="13" fill="url(#ink)" stroke="#41485a"/>
-  <path fill="url(#grid)" d="M254 9h19v46h-19z"/>
-  <g transform="translate(17 12)">
-    <path fill="#f7f8fc" d="M4 1h16l9 9v23a4 4 0 0 1-4 4H4a4 4 0 0 1-4-4V5a4 4 0 0 1 4-4Z"/>
-    <path fill="#98a7be" d="M19 1v7a3 3 0 0 0 3 3h7Z"/>
-    <path d="M6 10h7M6 16h14M6 22h6" fill="none" stroke="#374256" stroke-width="2.2" stroke-linecap="round"/>
-    <circle cx="26" cy="29" r="12" fill="#1d2330"/>
-    <g fill="none" stroke="#ff826d" stroke-width="3">
-      <circle cx="26" cy="29" r="9"/>
-      <path d="m20 23 12 12"/>
+    <linearGradient id="nc-rim" x2=".4" y2="1">
+      <stop stop-color="#62666d"/><stop offset=".52" stop-color="#393d45"/><stop offset="1" stop-color="#52535a"/>
+    </linearGradient>
+    <path id="nc-n" d="M0 34V0H8.1L21.4 20.2V0H29.5V34H21.6L8.1 13.5V34Z"/>
+    <path id="nc-o" fill-rule="evenodd" d="M51-.65C61.3-.65 68.5 6.8 68.5 17S61.3 34.65 51 34.65 33.5 27.2 33.5 17 40.7-.65 51-.65ZM51 7.05C45.45 7.05 42 11.1 42 17S45.45 26.95 51 26.95 60 22.9 60 17 56.55 7.05 51 7.05Z"/>
+    <g id="nc-no"><use xlink:href="#nc-n"/><use xlink:href="#nc-o"/></g>
+    <g id="nc-claude" fill-rule="evenodd">
+      <path d="M32.7 11.35 24.8 13.2C23.75 9.5 21.15 7.1 17.15 7.1 11.65 7.1 8.5 11.4 8.5 17S11.8 26.9 17.3 26.9C21.55 26.9 24 24.4 25 20.85L33 22.7C31.05 30.1 25.1 34.65 17.15 34.65 7.1 34.65 0 27.15 0 17S7.1-.65 17.15-.65C25.05-.65 30.9 3.85 32.7 11.35Z"/>
+      <path d="M37 0H45.5V26.4H60V34H37Z"/>
+      <path d="M61.7 34 74.5 0H84.5L97.3 34H88.25L86.1 27.65H72.75L70.65 34ZM75.15 20.6H83.7L79.45 8Z"/>
+      <path d="M98.8 0H107.35V19.4C107.35 24.6 109.65 26.9 114 26.9S120.6 24.6 120.6 19.4V0H129.15V19.8C129.15 29.6 123.05 34.65 114 34.65S98.8 29.6 98.8 19.8Z"/>
+      <path d="M134.6 0H147.65C158.65 0 165.8 6.55 165.8 17S158.65 34 147.65 34H134.6ZM143.05 7.55V26.45H147.25C153.6 26.45 157.1 23.05 157.1 17S153.6 7.55 147.25 7.55Z"/>
+      <path d="M170.3 0H195.8V7.3H178.7V13.25H194.15V20.35H178.7V26.7H196V34H170.3Z"/>
     </g>
+    <g id="nc-ban">
+      <use xlink:href="#nc-no"/>
+      <path d="m38.2 7.3 22.55 22.5 3.4-3.4L41.6 3.9Z"/>
+    </g>
+    <g id="nc-doc" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.45">
+      <path d="M4 1.45h5.8L13 4.8V13a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.5 13V3A1.5 1.5 0 0 1 4 1.45ZM9.5 2v3.2h3M5.5 8.3h4.6M5.5 11h3.2"/>
+    </g>
+    <path id="nc-arrow" d="M3 13 13 3M4 3h9v9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    <g id="nc-dark-base">
+      <rect x=".6" y=".6" width="326.8" height="86.8" rx="12.5" fill="url(#nc-graphite)" stroke="url(#nc-rim)" stroke-width="1.2"/>
+      <use xlink:href="#nc-ban" x="24.5" y="15" fill="#ff7060"/>
+      <use xlink:href="#nc-claude" x="107.5" y="15" fill="#fafaf9"/>
+    </g>
+  </defs>
+  <use xlink:href="#nc-dark-base"/>
+  <g color="#c4c9d2" fill="currentColor">
+    <path d="M25 68h32M271 68h32" stroke="#50545b"/>
+    <use xlink:href="#nc-doc" x="71" y="60"/>
+    <text x="164" y="73" text-anchor="middle" font-family="Consolas, Liberation Mono, monospace" font-weight="700" font-size="14.5" letter-spacing=".6" textLength="140" lengthAdjust="spacingAndGlyphs">MITNC-1.0 LICENSE</text>
+    <use xlink:href="#nc-arrow" transform="translate(242 60.8) scale(.9)"/>
   </g>
-  <g font-family="Helvetica, Arial, sans-serif" font-weight="700">
-    <text x="68" y="29" font-size="18.5" fill="#f8faff">MIT</text>
-    <text x="106" y="29" font-size="18.5" fill="#aab4c5">+</text>
-    <text x="123" y="29" font-size="18.5" fill="#ff907e">NO CLAUDE</text>
-    <text x="68.5" y="46" font-size="10.5" fill="#bfc9d9" letter-spacing="1.1">MITNC-1.0</text>
-    <circle cx="139" cy="42.5" r="1.6" fill="#ff907e"/>
-    <text x="149" y="46" font-size="10.5" fill="#bfc9d9" letter-spacing=".8">VIEW LICENSE</text>
-  </g>
-  <circle cx="295" cy="32" r="16" stroke="#596172" fill="#232935"/>
-  <path d="M289.5 37.5 300 27m-9 0h9v9" fill="none" stroke="#f1f4f9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>
