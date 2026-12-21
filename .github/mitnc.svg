@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="328" height="64" viewBox="0 0 328 64" role="img" aria-labelledby="title desc">
+  <title id="title">MIT + NO CLAUDE · MITNC-1.0</title>
+  <desc id="desc">Source available. Read the license for the Anthropic exclusion and independent user terms.</desc>
+  <defs>
+    <linearGradient id="ink" x1="0" y1="0" x2="1" y2="0.7">
+      <stop stop-color="#232936"/>
+      <stop offset="1" stop-color="#11151f"/>
+    </linearGradient>
+    <pattern id="grid" width="6" height="6" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r=".8" fill="#65728a" opacity=".48"/>
+    </pattern>
+  </defs>
+  <rect x=".5" y=".5" width="327" height="63" rx="13" fill="url(#ink)" stroke="#41485a"/>
+  <path fill="url(#grid)" d="M254 9h19v46h-19z"/>
+  <g transform="translate(17 12)">
+    <path fill="#f7f8fc" d="M4 1h16l9 9v23a4 4 0 0 1-4 4H4a4 4 0 0 1-4-4V5a4 4 0 0 1 4-4Z"/>
+    <path fill="#98a7be" d="M19 1v7a3 3 0 0 0 3 3h7Z"/>
+    <path d="M6 10h7M6 16h14M6 22h6" fill="none" stroke="#374256" stroke-width="2.2" stroke-linecap="round"/>
+    <circle cx="26" cy="29" r="12" fill="#1d2330"/>
+    <g fill="none" stroke="#ff826d" stroke-width="3">
+      <circle cx="26" cy="29" r="9"/>
+      <path d="m20 23 12 12"/>
+    </g>
+  </g>
+  <g font-family="Helvetica, Arial, sans-serif" font-weight="700">
+    <text x="68" y="29" font-size="18.5" fill="#f8faff">MIT</text>
+    <text x="106" y="29" font-size="18.5" fill="#aab4c5">+</text>
+    <text x="123" y="29" font-size="18.5" fill="#ff907e">NO CLAUDE</text>
+    <text x="68.5" y="46" font-size="10.5" fill="#bfc9d9" letter-spacing="1.1">MITNC-1.0</text>
+    <circle cx="139" cy="42.5" r="1.6" fill="#ff907e"/>
+    <text x="149" y="46" font-size="10.5" fill="#bfc9d9" letter-spacing=".8">VIEW LICENSE</text>
+  </g>
+  <circle cx="295" cy="32" r="16" stroke="#596172" fill="#232935"/>
+  <path d="M289.5 37.5 300 27m-9 0h9v9" fill="none" stroke="#f1f4f9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

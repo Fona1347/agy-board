@@ -1,3 +1,7 @@
+<p align="center">
+  <a href="./LICENSE"><img src="./.github/mitnc.svg" alt="MIT + NO CLAUDE License (MITNC-1.0)" width="328"></a>
+</p>
+
 <div align="center">
 
 <img src="assets/logo.svg" alt="Agy Board Logo" width="72" height="72" />
@@ -9,7 +13,6 @@
 [![Release](https://img.shields.io/badge/release-v0.1.0-B45309?style=flat-square)](https://github.com/Fona1347/agy-board/releases/latest)
 [![Node](https://img.shields.io/badge/node-22.13%2B-339933?style=flat-square)](#quick-install)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.34%2B%20(2.35%2B%20native)-2563EB?style=flat-square)](#quick-install)
-[![License](https://img.shields.io/badge/license-MIT-555555?style=flat-square)](LICENSE)
 
 **English** | [简体中文](README.md)
 
@@ -193,14 +196,14 @@ Developing inside this repository never touches `~/.gemini/config/` or external 
 
 ## Acknowledgments & Inspiration
 
-`agy-board` is an original MIT-licensed codebase, deeply informed by open-source engineering patterns and agent-workflow pioneers across the community:
+`agy-board` is an original codebase licensed under MITNC-1.0, deeply informed by open-source engineering patterns and agent-workflow pioneers across the community:
 
 ### Antigravity Ecosystem References & Coexistence
 
 | Project | License | What We Learned / How We Coexist |
 | :--- | :--- | :--- |
 | [ATtacK030130/antigrative-dashboard](https://github.com/ATtacK030130/antigrative-dashboard) | MIT | Pioneered native Antigravity sidecar patterns including `SidecarOwner` single-leader locking, Windows CWD handle release before updates, multi-path `sidecar_sdk` loading, host theme reading, and verified `daemon/*.json` discovery. |
-| [Fona1347/agy-kit](https://github.com/Fona1347/agy-kit) | MIT | Defines the Scheme B spatial-separation contract ([agy-kit.compat.json](agy-kit.compat.json)) and shared warm-paper / warm-charcoal caramel palette variables. |
+| [Fona1347/agy-kit](https://github.com/Fona1347/agy-kit) | MITNC-1.0 | Defines the Scheme B spatial-separation contract ([agy-kit.compat.json](agy-kit.compat.json)) and shared warm-paper / warm-charcoal caramel palette variables. |
 | [0DNANCY/agy-claude-style](https://github.com/0DNANCY/agy-claude-style) | MIT | Coexists cleanly via the `data-ag-no-i18n="true"` convention and zero DOM injection. |
 | [Lumidarin/agy-capsule](https://github.com/Lumidarin/agy-capsule) | MIT | Coexists cleanly under Scheme B (`composer_footer: false`), keeping telemetry capsules in the footer and task boards in the side pane. |
 
@@ -237,4 +240,4 @@ Additional UX inspiration comes from Linear, Things 3, Raycast, and Claude Cowor
 
 ## License
 
-[MIT](LICENSE) · Third-party bundle notices in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+[MITNC-1.0](./LICENSE) · Third-party bundle notices in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

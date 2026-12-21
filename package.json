@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "Workspace-linked Kanban & Todo board plugin for Antigravity — find workspaces, dispatch/resume conversations, track subgoals, deliverables, hooks, and schedules.",
   "type": "module",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "author": "Fona1347",
   "homepage": "https://github.com/Fona1347/agy-board#readme",
   "repository": {

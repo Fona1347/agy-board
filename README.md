@@ -1,3 +1,7 @@
+<p align="center">
+  <a href="./LICENSE"><img src="./.github/mitnc.svg" alt="MIT + NO CLAUDE License (MITNC-1.0)" width="328"></a>
+</p>
+
 <div align="center">
 
 <img src="assets/logo.svg" alt="Agy Board Logo" width="72" height="72" />
@@ -9,7 +13,6 @@
 [![Release](https://img.shields.io/badge/release-v0.1.0-B45309?style=flat-square)](https://github.com/Fona1347/agy-board/releases/latest)
 [![Node](https://img.shields.io/badge/node-22.13%2B-339933?style=flat-square)](#快速安装)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.34%2B%20(2.35%2B%20原生桥接)-2563EB?style=flat-square)](#快速安装)
-[![License](https://img.shields.io/badge/license-MIT-555555?style=flat-square)](LICENSE)
 
 **简体中文** | [English](README.en.md)
 
@@ -193,14 +196,14 @@ agy-board/
 
 ## 致谢与灵感来源
 
-`agy-board` 源码均为 MIT 协议下的原生实现，其工程稳定性模式与 Agent 协作范式深受以下开源项目与社区生态启发：
+`agy-board` 原创代码采用 MITNC-1.0 许可证，其工程稳定性模式与 Agent 协作范式深受以下开源项目与社区生态启发：
 
 ### Antigravity 生态工程参考与共存伙伴
 
 | 项目仓库 | 协议 | 借鉴 / 互操作说明 |
 | :--- | :--- | :--- |
 | [ATtacK030130/antigrative-dashboard](https://github.com/ATtacK030130/antigrative-dashboard) | MIT | 率先沉淀了 Antigravity 原生 Sidecar 工程实践，包括 `SidecarOwner` 单主锁、Windows 更新前释放 CWD 句柄、多路径 `sidecar_sdk` 加载、宿主主题读取与 `daemon/*.json` 校验发现思路。 |
-| [Fona1347/agy-kit](https://github.com/Fona1347/agy-kit) | MIT | 协同制定方案 B 空间隔离规范（[agy-kit.compat.json](agy-kit.compat.json)），共享暖纸白 / 暖炭黑焦糖琥珀宿主配色变量体系。 |
+| [Fona1347/agy-kit](https://github.com/Fona1347/agy-kit) | MITNC-1.0 | 协同制定方案 B 空间隔离规范（[agy-kit.compat.json](agy-kit.compat.json)），共享暖纸白 / 暖炭黑焦糖琥珀宿主配色变量体系。 |
 | [0DNANCY/agy-claude-style](https://github.com/0DNANCY/agy-claude-style) | MIT | 通过 `data-ag-no-i18n="true"` 约定与零 DOM 注入实现双语界面与视觉样式无冲突共存。 |
 | [Lumidarin/agy-capsule](https://github.com/Lumidarin/agy-capsule) | MIT | 在方案 B（`composer_footer: false`）下各守其位，底栏遥测胶囊与右侧任务看板互不干扰。 |
 
@@ -237,4 +240,4 @@ agy-board/
 
 ## 开源协议
 
-[MIT](LICENSE) · 打包内联的第三方开源组件声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+[MITNC-1.0](./LICENSE) · 打包内联的第三方开源组件声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
