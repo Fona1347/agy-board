@@ -6,7 +6,7 @@ import {
   FlaskConical,
   FolderGit2,
   FolderPlus,
-  HelpCircle,
+  Keyboard,
   Languages,
   Layers,
   Link2,
@@ -67,6 +67,7 @@ import {
   type ThemePresetId,
   type ThemeSelection,
 } from './themes.ts'
+import { canChooseToday } from './organization.ts'
 import { CardOrganizer, OrganizeButton } from './components/CardOrganizer.tsx'
 import { FocusView } from './components/FocusView.tsx'
 import { KanbanView, type BoardLayoutTier } from './components/KanbanView.tsx'
@@ -1197,7 +1198,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
     }
   }, [selectedTag, knownTags, filteredTasks.length])
 
-  const hasNonSearchFilter = Boolean(workspaceFilter || onlyThisWorkspace || selectedTag || showArchived || onlyScheduled)
+  const hasNonSearchFilter = Boolean(workspaceFilter || onlyThisWorkspace || selectedTag || onlyScheduled)
 
   const scheduledTaskCount = useMemo(
     () => allTasks.filter((t) => (showArchived ? t.archivedAt !== undefined : t.archivedAt === undefined) && hasAnyScheduleOrReminder(t)).length,
@@ -1534,8 +1535,8 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
         await boardApi.setMarks(taskId, { pin })
         pushUndo({
           id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          labelZh: pin ? '星标置顶' : '取消星标',
-          labelEn: pin ? 'Star' : 'Unstar',
+          labelZh: pin ? '加入今日聚焦' : '移出今日聚焦',
+          labelEn: pin ? 'Add to Today' : 'Remove from Today',
           undo: async () => {
             await boardApi.setMarks(taskId, { pin: !pin })
           },
@@ -1797,7 +1798,8 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
       }
 
       if (action === 'toggle_focus') {
-        const nextPin = !Boolean(selectedTask.userMarks?.pinnedAt)
+        if (!canChooseToday(selectedTask, Date.now())) return
+        const nextPin = selectedTask.userMarks?.pinnedAt === undefined
         void handleTogglePin(selectedTask.id, nextPin)
         return
       }
@@ -2138,6 +2140,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
       <CardOrganizer
         boardRef={shellRef} detail={isDetailVisible ? selectedTask : null}
         tasks={filteredTasks} locale={locale} list={viewMode === 'list'} now={now}
+        workspaces={sortedWorkspaces} archived={showArchived}
         scope={JSON.stringify([viewMode, demoMode, showArchived, search, onlyThisWorkspace, workspaceFilter, onlyScheduled, selectedTag])}
         onUndo={pushUndo} onToast={showToast} hasPendingEdit={hasPendingEdit}
         onChanged={async (ids) => {
@@ -2178,7 +2181,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
         </div>
 
         <div className="header-right">
-          {viewMode !== 'list' && !isDetailVisible && <OrganizeButton />}
+          {(!isDetailVisible || (viewMode === 'list' && containerWidth >= 740)) && <OrganizeButton />}
           <button type="button" className={`icon-btn archive-box-trigger${showArchived ? ' is-active' : ''}`}
             aria-label={tr(locale, 'archiveBox')} title={tr(locale, 'archiveBox') + ' (B)'} aria-keyshortcuts="B"
             aria-pressed={showArchived} onClick={toggleArchiveBox}>
@@ -2300,10 +2303,10 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
             aria-label={tr(locale, 'shortcutHelpTitle')}
             title={`${tr(locale, 'shortcutHelpTitle')} (?)`}
           >
-            <HelpCircle size={14} />
+            <Keyboard size={16} /><span className="help-label">{locale === 'zh' ? '快捷键' : 'Keys'}</span>
           </button>
 
-          <button
+          {!showArchived && <button
             type="button"
             className="btn btn-primary"
             onClick={() => {
@@ -2315,7 +2318,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
             <span className="new-task-btn-label">
               {layoutTier === 'narrow' ? tr(locale, 'quickTask').replace(/^\+\s*/, '') : tr(locale, 'newTask')}
             </span>
-          </button>
+          </button>}
         </div>
       </header>
 
@@ -2870,16 +2873,6 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
               <X size={10} />
             </button>
           )}
-          {showArchived && (
-            <button
-              type="button"
-              className="btn btn-xs btn-pill is-active"
-              onClick={toggleArchiveBox}
-            >
-              <span>{tr(locale, 'archiveBox')} · {filteredTasks.length}</span>
-              <X size={10} />
-            </button>
-          )}
           <button
             type="button"
             className="btn btn-xs btn-ghost"
@@ -2887,7 +2880,6 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
               setWorkspaceFilter('')
               setOnlyThisWorkspace(false)
               setSelectedTag('')
-              setShowArchived(false)
               setOnlyScheduled(false)
             }}
           >
@@ -2896,7 +2888,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
         </div>
       )}
 
-      {primaryConversationTask && !demoMode && (selectedTaskId !== primaryConversationTask.id || (viewMode === 'focus' && containerWidth < 820 && !(userDrilledIn || detailDirty))) && (
+      {!showArchived && primaryConversationTask && !demoMode && (selectedTaskId !== primaryConversationTask.id || (viewMode === 'focus' && containerWidth < 820 && !(userDrilledIn || detailDirty))) && (
         <div className="current-session-bar" data-testid="current-session-bar">
           <div className="current-session-bar-main">
             <span className="current-session-pill">
@@ -2928,7 +2920,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
         </div>
       )}
 
-      <ScheduleAlertBanner
+      {!showArchived && <ScheduleAlertBanner
         locale={locale}
         now={now}
         dueReminders={dueReminderTasks}
@@ -2939,7 +2931,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
         onAckReminder={(t) => void handleReminder(t, 'ack')}
         onCatchUpRun={(id) => void handleCatchUpRun(id)}
         onCatchUpSkip={(id) => void handleCatchUpSkip(id)}
-      />
+      />}
 
       {loadError && (
         <div className="banner-strip banner-danger">
@@ -3325,6 +3317,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
               ['shortcutSelect', '↑ / ↓'],
               ['shortcutOpen', 'Enter'],
               ['organizeCards', 'X'],
+              ['shortcutSelectAll', 'Ctrl / ⌘ + A'],
               ['shortcutArchive', 'E'],
               ['shortcutLater', 'L'],
               ['archiveBox', 'B'],

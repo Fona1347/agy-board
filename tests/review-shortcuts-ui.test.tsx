@@ -753,14 +753,14 @@ describe('Review shortcuts (A/F/S/D), input guards, quick Worktree Diff, and pag
       expect(
         calls.some((c) => c.url.includes('/api/tasks/marks') && c.body?.taskId === 't-draft' && c.body?.pin === true),
       ).toBe(true)
-      expect(within(drawer).getByRole('button', { name: /Unstar|取消星标/i })).toBeInTheDocument()
+      expect(within(drawer).getByRole('button', { name: /Remove from Today's Focus|移出今日聚焦/i })).toBeInTheDocument()
     })
     fireEvent.keyDown(focusCardDetail(), { key: 'f' })
     await waitFor(() => {
       expect(
         calls.some((c) => c.url.includes('/api/tasks/marks') && c.body?.taskId === 't-draft' && c.body?.pin === false),
       ).toBe(true)
-      expect(within(drawer).getByRole('button', { name: /^Star$|^星标置顶$/i })).toBeInTheDocument()
+      expect(within(drawer).getByRole('button', { name: /Add to Today's Focus|加入今日聚焦/i })).toBeInTheDocument()
     })
 
     // 4. Press S -> quick snooze (+2h), then press S again -> unsnooze (null)

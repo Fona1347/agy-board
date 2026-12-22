@@ -86,7 +86,7 @@ describe('Card display order', () => {
     let now = Date.now()
     const fx = createRunnerFixture({ now: () => now })
     try {
-      const first = fx.service.createTask({ title: 'Urgent', priority: 'urgent', dueAt: now + 40000 })
+      const first = fx.service.createTask({ title: 'Urgent', priority: 'urgent', dueAt: now + 40000, pin: true })
       const next = fx.service.createTask({ title: 'Starred', priority: 'low', pin: true })
       const before = fx.service.getSnapshot()
       const ids = [next.id, first.id]

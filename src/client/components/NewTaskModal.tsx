@@ -463,7 +463,7 @@ export function NewTaskModal({
                   checked={pinToFocus}
                   onChange={(e) => setPinToFocus(e.target.checked)}
                 />
-                <span>★ {tr(locale, 'addToTodayFocus')}</span>
+                <span>{tr(locale, 'addToTodayFocus')}</span>
               </label>
             </div>
           </div>

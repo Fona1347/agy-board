@@ -52,6 +52,7 @@ import {
   Sliders,
   Sparkles,
   Star,
+  Target,
   Trash2,
   Unlock,
   User,
@@ -122,6 +123,7 @@ import {
   latestSubgoalConversation,
   pathBasename,
 } from '../utils.ts'
+import { canChooseToday } from '../organization.ts'
 import { computeSnoozeTarget, isTaskSnoozed } from '../viewFilters.ts'
 import { MarkdownText } from './MarkdownText.tsx'
 import { DateTimePopover, PopoverMenu } from './PopoverMenu.tsx'
@@ -3862,19 +3864,20 @@ export function TaskDetailView({
             <RunnerSelect compact mode={task.runnerMode} locale={locale} disabled={busy || Boolean(task.runScope) || openExecution || task.subPhase === 'verifying'}
               onChange={(runnerMode) => void runAction(() => boardApi.updateTask(task.id, { runnerMode }), tr(locale, 'saveSuccess'))} />
           )}
-          <button
+          {canChooseToday(task, Date.now()) && <button
             type="button"
             className={`icon-btn icon-btn-sm focus-pin-btn${task.userMarks?.pinnedAt ? ' is-pinned' : ''}`}
             title={`${task.userMarks?.pinnedAt ? tr(locale, 'unpinFromFocus') : tr(locale, 'pinToFocus')} (F)`}
-            aria-label={task.userMarks?.pinnedAt ? (locale === 'zh' ? '取消星标' : 'Unstar') : (locale === 'zh' ? '星标置顶' : 'Star')}
+            aria-label={tr(locale, task.userMarks?.pinnedAt !== undefined ? 'unpinFromFocus' : 'pinToFocus')}
+            aria-pressed={task.userMarks?.pinnedAt !== undefined}
             onClick={() => {
-              const wasPinned = Boolean(task.userMarks?.pinnedAt)
+              const wasPinned = task.userMarks?.pinnedAt !== undefined
               void runAction(
                 () => boardApi.setMarks(task.id, { pin: !wasPinned }),
                 wasPinned ? tr(locale, 'unpinFromFocus') : tr(locale, 'pinToFocus'),
                 {
-                  labelZh: wasPinned ? '取消星标' : '星标置顶',
-                  labelEn: wasPinned ? 'Unstar' : 'Star',
+                  labelZh: wasPinned ? '移出今日聚焦' : '加入今日聚焦',
+                  labelEn: wasPinned ? 'Remove from Today' : 'Add to Today',
                   undo: async () => {
                     await boardApi.setMarks(task.id, { pin: wasPinned })
                   },
@@ -3882,8 +3885,8 @@ export function TaskDetailView({
               )
             }}
           >
-            <Star size={13} fill={task.userMarks?.pinnedAt ? 'currentColor' : 'none'} />
-          </button>
+            <Target size={14} />
+          </button>}
 
           {task.phase !== 'closed' && (
             <button

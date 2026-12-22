@@ -1100,22 +1100,6 @@ textarea {
   background: color-mix(in srgb, var(--agy-fg) 8%, transparent);
 }
 
-.prio-chip {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 1px 4px;
-  border-radius: 5px;
-  color: var(--warn-ink, var(--agy-warn-fg));
-  background: var(--warn-bg, color-mix(in srgb, var(--agy-amber) 12%, transparent));
-  flex-shrink: 0;
-}
-
-.prio-chip.is-urgent {
-  color: var(--danger-ink, var(--agy-danger-fg));
-  background: var(--danger-bg, color-mix(in srgb, var(--agy-danger) 14%, transparent));
-}
-
 .prio-up {
   color: var(--agy-amber);
   font-weight: 700;

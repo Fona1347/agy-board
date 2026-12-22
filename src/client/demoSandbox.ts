@@ -817,8 +817,8 @@ function buildInitialData(now: number, locale: Locale): {
       id: 'demo-todo-today',
       title: zh ? '补充看板快捷键说明与引导文档（今日截止）' : 'Document board keyboard shortcuts & guide (Due today)',
       description: zh
-        ? '今日截止 + 星标置顶演示：在看板「没开始」与焦点「今日聚焦」同步展示。'
-        : 'Due-today + starred sample: visible in both Focus Today and Kanban Ready column.',
+        ? '今天到期，已手动加入「今日聚焦」。移出今日后仍会出现在「需要留意」。'
+        : 'Due today and added to Today. Removing it from Today keeps it in Upcoming & urgent.',
       prompt: 'Add keyboard shortcut reference section to README.',
       phase: 'todo',
       subPhase: 'ready',
@@ -895,8 +895,8 @@ function buildInitialData(now: number, locale: Locale): {
       id: 'demo-backlog',
       title: zh ? '探索多 Agent 协同子目标依赖图可视化' : 'Explore subgoal dependency DAG visualization',
       description: zh
-        ? '想法池（Backlog）样本：在焦点视图收起于底部「待排期与远期池」，可点 ★ 加入今日聚焦。'
-        : 'Backlog pool sample: tucked into the bottom Backlog & Later Pool in Focus view; star ★ to promote.',
+        ? '这件事还在待排期。想今天做，可以点「加入今日」。'
+        : 'This task is unscheduled. Click Add to Today to work on it today.',
       prompt: 'Prototype lightweight SVG dependency graph for subgoals.',
       phase: 'todo',
       subPhase: 'backlog',

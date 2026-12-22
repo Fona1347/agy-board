@@ -5,8 +5,6 @@ import {
   Bot,
   Check,
   CheckCircle2,
-  ChevronUp,
-  ChevronsUp,
   Clock,
   Columns2,
   ExternalLink,
@@ -15,7 +13,7 @@ import {
   ShieldAlert,
   Timer,
 } from 'lucide-react'
-import { CardTools, useCardRows } from './CardOrganizer.tsx'
+import { CardTools, PriorityBadge, SelectionSlot, TodayButton, useCardRows, usePicking } from './CardOrganizer.tsx'
 import { requiresPermissionConfirmation } from '../../core/handover.ts'
 import {
   formatObjectiveReceipt,
@@ -185,9 +183,9 @@ export function TaskCard({
       >
         <div className="card-main-row">
           <div className="card-title-group">
-            <span style={{ marginTop: 2 }}>
-              <StatusGlyph phase={task.phase} subPhase={task.subPhase} size={15} />
-            </span>
+            <SelectionSlot task={task}>
+              <span style={{ display: 'inline-flex', marginTop: 2 }}><StatusGlyph phase={task.phase} subPhase={task.subPhase} size={15} /></span>
+            </SelectionSlot>
             <div className="card-title">{staleInputs && <span className="input-warning-pill">{locale === 'zh' ? '输入已变化' : 'Inputs changed'}</span>} {task.title}</div>
           </div>
           <div className="card-right-tags">
@@ -368,17 +366,19 @@ export function TaskCard({
     >
       <div className="card-main-row">
         <div className="card-title-group">
-          <button
-            type="button"
-            className="status-icon-btn"
-            disabled={!canManualToggle}
-            aria-label={task.phase === 'closed' ? tr(locale, 'restore') : tr(locale, isPersonalRound(task) ? 'completeRound' : 'approvePass')}
-            onPointerDown={(e) => e.stopPropagation()}
-            onClick={handleToggleCircle}
-            style={{ marginTop: 1 }}
-          >
-            <StatusGlyph phase={task.phase} subPhase={task.subPhase} size={15} />
-          </button>
+          <SelectionSlot task={task}>
+            <button
+              type="button"
+              className="status-icon-btn"
+              disabled={!canManualToggle}
+              aria-label={task.phase === 'closed' ? tr(locale, 'restore') : tr(locale, isPersonalRound(task) ? 'completeRound' : 'approvePass')}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={handleToggleCircle}
+              style={{ marginTop: 1 }}
+            >
+              <StatusGlyph phase={task.phase} subPhase={task.subPhase} size={15} />
+            </button>
+          </SelectionSlot>
           <div className="card-title">{staleInputs && <span className="input-warning-pill">{locale === 'zh' ? '输入已变化' : 'Inputs changed'}</span>} {task.title}</div>
         </div>
 
@@ -403,16 +403,7 @@ export function TaskCard({
             </span>
           )}
           {!elapsedText && task.phase === 'on_hold' && <span className="badge badge-danger">{tr(locale, 'blockedPill')}</span>}
-          {!elapsedText && task.priority === 'urgent' && (
-            <span className="prio-chip is-urgent" title={locale === 'zh' ? '紧急' : 'Urgent'}>
-              <ChevronsUp size={13} aria-hidden="true" />
-            </span>
-          )}
-          {!elapsedText && task.priority === 'high' && (
-            <span className="prio-chip" title={locale === 'zh' ? '高优先级' : 'High priority'}>
-              <ChevronUp size={13} aria-hidden="true" />
-            </span>
-          )}
+          {!elapsedText && <PriorityBadge task={task} locale={locale} />}
         </div>
       </div>
 
@@ -544,6 +535,7 @@ export function TaskCard({
               ↗
             </button>
           )}
+          <TodayButton task={task} locale={locale} now={now} />
           <CardTools task={task} />
         </div>
       </div>
@@ -552,7 +544,7 @@ export function TaskCard({
 }
 
 export function SortableTaskCard(props: TaskCardProps) {
-  const dragDisabled = hasOpenExecution(props.task)
+  const dragDisabled = usePicking() || hasOpenExecution(props.task)
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
     id: props.task.id,
     disabled: dragDisabled,

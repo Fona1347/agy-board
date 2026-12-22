@@ -59,10 +59,11 @@ async function openBoard() {
 }
 
 describe('Board refresh ordering', () => {
-  it.each([true, false])('keeps a dropped focus row in place until the save resolves (success=%s)', async success => {
+  it.each([[true, true], [true, false], [false, true], [false, false]])(
+    'keeps a dropped row in place until the save resolves (success=%s, manual=%s)', async (success, manual) => {
     const tasks = ['short', 'wrapped'].map((id, i) => ({
       ...base.tasks[0], id, title: id, phase: 'todo' as const, subPhase: 'ready' as const,
-      dueAt: Date.now() + (i + 1) * 60000, userMarks: undefined, archivedAt: undefined,
+      dueAt: Date.now() + (i + 1) * 60000, userMarks: manual ? { taskId: id, pinnedAt: 1, updatedAt: 1 } : undefined, archivedAt: undefined,
     }))
     const pending = delayedResponse()
     const writes: unknown[] = []
@@ -84,7 +85,7 @@ describe('Board refresh ordering', () => {
     try {
       localStorage.setItem('agy-board:viewMode', 'focus')
       render(<App />)
-      const list = await screen.findByTestId('focus-today-list')
+      const list = await screen.findByTestId(manual ? 'focus-today-list' : 'focus-attention-list')
       const order = () => Array.from(list.querySelectorAll('.focus-row-title'), el => el.textContent)
       const grip = list.querySelector('.focus-drag-handle')!
       const row = grip.closest<HTMLElement>('.focus-sortable')!

@@ -171,7 +171,7 @@ function buildSampleSnapshot(): BoardSnapshot {
 }
 
 describe('Organizing cards without opening details', () => {
-  function renderOrganizer() {
+  function renderOrganizer(archiveGroups = false) {
     const snap = buildSampleSnapshot()
     const now = snap.serverTime
     const base = snap.tasks[1]
@@ -184,7 +184,11 @@ describe('Organizing cards without opening details', () => {
       make('Seminar', { dueAt: now + 6 * 86_400_000, subPhase: 'draft' }),
       make('Someday', { userMarks: { taskId: 'Someday', laterAt: now, updatedAt: now } }),
       make('Finished', { phase: 'closed', subPhase: 'done', completedAt: now - 86_400_000 }),
-      make('Old', { archivedAt: now - 1000 }),
+      make('Old', { archivedAt: now - 1000, tags: [{ name: 'one' }] }),
+      ...(archiveGroups ? [
+        make('Old B', { archivedAt: now - 2000, tags: [{ name: 'two' }] }),
+        make('Shared', { archivedAt: now - 3000, tags: [{ name: 'one' }, { name: 'two' }] }),
+      ] : []),
     ]
     const requests: { action: string; taskIds: string[]; planReceipts: Record<string, string> }[] = []
     globalThis.localStorage?.setItem('agy-board:locale', 'en')
@@ -213,6 +217,105 @@ describe('Organizing cards without opening details', () => {
     render(<App initialSnapshot={structuredClone(snap)} />)
     return requests
   }
+
+  it('selects filtered archives across folded groups, without dropping or double-counting a tagged task', async () => {
+    const requests = renderOrganizer(true)
+    fireEvent.click(screen.getByRole('button', { name: 'Archive box' }))
+    expect(screen.queryByTestId('schedule-alert-banner')).toBeNull()
+    const list = inside('list-view')
+    fireEvent.click(list.getByRole('button', { name: 'By Tag' }))
+    const group = (tag: string) => list.getByText('#' + tag).closest<HTMLElement>('.list-group')!
+    const left = () => within(group('one'))
+    const right = () => within(group('two'))
+    fireEvent.click(left().getByRole('button', { name: 'Select group' }))
+    fireEvent.click(right().getByRole('checkbox', { name: 'Select Old B' }))
+    const bar = inside('list-batch-bar')
+    expect(bar.getByText('3 selected')).toBeVisible()
+    expect(right().getByRole('checkbox', { name: 'Select Shared' })).toBeChecked()
+    fireEvent.click(left().getByRole('button', { name: 'Clear group' }))
+    expect(bar.getByText('1 selected')).toBeVisible()
+    expect(right().getByRole('checkbox', { name: 'Select Old B' })).toBeChecked()
+    fireEvent.click(list.getByText('#two'))
+    expect(right().queryByText('Old B')).toBeNull()
+    expect(bar.getByText('1 selected')).toBeVisible()
+    fireEvent.click(bar.getByRole('button', { name: 'Select all 3' }))
+    expect(bar.getByText('3 selected')).toBeVisible()
+    fireEvent.click(list.getByRole('button', { name: 'By Workspace' }))
+    expect(bar.getByText('3 selected')).toBeVisible()
+    fireEvent.click(bar.getByText('Delete'))
+    expect(bar.getByRole('list')).toHaveTextContent('Old B')
+    fireEvent.click(bar.getByText('Cancel'))
+    expect(requests).toEqual([])
+    fireEvent.click(bar.getByRole('button', { name: 'Restore' }))
+    await waitFor(() => expect(screen.queryByTestId('list-batch-bar')).toBeNull())
+    expect(requests[0].action).toBe('unarchive')
+    expect(requests[0].taskIds.sort()).toEqual(['Old', 'Old B', 'Shared'])
+    expect(requests[0].planReceipts).toEqual({ Old: 'Old-seen', 'Old B': 'Old B-seen', Shared: 'Shared-seen' })
+  })
+
+  it('limits archive Select all to current search results including folded groups', async () => {
+    const requests = renderOrganizer(true)
+    fireEvent.click(screen.getByRole('button', { name: 'Archive box' }))
+    const search = document.querySelector<HTMLInputElement>('.header-search-input')!
+    fireEvent.change(search, { target: { value: 'Old' } })
+    const list = inside('list-view')
+    fireEvent.click(list.getByRole('button', { name: 'By Tag' }))
+    fireEvent.click(list.getByText('#two'))
+    fireEvent.click(await list.findByRole('button', { name: 'Select all 2' }))
+    const bar = inside('list-batch-bar')
+    expect(bar.getByText('2 selected')).toBeVisible()
+    fireEvent.click(bar.getByText('Clear'))
+    expect(bar.getByText('0 selected')).toBeVisible()
+    const all = bar.getByRole('button', { name: 'Select all 2' })
+    all.focus()
+    fireEvent.keyDown(all, { key: 'a', ctrlKey: true })
+    expect(bar.getByText('2 selected')).toBeVisible()
+    fireEvent.click(bar.getByRole('button', { name: 'Restore' }))
+    await waitFor(() => expect(requests).toHaveLength(1))
+    expect(requests[0].taskIds.sort()).toEqual(['Old', 'Old B'])
+  })
+
+  it.each(['Focus', 'List', 'Kanban'])('reviews eligible names before moving a mixed %s selection to Later', async view => {
+    const requests = renderOrganizer()
+    if (view !== 'Focus') fireEvent.click(screen.getByRole('button', { name: view }))
+    const row = (id: string) => screen.getByTestId((view === 'Focus' ? 'quiet-pool-row-' : 'task-card-') + id)
+    for (const id of ['Read', 'Seminar']) {
+      row(id).focus()
+      fireEvent.keyDown(row(id), { key: 'x' })
+    }
+    const bar = inside(view === 'List' ? 'list-batch-bar' : 'organize-bar')
+    expect(bar.getByText('2 selected')).toBeVisible()
+    const move = () => bar.getByRole('button', { name: /Move to Later.*1\/2/ })
+    fireEvent.keyDown(row('Seminar'), { key: 'l' })
+    expect(requests).toEqual([])
+    fireEvent.click(move())
+    expect(bar.getByRole('list')).toHaveTextContent('Read')
+    expect(bar.getByRole('list')).not.toHaveTextContent('Seminar')
+    fireEvent.click(row('Consider'))
+    expect(bar.queryByRole('list')).toBeNull()
+    expect(requests).toEqual([])
+    fireEvent.click(row('Consider'))
+    fireEvent.click(move())
+    fireEvent.click(bar.getByRole('button', { name: 'Move to Later' }))
+    await waitFor(() => expect(requests).toHaveLength(1))
+    expect(requests[0]).toEqual({ action: 'move_later', taskIds: ['Read'], planReceipts: { Read: 'Read-seen' } })
+  })
+
+  it('keeps the ellipsis complementary to the visible controls and supports right click', () => {
+    renderOrganizer()
+    fireEvent.click(inside('pool-later').getByRole('button', { name: /Later/ }))
+    const later = screen.getByTestId('quiet-pool-row-Someday')
+    fireEvent.click(later.querySelector('.card-more')!)
+    const menu = within(screen.getByRole('menu'))
+    expect(menu.queryByText('Move back')).toBeNull()
+    expect(menu.queryByText('Archive')).toBeNull()
+    expect(menu.getByText('Priority')).toBeVisible()
+    fireEvent.pointerDown(document.body)
+    fireEvent.contextMenu(later)
+    const context = within(screen.getByRole('menu'))
+    expect(context.getByText('Move back')).toBeVisible()
+    expect(context.getByText('Archive')).toBeVisible()
+  })
 
   it('gives each pool a named heading and keeps its count visible when independently collapsed', () => {
     const requests = renderOrganizer()
@@ -505,9 +608,11 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
     const tickUndated = within(focus).getByTestId('ddl-tick-t-pinned-undated')
     expect(tickOverdue).toHaveTextContent(/Overdue|已逾期/)
 
-    // Overdue must precede later-due, which must precede undated pinned
+    // Explicit choices come first. Deadlines remain ordered within the separate automatic group.
     expect(tickOverdue.compareDocumentPosition(tickLater) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-    expect(tickLater.compareDocumentPosition(tickUndated) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(tickUndated.closest('[data-testid="focus-today-list"]')).not.toBeNull()
+    expect(tickOverdue.closest('[data-testid="focus-attention-list"]')).not.toBeNull()
+    expect(tickUndated.compareDocumentPosition(tickOverdue) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
 
     // Unpinned undated normal todo (t-beta) lives in Bottom Quiet Pool Drawer, NOT Today's Focus
     const poolBox = within(focus).getByTestId('quiet-pool-box')
@@ -944,7 +1049,7 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
     expect(screen.getAllByTestId('task-detail-drawer')).toHaveLength(1)
 
     // Switching from List back to Focus clears inline selection so no overlay drawer pops up unexpectedly
-    fireEvent.click(screen.getByRole('button', { name: /Focus|焦点/i }))
+    fireEvent.click(screen.getByRole('button', { name: /^(Focus|焦点)$/i }))
     expect(screen.queryByTestId('task-detail-drawer')).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: /List|列表/i }))
     const listViewReopened = screen.getByTestId('list-view')
@@ -1486,9 +1591,9 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
     fireEvent.click(within(activeRow).getByRole('button', { name: /Open Session|打开会话/i }))
     expect(toggleConversation).toHaveBeenCalledWith('conv-focus-1')
 
-    // Star pin toggle on Focus row
+    // Add an urgent item to the manual Today group
     const urgentRow = within(focus).getByTestId('task-card-t-today-focus')
-    fireEvent.click(within(urgentRow).getByRole('button', { name: /Star|星标置顶/i }))
+    fireEvent.click(within(urgentRow).getByRole('button', { name: /Add to Today's Focus|加入今日聚焦/i }))
     await waitFor(() => expect(marksCalls.some((m) => m.taskId === 't-today-focus' && m.pin === true)).toBe(true))
 
     // Snooze menu (+2 hours) sets snoozeUntil without touching dueAt
@@ -1839,11 +1944,11 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
     fireEvent.click(within(listView).getByRole('checkbox', { name: /Select Second Backlog Task/i }), {
       shiftKey: true,
     })
-    const batchBar = within(listView).getByTestId('list-batch-bar')
+    const batchBar = screen.getByTestId('list-batch-bar')
     expect(batchBar).toHaveTextContent(/3 selected|已选 3 项/)
 
     // Execute batch pin + 2-step delete
-    fireEvent.click(within(batchBar).getByRole('button', { name: /★ Pin|★ 聚焦/i }))
+    fireEvent.click(within(batchBar).getByRole('button', { name: /Add to Today|加入今日/i }))
     await waitFor(() =>
       expect(batchCalls.some((c) => c.action === 'pin' && (c.taskIds as string[]).length === 3)).toBe(true),
     )

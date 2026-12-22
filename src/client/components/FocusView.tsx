@@ -17,8 +17,6 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
-  ChevronUp,
-  ChevronsUp,
   Clock,
   Columns2,
   ExternalLink,
@@ -26,7 +24,7 @@ import {
   Inbox,
   MoonStar,
   ShieldAlert,
-  Star,
+  Bell,
   Target,
   RotateCcw,
 } from 'lucide-react'
@@ -62,7 +60,7 @@ import {
   splitQuietPool,
   type SnoozePreset,
 } from '../viewFilters.ts'
-import { CardTools, ReturnToQueue, useCardRows } from './CardOrganizer.tsx'
+import { CardTools, PriorityBadge, ReturnToQueue, SelectGroup, SelectionSlot, TodayButton, useCardRows, usePicking } from './CardOrganizer.tsx'
 import { StatusGlyph } from './StatusGlyph.tsx'
 import { resolveNeedsYouBadgeClass, resolveTaskTintClass } from './TaskCard.tsx'
 
@@ -120,8 +118,9 @@ function SortableFocusTodoRow({
   disabled: boolean
   children: (dragHandle: ReactNode) => ReactNode
 }) {
+  const picking = usePicking()
   const { attributes, listeners, node, rect, setNodeRef, setActivatorNodeRef, transform, transition, isDragging } = useSortable({
-    id, disabled, transition: { duration: 150, easing: 'cubic-bezier(.2,.75,.3,1)' },
+    id, disabled: disabled || picking, transition: { duration: 150, easing: 'cubic-bezier(.2,.75,.3,1)' },
   })
   // Changing places with a taller row can leave a small gap between the grip
   // and the final slot. Settle from the last visible position before paint.
@@ -199,6 +198,8 @@ export function FocusView({
   const [openNeedsYou, setOpenNeedsYou] = useState(true)
   const [openActive, setOpenActive] = useState(true)
   const [openTodo, setOpenTodo] = useState(true)
+  const [openAttention, setOpenAttention] = useState(true)
+  const picking = usePicking()
   const [openClosed, setOpenClosed] = useState(false)
   const row = useCardRows()
   const poolId = useId()
@@ -242,12 +243,11 @@ export function FocusView({
     }
   }, [snoozeMenuTaskId])
 
-  const { needsYou, inProgress, todayTodos: automatic, todayClosed, quietPool, ignored } = partitionFocusTasks(tasks, now)
+  const { needsYou, inProgress, todayTodos, attention, todayClosed, quietPool, ignored } = partitionFocusTasks(tasks, now)
   // Keep the dropped order on screen while the server saves it and refreshes the snapshot.
   const [displayOrder, previewOrder] = useOptimistic(manualOrder, (prior, ids: string[]) =>
     mergeCardOrder(prior ?? [], ids))
-  const todayTodos = applyCardOrder(automatic, displayOrder)
-  const primaryEmpty = needsYou.length === 0 && inProgress.length === 0 && todayTodos.length === 0
+  const primaryEmpty = needsYou.length === 0 && inProgress.length === 0 && todayTodos.length === 0 && attention.length === 0
   const pools = splitQuietPool(quietPool, now)
   const sections = [
     { key: 'queue', icon: Inbox, title: tr(locale, 'quietPoolTitle'), hint: tr(locale, 'quietPoolHint') },
@@ -320,7 +320,6 @@ export function FocusView({
     const tintClass = isElevatedCard ? resolveTaskTintClass(task, needsPerm) : ''
     const isInbox = task.phase === 'needs_you'
     const isActiveWithConv = task.phase === 'active' && Boolean(primaryConv)
-    const isPinned = Boolean(task.userMarks?.pinnedAt)
     const canSnooze = task.phase === 'needs_you' || task.phase === 'todo'
     const snoozeOpen = snoozeMenuTaskId === task.id
     const ageText = formatRelativeAge(task.updatedAt || task.createdAt, now, locale)
@@ -363,25 +362,27 @@ export function FocusView({
           <div className="focus-row-main">
             <div className="focus-row-content">
               {dragHandle}
-              {isInbox ? (
-                <span style={{ marginTop: 2, flexShrink: 0 }}>
-                  <StatusGlyph phase={task.phase} subPhase={task.subPhase} size={15} />
-                </span>
-              ) : (
-                <button
-                  type="button"
-                  className="status-icon-btn"
-                  disabled={!canToggle}
-                  aria-label={tr(locale, isPersonalRound(task) ? 'completeRound' : 'approvePass')}
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    if (canToggle) onToggleManualComplete(task)
-                  }}
-                  style={{ marginTop: 2 }}
-                >
-                  <StatusGlyph phase={task.phase} subPhase={task.subPhase} size={15} />
-                </button>
-              )}
+              <SelectionSlot task={task}>
+                {isInbox ? (
+                  <span style={{ marginTop: 2, flexShrink: 0 }}>
+                    <StatusGlyph phase={task.phase} subPhase={task.subPhase} size={15} />
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    className="status-icon-btn"
+                    disabled={!canToggle}
+                    aria-label={tr(locale, isPersonalRound(task) ? 'completeRound' : 'approvePass')}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      if (canToggle) onToggleManualComplete(task)
+                    }}
+                    style={{ marginTop: 2 }}
+                  >
+                    <StatusGlyph phase={task.phase} subPhase={task.subPhase} size={15} />
+                  </button>
+                )}
+              </SelectionSlot>
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div className="focus-row-title-line">
                   <span className="focus-row-title">{task.title}</span>
@@ -540,25 +541,8 @@ export function FocusView({
 
               {isInbox && !hasInboxActions && <span className="card-age">{ageText}</span>}
 
-              {task.priority === 'urgent' && (
-                <span className="prio-chip is-urgent" title={locale === 'zh' ? '紧急' : 'Urgent'}>
-                  <ChevronsUp size={13} aria-hidden="true" />
-                </span>
-              )}
-              {task.priority === 'high' && (
-                <span className="prio-chip" title={locale === 'zh' ? '高优先级' : 'High priority'}>
-                  <ChevronUp size={13} aria-hidden="true" />
-                </span>
-              )}
-              <button
-                type="button"
-                className={`focus-pin-btn${isPinned ? ' is-pinned' : ''}`}
-                aria-label={isPinned ? (locale === 'zh' ? '取消星标' : 'Unstar') : (locale === 'zh' ? '星标置顶' : 'Star')}
-                title={isPinned ? tr(locale, 'unpinFromFocus') : tr(locale, 'pinToFocus')}
-                onClick={() => onTogglePin(task.id, !isPinned)}
-              >
-                <Star size={12} fill={isPinned ? 'currentColor' : 'none'} />
-              </button>
+              <PriorityBadge task={task} locale={locale} />
+              <TodayButton task={task} now={now} locale={locale} onToggle={onTogglePin} text />
               <CardTools task={task} />
             </div>
           </div>
@@ -655,14 +639,69 @@ export function FocusView({
     )
   }
 
-  const handleTodoDragEnd = (event: DragEndEvent) => {
-    if (!onReorderTodo) return
-    const next = reorder(todayTodos, event)
+  const handleTodoDragEnd = (event: DragEndEvent, items: TaskRecord[]) => {
+    if (picking || !onReorderTodo) return
+    const next = reorder(items, event)
     if (!next) return
     startTransition(async () => {
       previewOrder(next)
       await onReorderTodo(next)
     })
+  }
+
+  const renderTodoGroup = (tasks: TaskRecord[], manual: boolean) => {
+    const items = applyCardOrder(tasks, displayOrder)
+    const expanded = manual ? openTodo : openAttention
+    const toggle = manual ? setOpenTodo : setOpenAttention
+    const Icon = manual ? Target : Bell
+    const title = manual ? tr(locale, 'todayFocus') : locale === 'zh' ? '需要留意' : 'Upcoming & urgent'
+    const rows = items.map(task => (
+      <SortableFocusTodoRow key={task.id} id={task.id} locale={locale} disabled={!onReorderTodo || items.length < 2}>
+        {dragHandle => renderTimelineRow(task, false, dragHandle)}
+      </SortableFocusTodoRow>
+    ))
+    return (
+      <section className={manual ? 'focus-group focus-zone is-schedule' : 'focus-group focus-zone is-attention'}
+        aria-label={title}>
+        <div className="focus-today-heading">
+          <button type="button" className="focus-group-toggle is-zone-title" aria-expanded={expanded}
+            onClick={() => toggle(v => !v)}>
+            <Icon size={manual ? 17 : 15} aria-hidden="true" />
+            <span>{title}</span>
+            <span className="kanban-count-pill tabular-nums">{items.length}</span>
+            {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+          </button>
+          {!manual && !picking && <span className="attention-caption">
+            {locale === 'zh' ? '紧急、两天内到期或今天有安排' : 'Urgent, due within 48 hours or scheduled today'}
+          </span>}
+          {expanded && <SelectGroup items={items} />}
+          {!picking && expanded && onReorderTodo && items.some(t => manualOrder?.includes(t.id)) && (
+            <button type="button" className="order-reset" title={tr(locale, 'resetManualOrder')}
+              onClick={() => onReorderTodo(items.map(t => t.id), true)}>
+              <RotateCcw size={13} aria-hidden="true" /> {tr(locale, 'resetManualOrder')}
+            </button>
+          )}
+        </div>
+        {expanded && (items.length === 0 ? (
+          <div className="focus-empty-today">{locale === 'zh'
+            ? '点待办旁的「加入今日」，把今天要做的事放在这里。'
+            : 'Choose Add to Today on a task to put it here.'}</div>
+        ) : (
+          <DndContext sensors={todoSensors} modifiers={focusDragBounds} collisionDetection={focusRowCollision}
+            onDragEnd={event => handleTodoDragEnd(event, items)}>
+            <SortableContext items={items.map(t => t.id)} strategy={verticalListSortingStrategy}>
+              {showTimeline ? (
+                <div className="focus-timeline-list is-today-paper" data-testid={manual ? 'focus-today-list' : 'focus-attention-list'}>{rows}</div>
+              ) : (
+                <div className="focus-recessed-bay" data-testid={manual ? 'focus-today-bay' : 'focus-attention-bay'}>
+                  <div className="focus-timeline-list">{rows}</div>
+                </div>
+              )}
+            </SortableContext>
+          </DndContext>
+        ))}
+      </section>
+    )
   }
 
   return (
@@ -713,65 +752,8 @@ export function FocusView({
         </section>
       )}
 
-      {/* Zone 3: Today's Focus (48h DDL / Urgent / Pinned / Today Schedule) */}
-      <section className="focus-group focus-zone is-schedule">
-        <div className="focus-today-heading">
-          <button
-            type="button"
-            className="focus-group-toggle is-zone-title"
-            aria-expanded={openTodo}
-            onClick={() => setOpenTodo((v) => !v)}
-          >
-            <Target size={18} aria-hidden="true" />
-            <span>{tr(locale, 'todayFocus')}</span>
-            <span className="kanban-count-pill tabular-nums">{todayTodos.length}</span>
-            {openTodo ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-          </button>
-          {onReorderTodo && todayTodos.some(t => manualOrder?.includes(t.id)) && (
-            <button type="button" className="order-reset" title={tr(locale, 'resetManualOrder')}
-              onClick={() => onReorderTodo(todayTodos.map(t => t.id), true)}>
-              <RotateCcw size={13} aria-hidden="true" /> {tr(locale, 'resetManualOrder')}
-            </button>
-          )}
-        </div>
-        {openTodo && (
-          todayTodos.length === 0 ? (
-            <div className="empty-hint">{tr(locale, 'emptyNone')}</div>
-          ) : (
-            <DndContext sensors={todoSensors} modifiers={focusDragBounds} collisionDetection={focusRowCollision} onDragEnd={handleTodoDragEnd}>
-              <SortableContext items={todayTodos.map((t) => t.id)} strategy={verticalListSortingStrategy}>
-                {showTimeline ? (
-                  <div className="focus-timeline-list is-today-paper" data-testid="focus-today-list">
-                    {todayTodos.map((t) => (
-                      <SortableFocusTodoRow
-                        key={t.id}
-                        id={t.id}
-                        locale={locale} disabled={!onReorderTodo || todayTodos.length < 2}
-                      >
-                        {(dragHandle) => renderTimelineRow(t, false, dragHandle)}
-                      </SortableFocusTodoRow>
-                    ))}
-                  </div>
-                ) : (
-                  <div className="focus-recessed-bay" data-testid="focus-today-bay">
-                    <div className="focus-timeline-list">
-                      {todayTodos.map((t) => (
-                        <SortableFocusTodoRow
-                          key={t.id}
-                          id={t.id}
-                          locale={locale} disabled={!onReorderTodo || todayTodos.length < 2}
-                        >
-                          {(dragHandle) => renderTimelineRow(t, false, dragHandle)}
-                        </SortableFocusTodoRow>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </SortableContext>
-            </DndContext>
-          )
-        )}
-      </section>
+      {renderTodoGroup(todayTodos, true)}
+      {attention.length > 0 && renderTodoGroup(attention, false)}
 
       {/* Zone 4: Completed Today (Default Collapsed) */}
       {todayClosed.length > 0 && (
@@ -800,18 +782,20 @@ export function FocusView({
                   >
                     <div className="focus-row-main">
                       <div className="focus-row-content">
-                        <button
-                          type="button"
-                          className="status-icon-btn"
-                          aria-label={tr(locale, 'restore')}
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            onToggleManualComplete(task)
-                          }}
-                          style={{ marginTop: 2 }}
-                        >
-                          <StatusGlyph phase="closed" size={15} />
-                        </button>
+                        <SelectionSlot task={task}>
+                          <button
+                            type="button"
+                            className="status-icon-btn"
+                            aria-label={tr(locale, 'restore')}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              onToggleManualComplete(task)
+                            }}
+                            style={{ marginTop: 2 }}
+                          >
+                            <StatusGlyph phase="closed" size={15} />
+                          </button>
+                        </SelectionSlot>
                         <div style={{ flex: 1, minWidth: 0 }}>
                           <div className="focus-row-title-line">
                             <span className="focus-row-title">{task.title}</span>
@@ -877,6 +861,7 @@ export function FocusView({
                     <span className="pool-head-hint">{hint}</span>
                     {open ? <ChevronDown size={15} aria-hidden="true" /> : <ChevronRight size={15} aria-hidden="true" />}
                   </button>
+                  {open && <SelectGroup items={items} />}
                 </h2>
                 {open && (
                   <div className="quiet-pool-body">
@@ -898,7 +883,7 @@ export function FocusView({
                           data-testid={`quiet-pool-row-${task.id}`}
                         >
                           <div className="quiet-pool-row-main">
-                            <StatusGlyph phase={task.phase} subPhase={task.subPhase} size={13} />
+                            <SelectionSlot task={task}><StatusGlyph phase={task.phase} subPhase={task.subPhase} size={13} /></SelectionSlot>
                             <span className="quiet-pool-row-title" title={task.title}>
                               {task.title}
                             </span>
@@ -957,16 +942,7 @@ export function FocusView({
                                 {tr(locale, 'unsnooze')}
                               </button>
                             ) : (
-                              <button
-                                type="button"
-                                className="quiet-pool-action-btn is-primary-slot pool-pin"
-                                title={tr(locale, 'pinToFocus')}
-                                aria-label={tr(locale, 'pinToFocus')}
-                                onClick={() => onTogglePin(task.id, true)}
-                              >
-                                <Star size={11} />
-                                <span>{locale === 'zh' ? '置顶' : 'Pin'}</span>
-                              </button>
+                              <TodayButton task={task} now={now} locale={locale} onToggle={onTogglePin} text />
                             )}
                             <CardTools task={task} />
                           </div>
@@ -999,6 +975,7 @@ export function FocusView({
               <div key={task.id} className="ignored-row" {...row(task)} onClick={(e) => {
                 if (e.target === e.currentTarget) onOpenTask(task.id)
               }}>
+                <SelectionSlot task={task}><span className="ignored-mark" /></SelectionSlot>
                 <CardTools task={task} />
                 <span
                   style={{

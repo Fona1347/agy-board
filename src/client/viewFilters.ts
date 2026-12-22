@@ -53,17 +53,17 @@ export function isTaskSnoozed(task: TaskRecord, now: number): boolean {
   return task.userMarks?.snoozedUntil !== undefined && task.userMarks.snoozedUntil > now
 }
 
-export function isFocusTodayTodo(task: TaskRecord, now: number): boolean {
-  if (task.phase !== 'todo' || task.userMarks?.laterAt !== undefined) return false
-  if (task.userMarks?.pinnedAt) return true
-  if (task.priority === 'urgent') return true
-  if (task.dueAt !== undefined && task.dueAt <= now + FORTY_EIGHT_HOURS_MS) return true
+// "Today" is an explicit choice. A deadline can surface a task without
+// implicitly making that choice or making Remove from Today appear to fail.
+export function focusTodoSection(task: TaskRecord, now: number): 'today' | 'attention' | null {
+  if (task.phase !== 'todo' || task.archivedAt !== undefined || task.userMarks?.laterAt !== undefined ||
+    task.userMarks?.ignoredAt !== undefined || isTaskSnoozed(task, now)) return null
+  if (task.userMarks?.pinnedAt !== undefined) return 'today'
+  if (task.priority === 'urgent' || (task.dueAt !== undefined && task.dueAt <= now + FORTY_EIGHT_HOURS_MS)) return 'attention'
   const eod = endOfLocalDay(now)
-  if (task.reminderAt !== undefined && task.reminderAt <= eod) return true
-  if (task.schedule?.enabled && task.schedule.nextRunAt !== undefined && task.schedule.nextRunAt <= eod) {
-    return true
-  }
-  return false
+  if (task.reminderAt !== undefined && task.reminderAt <= eod) return 'attention'
+  if (task.schedule?.enabled && task.schedule.nextRunAt !== undefined && task.schedule.nextRunAt <= eod) return 'attention'
+  return null
 }
 
 export function isFocusPrimaryTask(task: TaskRecord, now: number): boolean {
@@ -72,7 +72,7 @@ export function isFocusPrimaryTask(task: TaskRecord, now: number): boolean {
   if (isTaskSnoozed(task, now)) return false
   if (task.phase === 'needs_you') return true
   if (task.phase === 'active' || task.phase === 'on_hold') return true
-  if (task.phase === 'todo') return isFocusTodayTodo(task, now)
+  if (task.phase === 'todo') return focusTodoSection(task, now) !== null
   if (task.phase === 'closed') {
     const completed = task.completedAt ?? task.updatedAt
     return completed >= startOfLocalDay(now)
@@ -84,6 +84,7 @@ export interface FocusPartition {
   needsYou: TaskRecord[]
   inProgress: TaskRecord[]
   todayTodos: TaskRecord[]
+  attention: TaskRecord[]
   todayClosed: TaskRecord[]
   quietPool: TaskRecord[]
   ignored: TaskRecord[]
@@ -94,6 +95,7 @@ export function partitionFocusTasks(tasks: readonly TaskRecord[], now: number): 
   const needsYou: TaskRecord[] = []
   const inProgress: TaskRecord[] = []
   const todayTodos: TaskRecord[] = []
+  const attention: TaskRecord[] = []
   const todayClosed: TaskRecord[] = []
   const quietPool: TaskRecord[] = []
   const ignored: TaskRecord[] = []
@@ -115,11 +117,10 @@ export function partitionFocusTasks(tasks: readonly TaskRecord[], now: number): 
     } else if (task.phase === 'active' || task.phase === 'on_hold') {
       inProgress.push(task)
     } else if (task.phase === 'todo') {
-      if (isFocusTodayTodo(task, now)) {
-        todayTodos.push(task)
-      } else {
-        quietPool.push(task)
-      }
+      const section = focusTodoSection(task, now)
+      if (section === 'today') todayTodos.push(task)
+      else if (section === 'attention') attention.push(task)
+      else quietPool.push(task)
     } else if (task.phase === 'closed') {
       if ((task.completedAt ?? task.updatedAt) >= sod) {
         todayClosed.push(task)
@@ -131,6 +132,7 @@ export function partitionFocusTasks(tasks: readonly TaskRecord[], now: number): 
     needsYou: sortTasksByDeadline(needsYou),
     inProgress: sortTasksByDeadline(inProgress),
     todayTodos: sortTasksByDeadline(todayTodos),
+    attention: sortTasksByDeadline(attention),
     todayClosed: [...todayClosed].sort((a, b) => (b.completedAt ?? b.updatedAt) - (a.completedAt ?? a.updatedAt)),
     quietPool: sortTasksByDeadline(quietPool),
     ignored,

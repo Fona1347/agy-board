@@ -10,7 +10,7 @@ import {
   filterKanbanTasks,
   formatElapsedTimer,
   isFocusPrimaryTask,
-  isFocusTodayTodo,
+  focusTodoSection,
   partitionFocusTasks,
   sortListTasks,
   startOfLocalDay,
@@ -137,12 +137,14 @@ describe('Three-view pure filtering, grouping & sorting logic', () => {
     expect(isFocusPrimaryTask(tNeeds, now)).toBe(true)
     expect(isFocusPrimaryTask(tSnoozedNeeds, now)).toBe(false)
     expect(isFocusPrimaryTask(tExpiredSnooze, now)).toBe(true)
-    expect(isFocusTodayTodo(tDue48h, now)).toBe(true)
-    expect(isFocusTodayTodo(tDue72h, now)).toBe(false)
-    expect(isFocusTodayTodo(tPinned, now)).toBe(true)
-    expect(isFocusTodayTodo(tTodaySched, now)).toBe(true)
-    expect(isFocusTodayTodo(tFutureSched, now)).toBe(false)
-    expect(isFocusTodayTodo(tSomeday, now)).toBe(false)
+    expect(focusTodoSection(tDue48h, now)).toBe('attention')
+    expect(focusTodoSection(tDue72h, now)).toBeNull()
+    expect(focusTodoSection(tPinned, now)).toBe('today')
+    expect(focusTodoSection(tTodaySched, now)).toBe('attention')
+    expect(focusTodoSection(tFutureSched, now)).toBeNull()
+    expect(focusTodoSection(tSomeday, now)).toBeNull()
+    expect(focusTodoSection({ ...tDue48h, userMarks: tPinned.userMarks }, now)).toBe('today')
+    expect(focusTodoSection(tIgnored, now)).toBeNull()
     expect(isFocusPrimaryTask(tClosedToday, now)).toBe(true)
     expect(isFocusPrimaryTask(tClosedYest, now)).toBe(false)
     expect(isFocusPrimaryTask(tIgnored, now)).toBe(false)
@@ -165,7 +167,8 @@ describe('Three-view pure filtering, grouping & sorting logic', () => {
       now,
     )
     expect(part.needsYou.map((t) => t.id)).toEqual(['t-needs'])
-    expect(part.todayTodos.map((t) => t.id)).toEqual(['t-48h', 't-expired-snooze', 't-pinned', 't-sched-today'])
+    expect(part.todayTodos.map((t) => t.id)).toEqual(['t-pinned'])
+    expect(part.attention.map((t) => t.id)).toEqual(['t-48h', 't-expired-snooze', 't-sched-today'])
     expect(part.todayClosed.map((t) => t.id)).toEqual(['t-closed-today'])
     expect(part.quietPool.map((t) => t.id)).toEqual(['t-72h', 't-snoozed-needs', 't-sched-future', 't-someday'])
     expect(part.ignored.map((t) => t.id)).toEqual(['t-ignored'])
@@ -343,7 +346,8 @@ describe('Three-view pure filtering, grouping & sorting logic', () => {
     expect(filterKanbanTasks(mixed, now).readyTodos.map((t) => t.id)).toEqual(expectedOrder)
 
     const part = partitionFocusTasks(mixed, now)
-    expect(part.todayTodos.map((t) => t.id)).toEqual(['t-overdue-old', 't-overdue-recent', 't-due-soon'])
+    expect(part.todayTodos).toEqual([])
+    expect(part.attention.map((t) => t.id)).toEqual(['t-overdue-old', 't-overdue-recent', 't-due-soon'])
     expect(part.quietPool.map((t) => t.id)).toEqual(['t-undated-edited', 't-undated-new', 't-undated-old'])
 
     const todayStamp = formatCreatedStamp(now - 30 * 60_000, now, 'zh')

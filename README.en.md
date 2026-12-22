@@ -129,13 +129,14 @@ Link the AI task to a workspace. For a new schedule, open **Agent Control → Ad
 | --- | --- |
 | `↑` / `↓` / `Enter` | Move between cards and open details |
 | `X` | Select or deselect the focused card. During multi-select, `E` and `L` apply only to the selection |
+| `Ctrl+A` / `⌘A` | While selecting, include all filtered cards in List and Archive, or all expanded cards in Focus and Kanban |
 | `E` | Archive a card or restore it in the archive box |
 | `L` | Move a card to or out of Later when the card menu allows it |
 | `B` | Open or close the archive box |
 | `A` | In details, review a draft and move it to Ready |
 | `D` | In details, open dispatch confirmation when ready. Approve drafts first. During a run, question or review, open the relevant chat |
 | `Z` | Undo the latest reversible action, including archiving. With no undo history, use this in details to return an idle AI-created Ready task to draft |
-| `F` | In details, pin or unpin |
+| `F` | In details, add to or remove from Today |
 | `S` | In details, snooze for two hours or clear a snooze |
 
 ---
@@ -156,18 +157,21 @@ Under **New task → Research templates**, choose a simulation comparison, a rep
 
 | View | Question It Answers | What It Shows | Signature Actions |
 | :--- | :--- | :--- | :--- |
-| **Focus** | What needs my attention today? | Items to review, ongoing work, today's focus and today's completions. Other items are grouped by timing and your decisions. | Pin, snooze, select and archive. |
+| **Focus** | What needs my attention today? | Review requests, ongoing work, your picks, upcoming deadlines and today's completions. | Add to Today, snooze, select and archive. |
 | **Kanban** | What is running or blocked? | Upcoming, running, waiting for you and recently completed work. | Drag to dispatch, jump to a chat and check elapsed time and concurrency. |
 | **List** | How much work remains across projects? | Separate counts for open, later and completed cards. The archive holds historical records. | Group by workspace, track, status, schedule or tag. Shift-click to select a range. |
 
 ### Organize a card
 
-- **Unscheduled** holds undated items you are still considering. AI drafts still need review. Pinning changes visibility only.
+- **Today's Focus** shows your own picks, including previously starred tasks. Adding and removing tasks here preserves their priority, approval and schedule. Drag to reorder within the group.
+- **Upcoming & urgent** shows other urgent or overdue tasks, deadlines within 48 hours, and reminders or scheduled runs due by the end of today. Adding a task to Today removes it from this group. It returns if you remove it from Today and it still qualifies.
+- **Unscheduled** holds undated items you are still considering. AI drafts still need review.
 - **Scheduled & snoozed** groups items with a date, reminder, schedule or timed snooze. Near deadlines and due reminders return to your attention. A date does not approve a draft.
-- **Later** is a deliberate decision to set something aside. On an idle, undated to-do choose **⋯ → Move to Later**. This unpins the task, preserves approval and prevents dispatch. Low priority alone never moves a card here. **Return** restores normal eligibility without launching a session.
+- **Later** is a deliberate decision to set something aside. On an idle, undated to-do choose **⋯ → Move to Later**. This removes the task from Today, preserves approval and prevents dispatch. Low priority alone never moves a card here. **Return** restores normal eligibility without launching a session.
 - **Archive** keeps the record when you no longer need to follow up. Use the archive icon, the right-click menu, **⋯** or **E**. Use **Undo** or **Z** for a recent archive, or open **Archive box** in the toolbar to restore older cards. Restoring a card does not restart sessions or reverse conversation archival.
 - **Reorder** tasks using the handle in Today’s Focus or drag a card within a Kanban column. Each view keeps its own order. **Restore auto sort** clears manual ordering for the cards currently shown.
-- **Select** in Focus or Kanban to organize several cards. List uses square checkboxes. Circles mark tasks complete. **Delete** requires confirmation and is permanent.
+- **Select** across groups by clicking individual cards or Shift-clicking a range. **Select group** and **Clear group** affect only that group. In List and Archive, **Select all** includes collapsed groups within your current filters. Cards with multiple tags count once. In Focus and Kanban, **Select visible** covers expanded groups only.
+- For batch moves, **2/5** means only two out of five selected cards qualify. Check the names before confirming. **Delete** requires confirmation and is permanent.
 - **Archive Finished Chats** in Filters & Settings checks completed and archived cards in the selected workspace. The count excludes archived or missing chats, sources, references and conversations still in use. Refresh only checks status. Any failures appear below the button with a reason. Task history and links are kept.
 
 ### Core Capabilities
