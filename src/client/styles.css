@@ -352,7 +352,7 @@ textarea {
   width: 100%;
   min-width: 0;
   overflow: hidden;
-  background: var(--s0, var(--agy-bg));
+  background: var(--board-canvas, var(--s0));
 }
 
 /* Single-Row Quiet Workbench Toolbar */
@@ -364,8 +364,8 @@ textarea {
   min-height: 44px;
   height: 44px;
   padding: 0 14px;
-  border-bottom: 1px solid var(--hairline);
-  background: var(--glass-bar, var(--agy-chrome-bg));
+  border-bottom: 1px solid var(--section-edge);
+  background: var(--board-paper, var(--glass-bar));
   backdrop-filter: blur(18px) saturate(160%);
   -webkit-backdrop-filter: blur(18px) saturate(160%);
   flex-shrink: 0;
@@ -395,7 +395,7 @@ textarea {
   gap: 2px;
   padding: 2px;
   border-radius: var(--r-sm);
-  background: var(--s1, var(--agy-muted));
+  background: var(--board-section, var(--s1));
   border: none;
 }
 
@@ -421,10 +421,10 @@ textarea {
 }
 
 .view-tab-btn.is-active {
-  background: var(--s2, var(--agy-card));
-  color: var(--fg, var(--agy-fg-strong));
+  background: var(--board-primary);
+  color: var(--board-primary-fg);
   font-weight: 600;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14);
+  box-shadow: 0 1px 3px rgb(0 0 0 / 10%);
 }
 
 .ws-scope-pill {
@@ -436,7 +436,7 @@ textarea {
   padding: 0 9px;
   border-radius: 999px;
   border: none;
-  background: var(--s1, var(--agy-muted));
+  background: var(--board-section, var(--s1));
   color: var(--fg-muted, var(--agy-muted-fg));
   font-size: 11.5px;
   font-weight: 500;
@@ -485,7 +485,7 @@ textarea {
 .header-search-input {
   width: 200px;
   height: 28px;
-  background: var(--s1, var(--agy-muted));
+  background: var(--board-canvas, var(--s1));
   border: none;
   border-radius: var(--r-sm, 6px);
   padding: 0 26px 0 28px;
@@ -1344,7 +1344,7 @@ textarea {
   justify-content: flex-start;
   gap: 2px;
   padding: 10px 14px 10px 0;
-  border-right: 1px solid var(--hairline, var(--agy-border));
+  border-right: 1px solid color-mix(in srgb, var(--primary-ink) 35%, var(--hairline));
   user-select: none;
   min-width: 0;
 }
@@ -1399,7 +1399,7 @@ textarea {
   border-radius: 999px;
   border: none;
   background: var(--fg-muted, var(--agy-muted-fg));
-  box-shadow: 0 0 0 2px var(--s0, var(--agy-bg));
+  box-shadow: 0 0 0 2px var(--board-paper, var(--s0));
   flex-shrink: 0;
   pointer-events: none;
 }
@@ -1427,12 +1427,12 @@ textarea {
 }
 
 .ddl-node.is-dated {
-  background: var(--fg-muted, var(--agy-muted-fg));
+  background: var(--primary-ink);
 }
 
 .ddl-node.is-undated {
-  background: var(--s0, var(--agy-bg));
-  box-shadow: inset 0 0 0 1.5px var(--fg-subtle, var(--agy-muted-fg)), 0 0 0 2px var(--s0, var(--agy-bg));
+  background: var(--board-paper, var(--s0));
+  box-shadow: inset 0 0 0 1.5px var(--primary-ink), 0 0 0 2px var(--board-paper, var(--s0));
 }
 
 .focus-row-card,
@@ -1466,12 +1466,12 @@ textarea {
 
 .focus-row-card {
   border: none;
-  background: var(--s2, var(--agy-card));
+  background: var(--board-paper, var(--s2));
   box-shadow: var(--card-shadow);
 }
 
 .focus-row-card:hover {
-  background: var(--s2-hover, var(--agy-card-hover));
+  background: var(--board-hover, var(--s2-hover));
 }
 
 :root[data-contrast='strong'] .focus-row-card,
@@ -1491,20 +1491,6 @@ textarea {
 .focus-row-card.tint-warn,
 .task-card.tint-warn {
   --card-muted-fg: var(--fg-muted, var(--agy-muted-fg));
-  background: var(--s2, var(--agy-card));
-}
-
-.focus-row-card.tint-ok:hover,
-.task-card.tint-ok:hover,
-.focus-row-card.tint-active:hover,
-.task-card.tint-active:hover,
-.focus-row-card.tint-human:hover,
-.task-card.tint-human:hover,
-.focus-row-card.tint-danger:hover,
-.task-card.tint-danger:hover,
-.focus-row-card.tint-warn:hover,
-.task-card.tint-warn:hover {
-  background: var(--s2-hover, var(--agy-card-hover));
 }
 
 .focus-row-plain {
@@ -1526,11 +1512,11 @@ textarea {
 }
 
 .focus-row-plain.is-scheduled:hover {
-  background: var(--s1, var(--agy-muted));
+  background: var(--board-hover, var(--s1));
 }
 
 .focus-recessed-bay .focus-row-plain.is-scheduled:hover {
-  background: var(--s2, var(--agy-card));
+  background: var(--board-hover, var(--s2));
 }
 
 .focus-timeline-list > :last-child .focus-row-plain.is-scheduled,
@@ -1694,7 +1680,7 @@ textarea {
   gap: 7px;
   font-size: 13px;
   font-weight: 600;
-  color: var(--agy-fg-strong);
+  color: var(--primary-ink);
 }
 
 .kanban-section-title.is-spotlight {
@@ -1775,7 +1761,7 @@ textarea {
 
 .kanban-drop-box.is-empty {
   border: 1px dashed var(--hairline, var(--agy-border));
-  background: color-mix(in srgb, var(--agy-card) 22%, transparent);
+  background: var(--board-canvas, var(--s0));
   padding: 10px;
   min-height: 76px;
 }
@@ -1826,7 +1812,7 @@ textarea {
   position: relative;
   border: none;
   border-radius: var(--r-md, 10px);
-  background: var(--s2, var(--agy-card));
+  background: var(--board-paper, var(--s2));
   box-shadow: var(--card-shadow);
   padding: 11px 13px;
   display: flex;
@@ -1838,7 +1824,7 @@ textarea {
 }
 
 .task-card:hover {
-  background: var(--s2-hover, var(--agy-card-hover));
+  background: var(--board-hover, var(--s2-hover));
 }
 
 .task-card.is-ignored {
@@ -2030,7 +2016,7 @@ textarea {
   min-height: 0;
   overflow: hidden;
   border-right: 1px solid var(--hairline, var(--agy-border-strong));
-  background: var(--s0, var(--agy-recessed-bg));
+  background: var(--board-canvas, var(--s0));
 }
 
 .list-master-detail.is-narrow .list-master-pane {
@@ -2043,7 +2029,7 @@ textarea {
   justify-content: space-between;
   gap: 8px;
   padding: 8px 12px;
-  background: var(--s0, var(--agy-chrome-bg));
+  background: transparent;
   flex-shrink: 0;
 }
 
@@ -2053,8 +2039,9 @@ textarea {
   gap: 2px;
   padding: 2px;
   border-radius: var(--r-sm, 6px);
-  background: var(--s1, var(--agy-muted));
+  background: var(--board-paper, var(--s2));
   border: none;
+  box-shadow: inset 0 0 0 1px var(--hairline);
 }
 
 .list-switch-btn {
@@ -2075,19 +2062,20 @@ textarea {
 }
 
 .list-switch-btn.is-active {
-  background: var(--s2, var(--agy-card));
-  color: var(--fg, var(--agy-fg-strong));
+  background: var(--primary-soft);
+  color: var(--primary-ink);
   font-weight: 600;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14);
+  box-shadow: inset 0 0 0 1px var(--section-edge);
 }
 
 .list-group {
   display: flex;
   flex-direction: column;
-  background: var(--s1, var(--agy-recessed-bg));
+  background: var(--board-section, var(--s1));
   border-radius: var(--r-md, 10px);
   padding: 5px;
   border: none;
+  box-shadow: inset 0 0 0 1px var(--section-edge);
 }
 
 .list-group-header {
@@ -2115,14 +2103,17 @@ textarea {
   flex: 1;
   white-space: nowrap;
   overflow: hidden;
+  color: var(--primary-ink);
 }
 
 .list-group-title-wrap .kanban-count-pill {
   flex-shrink: 0;
+  background: var(--board-paper, var(--s2));
+  color: var(--primary-ink);
 }
 
 .list-group-header:hover {
-  background: var(--s1-hover, color-mix(in srgb, var(--agy-card) 80%, transparent));
+  background: var(--board-hover, var(--s1-hover));
 }
 
 .list-group-items {
@@ -2142,13 +2133,13 @@ textarea {
   cursor: pointer;
   min-width: 0;
   border: none;
-  background: var(--s2, var(--agy-card));
+  background: var(--board-paper, var(--s2));
   box-shadow: var(--card-shadow);
   transition: background 0.12s ease, box-shadow 0.12s ease;
 }
 
 .list-row:hover {
-  background: var(--s2-hover, var(--agy-card-hover));
+  background: var(--board-hover, var(--s2-hover));
 }
 
 .list-row.is-selected {
@@ -3080,8 +3071,9 @@ textarea {
   gap: 10px;
   padding: 12px;
   border-radius: var(--r-md, 10px);
-  background: var(--s1, var(--agy-recessed-bg));
+  background: var(--board-section, var(--s1));
   min-width: 0;
+  box-shadow: inset 0 0 0 1px var(--section-edge);
 }
 
 .kanban-stage-grid {
@@ -3141,12 +3133,15 @@ textarea {
   width: 17px;
   height: 17px;
   border-radius: var(--r-sm, 6px);
-  background: var(--s2, var(--agy-card));
-  color: var(--fg-muted, var(--agy-muted-fg));
+  background: var(--board-primary);
+  color: var(--board-primary-fg);
   font-size: var(--t-micro, 11px);
   font-weight: 600;
   flex-shrink: 0;
 }
+
+.kanban-stage-col4 .focus-group-toggle { color: var(--primary-ink); }
+.kanban-hold-sub .kanban-section-title { color: var(--fg); }
 
 .kanban-hold-sub {
   margin-top: 8px;
@@ -3630,7 +3625,8 @@ textarea {
   align-items: center;
   padding: 2px;
   border-radius: var(--r-sm);
-  background: var(--s1);
+  background: var(--board-paper, var(--s1));
+  box-shadow: inset 0 0 0 1px var(--hairline);
   gap: 2px;
 }
 
@@ -3664,10 +3660,10 @@ textarea {
 
 .seg-btn.active,
 .seg-btn[aria-selected='true'] {
-  background: var(--s2);
-  color: var(--fg);
+  background: var(--primary-soft);
+  color: var(--primary-ink);
   font-weight: 600;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14);
+  box-shadow: inset 0 0 0 1px var(--section-edge);
 }
 
 .icon-btn-sm {

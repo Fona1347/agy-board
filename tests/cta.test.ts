@@ -245,6 +245,44 @@ describe('Paired board themes and contrast guard', () => {
     }
   })
 
+  it('carries accent changes through board surfaces while respecting host and custom backgrounds', () => {
+    const hostPalette = resolveHostPalette({ hostCssVars: { '--background': '#1B2025' } })
+    const palette = (selection: ThemeSelection, dark?: { accent?: string; bg?: string }) =>
+      computeThemeTokens({ selection, hostPalette, contrast: 'default', customSeeds: { dark } }).cssVars
+
+    expect(palette('agy')['--board-canvas']).toBe('#1B2025')
+    expect(palette('maple-dark', { bg: '#181B1C' })['--board-canvas']).toBe('#181B1C')
+    const maple = palette('maple-dark')
+    const orange = palette('maple-dark', { accent: '#D87757' })
+    for (const key of ['--board-canvas', '--board-section', '--board-paper', '--board-hover']) {
+      expect(maple[key]).not.toBe(orange[key])
+      expect(maple[key]).not.toBe(palette('claude-dark')[key])
+      expect(palette('xcode-light')[key]).not.toBe(palette('github-light')[key])
+    }
+    for (const role of ['warn', 'danger', 'ok', 'active', 'human']) {
+      expect(orange['--l1-' + role]).toBe(maple['--l1-' + role])
+    }
+  })
+
+  it('keeps secondary and status text legible on tinted surfaces and selected cards', () => {
+    const hostPalette = resolveHostPalette({})
+    const surfaces = ['--board-canvas', '--board-section', '--board-paper', '--board-hover', '--primary-soft']
+    const inks = ['--fg', '--fg-muted', '--fg-subtle', '--primary-ink', '--ok-ink', '--warn-ink',
+      '--danger-ink', '--active-ink', '--human-ink']
+    for (const preset of ALL_PRESETS) {
+      for (const contrast of ['default', 'strong'] as const) {
+        const { cssVars } = computeThemeTokens({ selection: preset.id, hostPalette, contrast })
+        for (const surface of surfaces) {
+          const bg = hexToRgb(cssVars[surface])!
+          for (const ink of inks) {
+            const ratio = contrastRatio(hexToRgb(cssVars[ink])!, bg)
+            expect(ratio, `${preset.id} ${contrast} ${ink} on ${surface}`).toBeGreaterThanOrEqual(4.5)
+          }
+        }
+      }
+    }
+  })
+
   it('produces stronger hairline tokens in Contrast: Strong mode and leaks zero var(--accent) in stylesheets', () => {
     const hostPal = resolveHostPalette({
       hostThemeSnapshot: { mode: 'dark', lightPreset: 'default-light', darkPreset: 'default-dark' },

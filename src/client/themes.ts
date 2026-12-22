@@ -761,16 +761,26 @@ export function computeThemeTokens(options: {
   const s2HoverRgb = isDark ? mixRgb(s2Rgb, [255, 255, 255], 0.08) : mixRgb(s2Rgb, fgRawRgb, 0.04)
   const railRgb = isDark ? mixRgb(bgRgb, [0, 0, 0], 0.28) : mixRgb(bgRgb, fgRawRgb, 0.05)
 
-  const allSurfaces = [bgRgb, s1Rgb, s1HoverRgb, s2Rgb, s2HoverRgb, railRgb]
+  // Preserve the canvas when following the host or using a custom background.
+  // Tint the space between cards and group headers, leaving status hues independent.
+  const priBaseRgb = hexToRgb(effPrimary) ?? [229, 152, 70]
+  const canvas = selection === 'agy' || hexToRgb(polCustom?.bg)
+    ? bgRgb
+    : mixRgb(isDark ? s1Rgb : bgRgb, priBaseRgb, isDark ? 0.075 : 0.055)
+  const section = mixRgb(isDark ? s1Rgb : bgRgb, priBaseRgb, isDark ? 0.15 : 0.105)
+  const paper = mixRgb(s2Rgb, priBaseRgb, isDark ? 0.04 : 0.012)
+  const hover = mixRgb(s2Rgb, priBaseRgb, isDark ? 0.11 : 0.065)
+  const priSoftRgb = mixRgb(s2Rgb, priBaseRgb, isDark ? 0.18 : 0.12)
+  // Selected cards can contain secondary text and every status.
+  const themedSurfaces = [canvas, section, paper, hover, priSoftRgb]
+  const allSurfaces = [bgRgb, s1Rgb, s1HoverRgb, s2Rgb, s2HoverRgb, railRgb, ...themedSurfaces]
 
   const fgHex = ensureContrastInk(fgRawRgb, allSurfaces, baseSrc.polarity, Math.max(5.8, minCr))
   const mutedHex = ensureContrastInk(hexToRgb(effMuted) ?? fgRawRgb, allSurfaces, baseSrc.polarity, minCr)
   const subtleHex = ensureContrastInk(hexToRgb(baseSrc.subtleFg) ?? fgRawRgb, allSurfaces, baseSrc.polarity, minCr)
-  const cta = ensureSolidCtaPair(hexToRgb(effPrimary) ?? [229, 152, 70], baseSrc.primaryFg)
-
-  const priBaseRgb = hexToRgb(effPrimary) ?? [229, 152, 70]
-  const priSoftRgb = mixRgb(s2Rgb, priBaseRgb, isDark ? 0.18 : 0.12)
-  const priInkHex = ensureContrastInk(priBaseRgb, [priSoftRgb, s2Rgb, s1Rgb, bgRgb], baseSrc.polarity, minCr)
+  const cta = ensureSolidCtaPair(priBaseRgb, baseSrc.primaryFg)
+  const inkSurfaces = [s2Rgb, s1Rgb, bgRgb, ...themedSurfaces]
+  const priInkHex = ensureContrastInk(priBaseRgb, inkSurfaces, baseSrc.polarity, minCr)
 
   const s0Hex = rgbToHex(bgRgb)
   const s1Hex = rgbToHex(s1Rgb)
@@ -805,6 +815,11 @@ export function computeThemeTokens(options: {
     '--fg': fgHex,
     '--fg-muted': mutedHex,
     '--fg-subtle': subtleHex,
+    '--section-edge': 'color-mix(in srgb, var(--primary-ink) 16%, var(--hairline))',
+    '--board-canvas': rgbToHex(canvas),
+    '--board-section': rgbToHex(section),
+    '--board-paper': rgbToHex(paper),
+    '--board-hover': rgbToHex(hover),
     '--board-primary': cta.bg,
     '--board-primary-fg': cta.fg,
     '--primary-soft': priSoftHex,
@@ -851,7 +866,7 @@ export function computeThemeTokens(options: {
     const baseRgb = hexToRgb(baseHex) ?? priBaseRgb
     const pillBgRgb = mixRgb(s2Rgb, baseRgb, isDark ? 0.18 : 0.12)
     const washBgRgb = mixRgb(s2Rgb, baseRgb, isDark ? 0.08 : 0.06)
-    const pillInk = ensureContrastInk(baseRgb, [pillBgRgb, washBgRgb, s2Rgb, s1Rgb, bgRgb], baseSrc.polarity, minCr)
+    const pillInk = ensureContrastInk(baseRgb, [pillBgRgb, washBgRgb, ...inkSurfaces], baseSrc.polarity, minCr)
     const pillBgHex = rgbToHex(pillBgRgb)
     const washBgHex = rgbToHex(washBgRgb)
     cssVars[`--l1-${prefix}`] = baseHex

@@ -263,9 +263,9 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 7px 14px;
-  background: var(--agy-warn-bg);
-  border-bottom: 1px solid var(--agy-warn-border);
+  padding: 6px 14px;
+  background: var(--board-paper, var(--s2));
+  border-bottom: 1px solid var(--hairline);
   color: var(--agy-warn-fg);
   font-size: 12px;
   flex-shrink: 0;
@@ -291,6 +291,11 @@
   min-width: 0;
 }
 
+.sched-alert-items > svg { flex-shrink: 0; }
+.sched-alert-items > span:first-of-type {
+  font-weight: 600;
+}
+
 .sched-alert-item {
   display: inline-flex;
   flex-wrap: wrap;
@@ -298,7 +303,7 @@
   gap: 5px;
   padding: 2px 6px;
   border-radius: 7px;
-  background: color-mix(in srgb, var(--agy-card) 65%, transparent);
+  background: var(--board-canvas, var(--s1));
 }
 
 /* NewTaskModal quick schedule row */
