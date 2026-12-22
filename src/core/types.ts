@@ -629,6 +629,7 @@ export interface BoardSnapshot {
   revision: number
   serverTime: number
   timeZone: string
+  themeSelection?: import('./theme-selection.ts').ThemeSelection
   hostTheme?: 'dark' | 'light' | 'system'
   hostThemeSnapshot?: HostThemeSnapshot
   standaloneUrl?: string

@@ -68,6 +68,7 @@ import {
   type ThemeSelection,
 } from './themes.ts'
 import { canChooseToday } from './organization.ts'
+import { useBoardTheme } from './useBoardTheme.ts'
 import { CardOrganizer, OrganizeButton } from './components/CardOrganizer.tsx'
 import { FocusView } from './components/FocusView.tsx'
 import { KanbanView, type BoardLayoutTier } from './components/KanbanView.tsx'
@@ -109,22 +110,6 @@ const HOST_CSS_VAR_KEYS = [
 ] as const
 
 const HOST_CSS_VAR_SET = new Set<string>(HOST_CSS_VAR_KEYS)
-
-function readInitialThemeSelection(): ThemeSelection {
-  try {
-    const savedSel = globalThis.localStorage?.getItem('agy-board:themeSelection')
-    if (savedSel === 'agy') return 'agy'
-    if (savedSel && PRESET_BY_ID.has(savedSel as ThemePresetId)) {
-      return savedSel as ThemePresetId
-    }
-    const legacy = globalThis.localStorage?.getItem('agy-board:theme')
-    if (legacy === 'light') return 'default-light'
-    if (legacy === 'dark') return 'default-dark'
-  } catch {
-    // ignore
-  }
-  return 'agy'
-}
 
 function readInitialContrastMode(): ContrastMode {
   try {
@@ -323,7 +308,6 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
   const [showArchived, setShowArchived] = useState(false)
   const viewMode = showArchived ? 'list' : normalViewMode
   const [locale, setLocale] = useState<Locale>(readInitialLocale)
-  const [themeSelection, setThemeSelection] = useState<ThemeSelection>(readInitialThemeSelection)
   const [contrastMode, setContrastMode] = useState<ContrastMode>(readInitialContrastMode)
   const [customSeeds, setCustomSeeds] = useState<Partial<Record<ThemePolarity, CustomThemeSeeds | null>>>(
     readInitialCustomSeeds,
@@ -422,6 +406,13 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
   const showToast = useCallback((msg: string, opts?: { canUndo?: boolean }) => {
     setToast({ message: msg, canUndo: opts?.canUndo })
   }, [])
+
+  const onThemeFailure = useCallback(() => {
+    showToast(locale === 'zh' ? '主题已应用到当前窗口，未能保存到本机看板。' : 'Applied here. Could not save to this board.')
+  }, [showToast, locale])
+  const { themeSelection, persistThemeSelection, beginThemeRead } = useBoardTheme(
+    initialSnapshot?.themeSelection, Boolean(initialSnapshot), demoMode, onThemeFailure,
+  )
 
   const pushUndo = useCallback((entry: UndoActionEntry) => {
     setUndoStack((prev) => [...prev.slice(-19), entry])
@@ -618,6 +609,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
     const reads = snapshotReads.current
     const order = ++reads.requested
     const previous = reads.applied
+    const applyTheme = beginThemeRead()
     try {
       const next = await boardApi.getSnapshot(activeWorkspacePaths, currentConversationId || undefined)
       // A poll, a live event and an action can all be fetching at once. Keep
@@ -627,6 +619,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
       reads.applied = order
       revisionRef.current = next.revision
       setSnapshot(next)
+      if (!demoControllerRef.current) applyTheme(next.themeSelection)
       if (next.hostTheme) setPolledHostTheme(next.hostTheme)
       if (next.hostThemeSnapshot) setPolledHostThemeSnapshot(next.hostThemeSnapshot)
       if (next.standaloneUrl) setStandaloneUrl(next.standaloneUrl)
@@ -636,7 +629,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
         setLoadError(err instanceof Error ? err.message : String(err))
       }
     }
-  }, [activeWorkspacePaths, currentConversationId])
+  }, [activeWorkspacePaths, currentConversationId, beginThemeRead])
 
   useEffect(() => {
     const sidecar = getSidecar()
@@ -712,10 +705,12 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
       if (detectedConv !== currentConversationIdRef.current) {
         setCurrentConversationId(detectedConv)
       }
+      const applyTheme = beginThemeRead()
       void boardApi
         .getRevision()
-        .then(({ revision, serverTime, hostTheme, hostThemeSnapshot, standaloneUrl: nextStandaloneUrl, focus }) => {
+        .then(({ revision, serverTime, hostTheme, hostThemeSnapshot, themeSelection: preference, standaloneUrl: nextStandaloneUrl, focus }) => {
           if (disposed || demoControllerRef.current) return
+          applyTheme(preference)
           if (hostTheme) setPolledHostTheme(hostTheme)
           if (hostThemeSnapshot) setPolledHostThemeSnapshot(hostThemeSnapshot)
           if (nextStandaloneUrl) setStandaloneUrl(nextStandaloneUrl)
@@ -788,7 +783,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
         document.removeEventListener('visibilitychange', onVisible)
       }
     }
-  }, [fetchSnapshot, initialSnapshot, demoMode, locale, showToast])
+  }, [fetchSnapshot, initialSnapshot, demoMode, locale, showToast, beginThemeRead])
 
   const activeHostMode = polledHostTheme ?? snapshot?.hostTheme ?? null
   const pinnedHostTheme =
@@ -843,23 +838,6 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
       else lastDarkPresetRef.current = themeSelection
     }
   }, [computedTheme, contrastMode, themeSelection])
-
-  const persistThemeSelection = useCallback(
-    (next: ThemeSelection, nextPolarity: ThemePolarity) => {
-      setThemeSelection(next)
-      try {
-        globalThis.localStorage?.setItem('agy-board:themeSelection', next)
-        if (next === 'agy') {
-          globalThis.localStorage?.removeItem('agy-board:theme')
-        } else {
-          globalThis.localStorage?.setItem('agy-board:theme', nextPolarity)
-        }
-      } catch {
-        // ignore
-      }
-    },
-    [],
-  )
 
   const selectThemeSelection = useCallback(
     (next: ThemeSelection) => {

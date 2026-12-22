@@ -299,8 +299,8 @@
 .ignored-mark { width: 14px; height: 14px; }
 [data-pick] { user-select: none; cursor: pointer; }
 [data-pick="checked"] {
-  background: color-mix(in srgb, var(--board-primary) 10%, var(--board-paper)) !important;
-  box-shadow: none !important;
+  background: var(--board-selected, var(--primary-soft)) !important;
+  box-shadow: var(--board-selected-edge, none) !important;
 }
 [data-pick] .selection-slot > :not(.card-pick),
 [data-pick] :is(.card-tools, .status-icon-btn, .focus-drag-handle, .snooze-menu-wrap, .today-toggle,

@@ -1262,6 +1262,8 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
       return cloneSnapshot()
     },
 
+    async saveTheme() { return { ok: true } },
+
     async getRevision() {
       return {
         revision: state.snapshot.revision,

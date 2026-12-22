@@ -6,40 +6,11 @@
  * Board-only themes are independent of the host's available preset list.
  */
 import type { HostThemeSnapshot } from '../core/types.ts'
+import type { ExtraFamily, ThemePresetId, ThemeSelection } from '../core/theme-selection.ts'
+export type { ThemePresetId, ThemeSelection } from '../core/theme-selection.ts'
 
 export type ThemePolarity = 'light' | 'dark'
 export type ContrastMode = 'default' | 'strong'
-
-type ExtraFamily = 'modern' | 'github' | 'ayu' | 'owl' | 'rosepine' | 'claude' | 'maple' | 'xcode'
-
-export type ThemePresetId =
-  | `${ExtraFamily}-${ThemePolarity}`
-  | 'dracula-light'
-  | 'monokai-light'
-  | 'nord-light'
-  | 'tokyo-day'
-  | 'vesper-light'
-  | 'default-light'
-  | 'legacy-light'
-  | 'catppuccin-latte'
-  | 'everforest-light'
-  | 'gruvbox-light'
-  | 'one-light'
-  | 'solarized-light'
-  | 'default-dark'
-  | 'legacy-dark'
-  | 'catppuccin-mocha'
-  | 'dracula'
-  | 'everforest-dark'
-  | 'gruvbox-dark'
-  | 'monokai'
-  | 'nord'
-  | 'one-dark-pro'
-  | 'tokyo-night'
-  | 'solarized-dark'
-  | 'vesper'
-
-export type ThemeSelection = 'agy' | ThemePresetId
 
 export interface CustomThemeSeeds {
   bg?: string
@@ -468,9 +439,26 @@ const extraFamilies: ReadonlyArray<readonly [ExtraFamily, string, PaletteSeeds, 
   ['owl', 'Owl', ['#FBFBFB', '#403F53', '#626279', '#4876D6'], ['#011627', '#D6DEEB', '#9EB2C3', '#82AAFF']],
   ['rosepine', 'Rosé Pine', ['#FAF4ED', '#575279', '#797593', '#B4637A'], ['#191724', '#E0DEF4', '#908CAA', '#EBBCBA']],
   ['claude', 'Claude', ['#FAFAF8', '#2A2A28', '#5C5C56', '#C2613A'], ['#1F1F1E', '#C3C1BA', '#B7B5A6', '#D87757']],
-  ['maple', 'Maple', ['#FFFFFE', '#475569', '#64748B', '#85987C'], ['#1E1E1F', '#CBD5E1', '#9CA3AF', '#8DBE74']],
+  ['maple', 'Maple', ['#F8FAF6', '#253326', '#526352', '#426B35'], ['#1C201D', '#E0E8DF', '#A6B3A5', '#8DBE74']],
   ['xcode', 'Xcode', ['#FFFFFF', '#000000', '#505055', '#128CFF'], ['#232222', '#DCDCDC', '#BBBBBB', '#128CFF']],
 ]
+
+// A family can opt into distinct hover, selection and status colors. Keep the
+// board's navigation accent separate from success, urgency and human attention.
+type ThemeDetails = Pick<ThemePreset, 'ok' | 'active' | 'warn' | 'human' | 'danger'> & {
+  hoverTint: number
+  selectionTint: number
+}
+const detailsByPreset: Partial<Record<ThemePresetId, ThemeDetails>> = {
+  'maple-light': {
+    ok: '#087466', active: '#29639E', warn: '#995108', human: '#71529B', danger: '#B7383E',
+    hoverTint: 0.065, selectionTint: 0.16,
+  },
+  'maple-dark': {
+    ok: '#5BD2BD', active: '#89BDF7', warn: '#F0BC6C', human: '#C4A9F5', danger: '#FF8D8A',
+    hoverTint: 0.085, selectionTint: 0.22,
+  },
+}
 
 const lights = [...originalLight, ...lightVariants]
 export const THEME_PAIRS = [
@@ -713,6 +701,7 @@ export function computeThemeTokens(options: {
   hostPalette: ResolvedPaletteSource
 }): ComputedThemeTokens {
   const { selection, contrast, customSeeds, hostPalette } = options
+  const details = selection === 'agy' ? undefined : detailsByPreset[selection]
   const baseSrc: ResolvedPaletteSource =
     selection === 'agy'
       ? hostPalette
@@ -769,10 +758,12 @@ export function computeThemeTokens(options: {
     : mixRgb(isDark ? s1Rgb : bgRgb, priBaseRgb, isDark ? 0.075 : 0.055)
   const section = mixRgb(isDark ? s1Rgb : bgRgb, priBaseRgb, isDark ? 0.15 : 0.105)
   const paper = mixRgb(s2Rgb, priBaseRgb, isDark ? 0.04 : 0.012)
-  const hover = mixRgb(s2Rgb, priBaseRgb, isDark ? 0.11 : 0.065)
+  const hover = mixRgb(s2Rgb, priBaseRgb, details?.hoverTint ?? (isDark ? 0.11 : 0.065))
+  const selected = details ? mixRgb(s2Rgb, priBaseRgb, details.selectionTint) : undefined
   const priSoftRgb = mixRgb(s2Rgb, priBaseRgb, isDark ? 0.18 : 0.12)
   // Selected cards can contain secondary text and every status.
   const themedSurfaces = [canvas, section, paper, hover, priSoftRgb]
+  if (selected) themedSurfaces.push(selected)
   const allSurfaces = [bgRgb, s1Rgb, s1HoverRgb, s2Rgb, s2HoverRgb, railRgb, ...themedSurfaces]
 
   const fgHex = ensureContrastInk(fgRawRgb, allSurfaces, baseSrc.polarity, Math.max(5.8, minCr))
@@ -820,6 +811,8 @@ export function computeThemeTokens(options: {
     '--board-section': rgbToHex(section),
     '--board-paper': rgbToHex(paper),
     '--board-hover': rgbToHex(hover),
+    '--board-selected': selected ? rgbToHex(selected) : 'color-mix(in srgb, var(--board-primary) 10%, var(--board-paper))',
+    '--board-selected-edge': selected ? 'inset 3px 0 0 ' + priInkHex : 'none',
     '--board-primary': cta.bg,
     '--board-primary-fg': cta.fg,
     '--primary-soft': priSoftHex,
@@ -855,12 +848,13 @@ export function computeThemeTokens(options: {
     '--agy-primary-ink': priInkHex,
   }
 
+  const roles = details ?? baseSrc
   const semSpecs: Array<[string, string]> = [
-    ['ok', baseSrc.ok],
-    ['active', baseSrc.active],
-    ['warn', baseSrc.warn],
-    ['human', baseSrc.human || effPrimary],
-    ['danger', baseSrc.danger],
+    ['ok', roles.ok],
+    ['active', roles.active],
+    ['warn', roles.warn],
+    ['human', roles.human || effPrimary],
+    ['danger', roles.danger],
   ]
   for (const [prefix, baseHex] of semSpecs) {
     const baseRgb = hexToRgb(baseHex) ?? priBaseRgb

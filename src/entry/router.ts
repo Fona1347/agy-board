@@ -6,6 +6,7 @@
  * Antigravity's `sidecar_sdk` dispatches APIs via exact `Map.get(url.pathname)`.
  */
 import { DomainError, readHostThemeMode, readHostThemeSnapshot, type BoardService } from '../host/index.ts'
+import { readBoardTheme, saveBoardTheme } from '../host/theme-preference.ts'
 import type {
   BatchTaskAction,
   ConversationRole,
@@ -82,6 +83,7 @@ export function buildBoardApiRoutes(service: BoardService, options: BoardApiRout
       handler: () => ({
         revision: service.db.getRevision(),
         serverTime: Date.now(),
+        themeSelection: readBoardTheme(service.paths.boardDir),
         hostTheme: readHostThemeMode(service.paths.geminiConfigDir),
         hostThemeSnapshot: readHostThemeSnapshot(service.paths.geminiConfigDir),
         ...(options.getStandaloneUrl?.() ? { standaloneUrl: options.getStandaloneUrl() } : {}),
@@ -100,7 +102,15 @@ export function buildBoardApiRoutes(service: BoardService, options: BoardApiRout
         const conversationId = asString(data.conversationId)?.trim() || undefined
         const snap = service.getSnapshot({ includeArchived, activeWorkspacePaths, conversationId })
         const standaloneUrl = options.getStandaloneUrl?.()
-        return standaloneUrl ? { ...snap, standaloneUrl } : snap
+        return { ...snap, themeSelection: readBoardTheme(service.paths.boardDir), ...(standaloneUrl ? { standaloneUrl } : {}) }
+      },
+    },
+    {
+      method: 'POST',
+      path: '/api/preferences/theme',
+      handler: data => {
+        saveBoardTheme(service.paths.boardDir, data.selection)
+        return { ok: true }
       },
     },
     {

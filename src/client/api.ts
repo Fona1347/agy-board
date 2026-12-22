@@ -195,6 +195,7 @@ const realBoardApi = {
   getRevision(): Promise<{
     revision: number
     serverTime: number
+    themeSelection?: BoardSnapshot['themeSelection']
     hostTheme?: 'dark' | 'light' | 'system'
     hostThemeSnapshot?: HostThemeSnapshot
     standaloneUrl?: string
@@ -736,6 +737,9 @@ const realBoardApi = {
       ok: res.ok,
       message: res.ok ? `Jumped via CDP to ${conversationId.slice(0, 8)}` : res.reason ?? 'Could not jump via CDP.',
     }
+  },
+  saveTheme(selection: import('../core/theme-selection.ts').ThemeSelection): Promise<{ ok: true }> {
+    return requestJson('/api/preferences/theme', { method: 'POST', keepalive: true, body: JSON.stringify({ selection }) })
   },
   updateNotifications(
     patch: Partial<NotificationPreferences>,
