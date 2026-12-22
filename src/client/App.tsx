@@ -23,7 +23,6 @@ import {
   RotateCcw,
   Search,
   SlidersHorizontal,
-  Sparkles,
   Sun,
   Tag,
   Target,
@@ -48,6 +47,7 @@ import { matchTasksForConversation, shouldAutoOpenConversationMatch } from '../c
 import { requiresPermissionConfirmation } from '../core/handover.ts'
 import { resolveReviewReceipt } from '../core/review-receipt.ts'
 import { fileUriToPath, isPathEqualOrInside, matchWorkspaceForPath, normalizeFsPath, pathComparisonKey } from '../core/workspace.ts'
+import { ConversationCleanup } from './components/ConversationCleanup.tsx'
 import { NotificationSettings } from './components/NotificationSettings.tsx'
 import { boardApi, getSidecar, setBoardApiSandbox, type ConversationGovernanceConfig } from './api.ts'
 import { createDemoSandboxController, type DemoSandboxController } from './demoSandbox.ts'
@@ -349,7 +349,6 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
   const currentConversationIdRef = useRef<string>(currentConversationId)
   const autoSyncedConvRef = useRef<string | null>(null)
   const [governance, setGovernance] = useState<ConversationGovernanceConfig>(DEFAULT_GOVERNANCE_CONFIG)
-  const [cleaningConversations, setCleaningConversations] = useState(false)
 
   const [showFilterPopover, setShowFilterPopover] = useState(false)
   const [showHelpPopover, setShowHelpPopover] = useState(false)
@@ -981,47 +980,6 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
     }
   }
 
-  const handleCleanupFinishedConversations = async () => {
-    if (cleaningConversations) return
-    setCleaningConversations(true)
-    try {
-      const res = await boardApi.cleanupFinishedConversations()
-      if (!res.available) {
-        showToast(
-          locale === 'zh'
-            ? '当前环境不支持 Antigravity 2.35+ 会话归档接口'
-            : 'Antigravity 2.35+ archive API is unavailable',
-        )
-      } else if (res.candidateCount === 0) {
-        showToast(
-          locale === 'zh'
-            ? '没有需要清理的已完结会话'
-            : 'No finished conversations to archive',
-        )
-      } else if (res.failedIds.length > 0) {
-        showToast(
-          locale === 'zh'
-            ? `已归档 ${res.archivedIds.length} 个已完结会话（${res.failedIds.length} 个失败）`
-            : `Archived ${res.archivedIds.length} finished chat(s) (${res.failedIds.length} failed)`,
-        )
-      } else {
-        showToast(
-          demoMode
-            ? locale === 'zh'
-              ? `演示沙箱：已模拟归档 ${res.archivedIds.length} 个已完结会话`
-              : `Demo Sandbox: simulated archiving ${res.archivedIds.length} finished chat(s)`
-            : locale === 'zh'
-              ? `已归档 ${res.archivedIds.length} 个已完结会话`
-              : `Archived ${res.archivedIds.length} finished chat(s)`,
-        )
-      }
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err))
-    } finally {
-      setCleaningConversations(false)
-    }
-  }
-
   const allTasks = snapshot?.tasks ?? []
   const workspaces = snapshot?.workspaces ?? []
 
@@ -1246,28 +1204,18 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
     [allTasks, showArchived],
   )
 
-  const finishedConversationCount = useMemo(() => {
-    const openConvIds = new Set<string>()
-    for (const t of allTasks) {
-      if (t.archivedAt === undefined && t.phase !== 'closed') {
-        for (const c of t.conversations) openConvIds.add(c.conversationId)
+  // Include archived cards in the selected workspace even when the archive box is closed.
+  const cleanupTasks = useMemo(() => {
+    if (!showFilterPopover) return []
+    return allTasks.filter(task => {
+      if (task.phase !== 'closed' && task.archivedAt === undefined) return false
+      if (onlyThisWorkspace) {
+        return !!task.workspacePath && activeWorkspacePaths.some(path =>
+          isPathEqualOrInside(task.workspacePath!, path) || isPathEqualOrInside(path, task.workspacePath!))
       }
-    }
-    const candidates = new Set<string>()
-    for (const t of allTasks) {
-      if (t.phase !== 'closed' && t.archivedAt === undefined) continue
-      for (const c of t.conversations) {
-        if (c.role === 'origin' || c.role === 'reference') continue
-        if (!openConvIds.has(c.conversationId)) candidates.add(c.conversationId)
-      }
-      for (const ex of t.executions) {
-        if (ex.conversationId && ex.endedAt !== undefined && !openConvIds.has(ex.conversationId)) {
-          candidates.add(ex.conversationId)
-        }
-      }
-    }
-    return candidates.size
-  }, [allTasks])
+      return !workspaceFilter || matchesWorkspaceFilter(task, workspaceFilter, workspaces)
+    })
+  }, [showFilterPopover, allTasks, onlyThisWorkspace, activeWorkspacePaths, workspaceFilter, workspaces])
 
   const activeWorkspaceLabel = useMemo(() => {
     if (!workspaceFilter) return ''
@@ -2815,26 +2763,14 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
                   <Archive size={11} />
                   <span>{locale === 'zh' ? '完结同步归档' : 'Auto-archive done'}</span>
                 </button>
-                <button
-                  type="button"
-                  className="btn btn-xs"
-                  style={{ gridColumn: '1 / -1' }}
-                  disabled={cleaningConversations}
-                  data-testid="gov-cleanup-finished"
-                  onClick={() => void handleCleanupFinishedConversations()}
-                >
-                  <Sparkles size={11} />
-                  <span>
-                    {cleaningConversations
-                      ? locale === 'zh'
-                        ? '正在清理已完结会话...'
-                        : 'Archiving finished chats...'
-                      : locale === 'zh'
-                        ? `一键清理已完结会话 (${finishedConversationCount})`
-                        : `Archive Finished Chats (${finishedConversationCount})`}
-                  </span>
-                </button>
               </div>
+              <ConversationCleanup
+                key={JSON.stringify([demoMode, workspaceScopeLabel, cleanupTasks.map(t => t.id).sort()])}
+                tasks={cleanupTasks}
+                locale={locale}
+                demo={demoMode}
+                workspace={workspaceScopeLabel}
+              />
             </div>
 
             <div className="popover-section" style={{ paddingTop: 8 }}>

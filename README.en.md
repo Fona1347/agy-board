@@ -168,6 +168,7 @@ Under **New task → Research templates**, choose a simulation comparison, a rep
 - **Archive** keeps the record when you no longer need to follow up. Use the archive icon, the right-click menu, **⋯** or **E**. Use **Undo** or **Z** for a recent archive, or open **Archive box** in the toolbar to restore older cards. Restoring a card does not restart sessions or reverse conversation archival.
 - **Reorder** tasks using the handle in Today’s Focus or drag a card within a Kanban column. Each view keeps its own order. **Restore auto sort** clears manual ordering for the cards currently shown.
 - **Select** in Focus or Kanban to organize several cards. List uses square checkboxes. Circles mark tasks complete. **Delete** requires confirmation and is permanent.
+- **Archive Finished Chats** in Filters & Settings checks completed and archived cards in the selected workspace. The count excludes archived or missing chats, sources, references and conversations still in use. Refresh only checks status. Any failures appear below the button with a reason. Task history and links are kept.
 
 ### Core Capabilities
 

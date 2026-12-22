@@ -614,6 +614,29 @@ textarea {
   gap: 5px;
 }
 
+.chat-cleanup {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  color: var(--agy-muted-fg);
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.chat-cleanup-actions { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px; }
+.chat-cleanup-actions .btn { white-space: normal; min-height: 26px; height: auto; }
+.chat-cleanup-actions .btn:first-child:disabled { opacity: 1; color: var(--agy-muted-fg); cursor: default; }
+.chat-cleanup [role="status"] { text-align: center; }
+.chat-cleanup-errors {
+  padding: 7px 9px;
+  background: var(--warn-bg, var(--agy-warn-bg));
+  color: var(--warn-ink, var(--agy-warn-fg));
+  border-radius: 7px;
+}
+.chat-cleanup-errors ul { list-style: none; margin: 3px 0 0; padding: 0; max-height: 150px; overflow-y: auto; }
+.chat-cleanup-errors li + li { margin-top: 6px; }
+.chat-cleanup-errors li span { display: block; color: var(--agy-fg); font-weight: 500; }
+
 .research-editor,
 .research-brief {
   font-size: var(--t-label);

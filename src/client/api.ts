@@ -1,4 +1,5 @@
 import type { CardOrderOptions } from '../core/card-order.ts'
+import type { ConversationCleanupOptions, ConversationCleanupResult } from '../core/conversation-cleanup.ts'
 import type { ResearchLocale, ResearchRequest, ResearchTemplate, TemplateCatalog } from '../core/research.ts'
 import type { NotificationPreferences, NotificationState } from '../core/notifications.ts'
 import { reviewCommands, reviewPermission } from './command-review.ts'
@@ -115,18 +116,7 @@ export interface ConversationGovernanceConfig {
   autoArchiveOnFinish: boolean
 }
 
-export interface ConversationCleanupResult {
-  ok: true
-  available: boolean
-  dryRun: boolean
-  scannedTasks: number
-  candidateCount: number
-  archivedIds: string[]
-  skippedIds: string[]
-  failedIds: string[]
-  errors: Array<{ conversationId: string; error: string }>
-  revision?: number
-}
+export type { ConversationCleanupResult } from '../core/conversation-cleanup.ts'
 
 export interface SidecarBridge {
   conversationId?: string
@@ -764,7 +754,7 @@ const realBoardApi = {
     })
   },
   cleanupFinishedConversations(
-    options: { workspaceId?: string; dryRun?: boolean } = {},
+    options: ConversationCleanupOptions = {},
   ): Promise<ConversationCleanupResult> {
     return requestJson('/api/conversations/cleanup-finished', {
       method: 'POST',

@@ -120,6 +120,8 @@ import {
   type UpdateConversationAnnotations,
 } from './agent-bridge.ts'
 import type { BoardDatabase } from './db.ts'
+import { cleanupSelection, type ConversationCleanupOptions, type ConversationCleanupResult } from '../core/conversation-cleanup.ts'
+import { cleanupConversations } from './conversation-cleanup.ts'
 import { compileResearchTask } from '../core/research-plan.ts'
 import { researchHandoff, type ResearchLocale, type ResearchTemplate, type TemplateCatalog } from '../core/research.ts'
 import {
@@ -460,17 +462,7 @@ export const DEFAULT_CONVERSATION_GOVERNANCE: Readonly<ConversationGovernanceCon
   autoArchiveOnFinish: true,
 }
 
-export interface ConversationCleanupResult {
-  ok: true
-  available: boolean
-  dryRun: boolean
-  scannedTasks: number
-  candidateCount: number
-  archivedIds: string[]
-  skippedIds: string[]
-  failedIds: string[]
-  errors: Array<{ conversationId: string; error: string }>
-}
+export type { ConversationCleanupResult } from '../core/conversation-cleanup.ts'
 
 export function formatGovernedConversationTitle(
   taskTitle: string,
@@ -4141,74 +4133,6 @@ export class BoardService {
     return next
   }
 
-  private collectArchivableConversationIds(
-    tasks: readonly TaskRecord[],
-    options?: { excludeTaskIdsFromOpenCheck?: Set<string> },
-  ): { candidateIds: string[]; skippedIds: string[] } {
-    const protectedIds = new Set<string>()
-    for (const task of tasks) {
-      for (const link of task.conversations) {
-        if (link.role === 'origin' || link.role === 'reference') {
-          const convId = link.conversationId.trim()
-          if (convId) protectedIds.add(convId)
-        }
-      }
-    }
-
-    const rawCandidates = new Set<string>()
-    for (const task of tasks) {
-      for (const link of task.conversations) {
-        if (link.role === 'origin' || link.role === 'reference') continue
-        const convId = link.conversationId.trim()
-        if (convId && !protectedIds.has(convId)) rawCandidates.add(convId)
-      }
-      for (const exec of task.executions) {
-        const convId = exec.conversationId?.trim()
-        if (convId && exec.endedAt !== undefined && !protectedIds.has(convId)) {
-          rawCandidates.add(convId)
-        }
-      }
-    }
-
-    const excludeIds = options?.excludeTaskIdsFromOpenCheck
-    const candidateIds: string[] = []
-    const skippedIds: string[] = []
-
-    for (const convId of rawCandidates) {
-      if (!SAFE_CONVERSATION_ID_RE.test(convId)) {
-        skippedIds.push(convId)
-        continue
-      }
-      const linkedTasks = this.db.findTasksByConversationId(convId)
-      const isProtectedRole = linkedTasks.some((t) =>
-        t.conversations.some(
-          (c) => (c.role === 'origin' || c.role === 'reference') && c.conversationId.trim() === convId,
-        ),
-      )
-      if (isProtectedRole) {
-        skippedIds.push(convId)
-        continue
-      }
-      const hasOpenExec = linkedTasks.some((t) =>
-        t.executions.some((e) => e.endedAt === undefined && e.conversationId === convId),
-      )
-      if (hasOpenExec) {
-        skippedIds.push(convId)
-        continue
-      }
-      const hasOtherOpenTask = linkedTasks.some(
-        (t) => !(excludeIds?.has(t.id) ?? false) && t.archivedAt === undefined && t.phase !== 'closed',
-      )
-      if (hasOtherOpenTask) {
-        skippedIds.push(convId)
-        continue
-      }
-      candidateIds.push(convId)
-    }
-
-    return { candidateIds, skippedIds }
-  }
-
   private scheduleArchiveConversationsForTasks(
     tasks: readonly TaskRecord[],
     options?: { excludeTaskIdsFromOpenCheck?: Set<string> },
@@ -4216,7 +4140,11 @@ export class BoardService {
     if (tasks.length === 0 || typeof this.agentBridge.updateConversation !== 'function') return
     const config = this.getConversationGovernanceConfig()
     if (!config.autoArchiveOnFinish) return
-    const { candidateIds } = this.collectArchivableConversationIds(tasks, options)
+    if (!tasks.some(t => t.conversations.length || t.executions.length)) return
+    const { candidateIds } = cleanupSelection(
+      this.db.listTasks({ includeArchived: true }), { taskIds: tasks.map(t => t.id) },
+      options?.excludeTaskIdsFromOpenCheck,
+    )
     if (candidateIds.length === 0) return
 
     const updateConv = this.agentBridge.updateConversation.bind(this.agentBridge)
@@ -4241,56 +4169,17 @@ export class BoardService {
     }
   }
 
-  async cleanupFinishedConversations(
-    options: { workspaceId?: string; dryRun?: boolean } = {},
-  ): Promise<ConversationCleanupResult> {
-    const allTasks = this.db.listTasks({ includeArchived: true })
-    const finishedTasks = allTasks.filter(
-      (t) =>
-        (t.phase === 'closed' || t.archivedAt !== undefined) &&
-        (!options.workspaceId || t.workspaceId === options.workspaceId),
-    )
-    const { candidateIds, skippedIds } = this.collectArchivableConversationIds(finishedTasks)
-    const available = typeof this.agentBridge.updateConversation === 'function'
-    const dryRun = Boolean(options.dryRun)
-    if (dryRun || !available || candidateIds.length === 0) {
-      return {
-        ok: true,
-        available,
-        dryRun,
-        scannedTasks: finishedTasks.length,
-        candidateCount: candidateIds.length,
-        archivedIds: [],
-        skippedIds,
-        failedIds: [],
-        errors: [],
+  async cleanupFinishedConversations(options: ConversationCleanupOptions = {}): Promise<ConversationCleanupResult> {
+    let revision: number | undefined
+    let selection: ReturnType<typeof cleanupSelection> | undefined
+    return cleanupConversations(this.agentBridge, () => {
+      const current = this.db.getRevision()
+      if (!selection || revision !== current) {
+        selection = cleanupSelection(this.db.listTasks({ includeArchived: true }), options)
+        revision = current
       }
-    }
-
-    const archivedIds: string[] = []
-    const failedIds: string[] = []
-    const errors: Array<{ conversationId: string; error: string }> = []
-    for (const convId of candidateIds) {
-      try {
-        await this.agentBridge.updateConversation!(convId, { archived: true })
-        archivedIds.push(convId)
-      } catch (err) {
-        failedIds.push(convId)
-        errors.push({ conversationId: convId, error: err instanceof Error ? err.message : String(err) })
-      }
-    }
-
-    return {
-      ok: true,
-      available,
-      dryRun,
-      scannedTasks: finishedTasks.length,
-      candidateCount: candidateIds.length,
-      archivedIds,
-      skippedIds,
-      failedIds,
-      errors,
-    }
+      return selection
+    }, options.dryRun === true)
   }
 
   // --- Dispatch / Resume / Rework ---

@@ -38,6 +38,14 @@ function asBoolean(value: unknown): boolean | undefined {
   return undefined
 }
 
+function cleanupIds(value: unknown): string[] | undefined {
+  if (value === undefined) return undefined
+  if (!Array.isArray(value) || !value.every(id => typeof id === 'string' && id.trim())) {
+    throw new DomainError('invalid-cleanup', 'Expected a list of IDs for conversation cleanup.')
+  }
+  return value
+}
+
 function asNumber(value: unknown): number | undefined {
   if (typeof value === 'number' && Number.isFinite(value)) return value
   if (typeof value === 'string' && value.trim() !== '') {
@@ -202,9 +210,18 @@ export function buildBoardApiRoutes(service: BoardService, options: BoardApiRout
       method: 'POST',
       path: '/api/conversations/cleanup-finished',
       handler: async (data) => {
+        const dryRun = asBoolean(data.dryRun)
+        if (data.dryRun !== undefined && dryRun === undefined) {
+          throw new DomainError('invalid-cleanup', 'Invalid cleanup preview option.')
+        }
+        if (data.workspaceId !== undefined && !asString(data.workspaceId)?.trim()) {
+          throw new DomainError('invalid-workspace', 'Invalid workspace for conversation cleanup.')
+        }
         const result = await service.cleanupFinishedConversations({
           workspaceId: asString(data.workspaceId),
-          dryRun: asBoolean(data.dryRun),
+          taskIds: cleanupIds(data.taskIds),
+          conversationIds: cleanupIds(data.conversationIds),
+          dryRun,
         })
         return { ...result, revision: service.db.getRevision() }
       },

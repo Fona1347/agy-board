@@ -3,6 +3,7 @@ import {
   nextRunAtMs,
   resolveHostTimeZone,
 } from '../core/schedule.ts'
+import { cleanupSelection } from '../core/conversation-cleanup.ts'
 import { mergeCardOrder, type CardOrderOptions } from '../core/card-order.ts'
 import { compileResearchTask } from '../core/research-plan.ts'
 import { builtinTemplates, historyTemplate, templateCatalog, type TemplateEntry } from '../core/research-templates.ts'
@@ -1246,6 +1247,7 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
     options.onMutate?.(action)
   }
 
+  const archivedChats = new Set<string>()
   let governanceConfig: ConversationGovernanceConfig = {
     autoRename: true,
     titlePrefix: '[Board]',
@@ -2512,41 +2514,23 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
     },
 
     async cleanupFinishedConversations(opts = {}): Promise<ConversationCleanupResult> {
-      const finished = state.snapshot.tasks.filter(
-        (t) =>
-          (t.phase === 'closed' || t.archivedAt !== undefined) &&
-          (!opts.workspaceId || t.workspaceId === opts.workspaceId),
-      )
-      const openConvIds = new Set<string>()
-      for (const t of state.snapshot.tasks) {
-        if (t.archivedAt === undefined && t.phase !== 'closed') {
-          for (const c of t.conversations) openConvIds.add(c.conversationId)
-        }
-      }
-      const candidates = new Set<string>()
-      const skipped = new Set<string>()
-      for (const t of finished) {
-        for (const c of t.conversations) {
-          if (c.role === 'origin' || c.role === 'reference') continue
-          if (openConvIds.has(c.conversationId)) skipped.add(c.conversationId)
-          else candidates.add(c.conversationId)
-        }
-        for (const ex of t.executions) {
-          if (!ex.conversationId || ex.endedAt === undefined) continue
-          if (openConvIds.has(ex.conversationId)) skipped.add(ex.conversationId)
-          else candidates.add(ex.conversationId)
-        }
-      }
-      const archivedIds = opts.dryRun ? [] : [...candidates]
-      if (!opts.dryRun) notify('conversation.cleanup_finished')
+      const selection = cleanupSelection(state.snapshot.tasks, opts)
+      const candidateIds = selection.candidateIds.filter(id => !archivedChats.has(id))
+      const alreadyArchivedIds = selection.candidateIds.filter(id => archivedChats.has(id))
+      const archivedIds = opts.dryRun ? [] : candidateIds
+      for (const id of archivedIds) archivedChats.add(id)
+      if (archivedIds.length) notify('conversation.cleanup_finished')
       return {
         ok: true,
         available: true,
         dryRun: Boolean(opts.dryRun),
-        scannedTasks: finished.length,
-        candidateCount: candidates.size,
+        scannedTasks: selection.scannedTasks,
+        candidateCount: candidateIds.length,
+        candidateIds,
         archivedIds,
-        skippedIds: [...skipped],
+        alreadyArchivedIds,
+        missingIds: [],
+        skippedIds: selection.skippedIds,
         failedIds: [],
         errors: [],
         revision: state.snapshot.revision,
@@ -2561,6 +2545,7 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
       locale = nextLocale
       state = buildInitialData(now, locale)
       templates.clear()
+      archivedChats.clear()
       governanceConfig = {
         autoRename: true,
         titlePrefix: '[Board]',

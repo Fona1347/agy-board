@@ -12,8 +12,20 @@ import { homedir } from 'node:os'
 import { join, parse } from 'node:path'
 import { fileUriToPath, isPathEqualOrInside, normalizeFsPath, type DiscoveredConversation } from '../core/index.ts'
 import { resolveDevToolsPortFileCandidates, type HostPaths } from './paths.ts'
+import { SAFE_CONVERSATION_ID_RE } from '../core/conversation-cleanup.ts'
 
-export const SAFE_CONVERSATION_ID_RE = /^[A-Za-z0-9_-]{4,120}$/
+export { SAFE_CONVERSATION_ID_RE }
+
+export class ConversationServiceError extends Error {
+  readonly status: number
+  readonly code?: string
+
+  constructor(method: string, status: number, message: string, code?: string) {
+    super(`ConversationService/${method} failed (${status}): ${message}`)
+    this.status = status
+    this.code = code
+  }
+}
 
 export interface NewConversationRequest {
   prompt: string
@@ -964,7 +976,9 @@ export class DefaultAgentBridge implements AgentBridge {
             base.startsWith('http://') &&
             (res.status === 400 || res.status === 426) &&
             /\bhttps\b|\btls\b/i.test(rawText)
-          const err = new Error(`ConversationService/${method} failed (${res.status}): ${errMsg}`)
+          const err = new ConversationServiceError(
+            method, res.status, errMsg, typeof parsed.code === 'string' ? parsed.code : undefined,
+          )
           if (tlsSchemeMismatch && i + 1 < urls.length) {
             lastErr = err
             continue
@@ -975,7 +989,7 @@ export class DefaultAgentBridge implements AgentBridge {
       } catch (err) {
         lastErr = err
         // Retry on alternate scheme only on transport error or TLS mismatch
-        if (err instanceof Error && err.message.startsWith(`ConversationService/${method} failed (`)) {
+        if (err instanceof ConversationServiceError) {
           throw err
         }
       }
