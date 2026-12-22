@@ -4020,88 +4020,177 @@ textarea {
   background: var(--s1-hover);
 }
 
-.dt-popover-panel {
-  padding: 10px;
-  gap: 8px;
+.dt-backdrop {
+  z-index: 130;
 }
 
-.dt-quick-row {
+.dt-popover-panel {
+  width: min(332px, calc(100vw - 24px));
+  max-height: calc(100dvh - 24px);
+  display: block;
+  padding: 12px;
+  font-variant-numeric: tabular-nums;
+  background: var(--s2);
+}
+
+.dt-month-nav,
+.dt-time-row,
+.dt-actions,
+.dt-time-label {
   display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
+  align-items: center;
+  gap: 6px;
 }
 
 .dt-month-nav {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
+  gap: 2px;
+  flex-wrap: wrap;
+}
+
+.dt-month-nav .btn {
+  width: 26px;
+  height: 26px;
+  padding: 0;
 }
 
 .dt-month-label {
   font-size: var(--t-label);
-  font-weight: 600;
+  text-align: center;
   color: var(--fg);
+}
+
+.dt-today,
+.dt-quick-row button,
+.dt-cal-day {
+  background: transparent;
+  color: var(--fg);
+  border: none;
+  padding: 0;
+  border-radius: var(--r-sm);
+  cursor: pointer;
+  font-size: var(--t-micro);
+}
+
+.dt-today {
+  padding: 5px 7px;
+  margin-left: auto;
+  color: var(--primary-ink);
+  background: var(--primary-soft);
+  font-weight: 600;
 }
 
 .dt-cal-grid {
   display: grid;
   grid-template-columns: repeat(7, minmax(0, 1fr));
   gap: 2px;
+  margin: 9px 0;
 }
 
 .dt-cal-wd {
+  color: var(--fg-muted);
   text-align: center;
   font-size: var(--t-micro);
-  color: var(--fg-subtle);
-  padding: 2px 0;
+  padding: 4px 0;
 }
 
 .dt-cal-day {
-  height: 26px;
-  border: none;
-  border-radius: var(--r-sm);
-  background: transparent;
-  color: var(--fg);
-  font-size: var(--t-micro);
-  cursor: pointer;
+  justify-self: center;
+  font-size: var(--t-label);
+  width: min(100%, 32px);
+  height: 30px;
+  border-radius: 9px;
 }
 
-.dt-cal-day:hover {
+.dt-quick-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 12px;
+}
+
+.dt-quick-row button {
+  flex: 1 0 auto;
+  padding: 6px 5px;
+  color: var(--fg-muted);
   background: var(--s1);
 }
 
-.dt-cal-day.is-selected {
-  background: var(--board-primary, var(--agy-primary));
-  color: var(--board-primary-fg, var(--agy-primary-fg));
-  font-weight: 600;
+.dt-cal-day:hover,
+.dt-quick-row button:hover,
+.dt-today:hover {
+  background: var(--primary-soft);
+  color: var(--primary-ink);
+}
+
+.dt-cal-day[aria-current="date"] {
+  box-shadow: inset 0 0 0 1.5px var(--primary-ink);
+  color: var(--primary-ink);
+  font-weight: 700;
+}
+
+.dt-cal-day[aria-pressed="true"] {
+  background: var(--board-primary);
+  color: var(--board-primary-fg);
+  box-shadow: none;
+  font-weight: 700;
+}
+
+.dt-popover-panel button:focus-visible,
+.dt-time-input:focus-visible {
+  outline: 2px solid var(--primary-ink);
+  outline-offset: 1px;
 }
 
 .dt-time-row {
-  display: flex;
-  align-items: center;
   justify-content: space-between;
-  gap: 6px;
-  padding-top: 6px;
+  flex-wrap: wrap;
+  padding-top: 10px;
   border-top: 1px solid var(--hairline);
 }
 
-.dt-time-label {
-  display: inline-flex;
-  align-items: center;
+.dt-chosen {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
   gap: 4px;
+  font-size: var(--t-label);
+  color: var(--fg);
+}
+
+.dt-chosen span,
+.dt-time-label,
+.dt-actions span {
   font-size: var(--t-micro);
   color: var(--fg-muted);
 }
 
+.dt-time-label { margin-left: auto; }
+
 .dt-time-input {
-  height: 24px;
+  height: 30px;
   padding: 0 6px;
   border-radius: var(--r-sm);
-  border: none;
+  border: 1px solid var(--hairline);
   background: var(--s1);
   color: var(--fg);
   font-family: var(--font-code);
+  font-size: var(--t-label);
+}
+
+.dt-hint {
   font-size: var(--t-micro);
+  color: var(--warn-ink, var(--agy-warn-fg));
+  margin-top: 7px;
+}
+
+.dt-actions { margin-top: 10px; }
+.dt-actions span { margin-right: auto; overflow-wrap: anywhere; }
+.dt-actions button { min-width: 58px; height: 28px; }
+
+@media (max-height: 480px), (max-width: 355px) {
+  .dt-popover-panel { padding: 9px; }
+  .dt-cal-grid { margin: 5px 0; }
+  .dt-cal-day { height: 26px; }
 }
 
 /* Quiet Workbench Detail Topbar, Frameless Prose & Floating Island */

@@ -1065,6 +1065,7 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
     fireEvent.click(within(convModal).getByLabelText(/Due At|截止时间/i))
     const dueDialog = screen.getByRole('dialog', { name: /Due At|截止时间/i })
     fireEvent.click(within(dueDialog).getByRole('button', { name: /Tomorrow 09:00|Tmrw 09:00|明早 09:00/i }))
+    fireEvent.click(within(dueDialog).getByRole('button', { name: /Done|确定/ }))
     fireEvent.change(within(convModal).getByPlaceholderText(/One subgoal/i), {
       target: { value: 'Step A\nStep B' },
     })
@@ -1307,6 +1308,8 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
     fireEvent.click(within(drawer).getByLabelText(/Due At/i))
     const dueDlg = screen.getByRole('dialog', { name: /Due At/i })
     fireEvent.click(within(dueDlg).getByRole('button', { name: /Tmrw 09:00/i }))
+    expect(updateCalls.some(u => 'dueAt' in u.patch)).toBe(false)
+    fireEvent.click(within(dueDlg).getByRole('button', { name: 'Done' }))
     await waitFor(() => expect(updateCalls.some((u) => typeof u.patch.dueAt === 'number')).toBe(true))
 
     fireEvent.click(within(drawer).getByTitle(/^Clear$/i))

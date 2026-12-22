@@ -48,6 +48,7 @@ describe('Schedule editing keeps the selected calendar and appointment clock', (
     const expected = save.mock.calls[0][0]
     click('One-shot datetime')
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: name.startsWith('Next') ? 'Next Mon' : name }))
+    click('Done')
     click('Save')
     expect(save.mock.calls[1][0].at).toBe(expected.at)
   })
@@ -108,6 +109,7 @@ describe('Schedule editing keeps the selected calendar and appointment clock', (
     open({ ...once, timeZone: 'UTC' })
     click('One-shot datetime')
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '+2h' }))
+    click('Done')
     click('Save')
     expect(save).toHaveBeenCalledWith(expect.objectContaining({ at: Date.parse('2031-01-01T21:31:00Z') }))
   })

@@ -1773,6 +1773,7 @@ export function TaskDetailView({
               locale={locale}
               disabled={inactive}
               ariaLabel={tr(locale, 'dueAt')}
+              placeholder={locale === 'zh' ? '设置截止时间' : 'Set due date'}
               value={dueAtDraft}
               onChange={(nextDueStr) => {
                 setDueAtDraft(nextDueStr)

@@ -55,6 +55,22 @@ export function computeQuickOnceTimestamp(
   )
 }
 
+/**
+ * Suggest a wall clock only for a new date. Leave at least half an hour today,
+ * round up to a half-hour slot, and never silently roll into tomorrow.
+ */
+export function suggestedPickerTime(day: string, now: number, zone: string): string {
+  if (day !== zonedDateInput(zone, now).slice(0, 10)) return '09:00'
+  const earliest = now + 30 * 60_000
+  if (day !== zonedDateInput(zone, earliest).slice(0, 10)) return ''
+  const { hour, minute } = partsInZone(zone, earliest)
+  const minutes = hour * 60 + minute + (earliest % 60_000 ? 1 : 0)
+  const slot = Math.max(9 * 60, Math.ceil(minutes / 30) * 30)
+  const time = slot < 1440 ? String(Math.floor(slot / 60)).padStart(2, '0') + (slot % 60 ? ':30' : ':00') : '23:59'
+  const at = parseZonedDateInput(zone, day + 'T' + time)
+  return at !== undefined && at >= earliest ? time : ''
+}
+
 /** Keep a picker value in its chosen calendar until the user commits an instant. */
 export function zonedDateInput(timeZone: string, at?: number): string {
   if (at === undefined || !Number.isFinite(at)) return ''

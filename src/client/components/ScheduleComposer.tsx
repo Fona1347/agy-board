@@ -159,7 +159,7 @@ function ScheduleEditor({
     return base
   })
   const [showMore, setShowMore] = useState(false)
-  const [invalidClock, setInvalidClock] = useState('')
+  const [choosingOnce, setChoosingOnce] = useState(false)
 
   // Keep the chosen time and any explicit action when the creation dialog changes modes.
   const human = remindOnly || isHumanTurn(task)
@@ -185,9 +185,6 @@ function ScheduleEditor({
   }, [spec, initialRule, defaultTimeZone])
 
   const validationError = useMemo(() => {
-    if (invalidClock) {
-      return locale === 'zh' ? '所选时间在 ' + zone + ' 不存在，请换个时间' : 'This time does not exist in ' + zone + '. Pick another time.'
-    }
     if (missingWorkspaceForDispatch) {
       return locale === 'zh'
         ? '未绑定工作区时无法后台拉起会话，请先绑定工作区或改用「仅到点提醒」'
@@ -205,7 +202,7 @@ function ScheduleEditor({
       return locale === 'zh' ? '间隔天数至少为 1 天' : 'Interval days must be >= 1'
     }
     return null
-  }, [invalidClock, zone, missingWorkspaceForDispatch, spec, locale])
+  }, [missingWorkspaceForDispatch, spec, locale])
 
   const isValid = validationError === null
   const onChangeRef = useRef(onChange)
@@ -249,12 +246,10 @@ function ScheduleEditor({
   const tonightLabel = quickEveningLabel(locale, Date.now(), zone)
 
   const updateSpec = (partial: Partial<VisualScheduleSpec>) => {
-    if ('at' in partial || 'timeZone' in partial) setInvalidClock('')
     setSpec((prev) => ({ ...prev, ...partial }))
   }
 
   const selectPreset = (preset: VisualSchedulePreset) => {
-    setInvalidClock('')
     setSpec((prev) => {
       const next: VisualScheduleSpec = { ...prev, preset, enabled: true }
       if (preset === 'once' && (!prev.at || prev.at <= Date.now())) {
@@ -391,12 +386,11 @@ function ScheduleEditor({
               locale={locale}
               ariaLabel={locale === 'zh' ? '单次触发时间' : 'One-shot datetime'}
               timeZone={zone}
-              value={invalidClock || zonedDateInput(zone, spec.at)}
-              onChange={(raw) => {
-                const ts = parseZonedDateInput(zone, raw)
-                updateSpec({ at: ts })
-                if (raw && ts === undefined) setInvalidClock(raw)
-              }}
+              futureOnly
+              disabled={busy}
+              onOpenChange={setChoosingOnce}
+              value={zonedDateInput(zone, spec.at)}
+              onChange={raw => updateSpec({ at: parseZonedDateInput(zone, raw) })}
             />
           </div>
         </div>
@@ -739,7 +733,7 @@ function ScheduleEditor({
                 <button
                   type="button"
                   className="btn btn-xs btn-primary"
-                  disabled={busy || !isValid}
+                  disabled={busy || !isValid || choosingOnce}
                   onClick={() => void onSave(patch)}
                 >
                   {tr(locale, 'save')}
