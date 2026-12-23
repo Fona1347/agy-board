@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { createDemoSandboxSnapshot } from '../src/client/demoSandbox.ts'
+import { taskFacts } from '../src/client/components/task-facts.ts'
 import type { TaskRecord } from '../src/core/types.ts'
 import { formatCreatedStamp, latestPrimaryConversation, sortTasksByDeadline } from '../src/client/utils.ts'
 import {
@@ -11,6 +12,7 @@ import {
   formatElapsedTimer,
   isFocusPrimaryTask,
   focusTodoSection,
+  timelinePosition,
   partitionFocusTasks,
   sortListTasks,
   startOfLocalDay,
@@ -71,6 +73,35 @@ describe('Demo local-day boundaries', () => {
 })
 
 describe('Three-view pure filtering, grouping & sorting logic', () => {
+  it('places the now marker on the last timed boundary, never in a reordered or untimed sequence', () => {
+    const now = new Date(2026, 11, 23, 10).getTime()
+    const early = mkTask({ id: 'a', title: 'Before', dueAt: now - 60_000 })
+    const next = mkTask({ id: 'b', title: 'Next', reminderAt: now + 60_000 })
+    const undated = mkTask({ id: 'c', title: 'Any time' })
+    expect(timelinePosition([early, next, undated], now)).toEqual({ id: next.id, edge: 'before' })
+    expect(timelinePosition([early, undated], now)).toEqual({ id: early.id, edge: 'after' })
+    expect(timelinePosition([next, early], now)).toBeUndefined()
+    expect(timelinePosition([undated, next], now)).toBeUndefined()
+    expect(timelinePosition([undated], now)).toBeUndefined()
+  })
+
+  it('shows a pending reminder and its distinct deadline, then lets the deadline lead after acknowledgement', () => {
+    const now = new Date(2026, 11, 23, 10).getTime()
+    const reminderAt = now + 30 * 60_000
+    const dueAt = now + 60 * 60_000
+    const task = mkTask({ id: 'a', title: 'Confer', dueAt, reminderAt })
+    for (const surface of ['focus', 'list', 'lane'] as const) {
+      const facts = (t: TaskRecord, time = now) => taskFacts(t, surface, undefined, time, 'zh', false)
+      expect(facts(task)).toMatchObject({ label: '提醒', time: '10:30', deadline: '截止 11:00' })
+      expect(facts(task, reminderAt)).toMatchObject({ tone: 'warn', overdue: false, instant: reminderAt })
+      expect(facts({ ...task, remindedAt: reminderAt }, reminderAt)).toMatchObject({ instant: dueAt, deadline: undefined })
+      expect(facts(task, dueAt + 1)).toMatchObject({ instant: dueAt, overdue: true, tone: 'danger' })
+      expect(facts({ ...task, dueAt: reminderAt })).toMatchObject({ deadline: undefined })
+      expect(facts({ ...task, archivedAt: now })).toMatchObject({ time: '', deadline: undefined })
+    }
+    expect(focusTodoSection({ ...task, dueAt: undefined, remindedAt: reminderAt }, reminderAt)).toBeNull()
+  })
+
   it('enforces Focus horizon admission (48h DDL, urgent, pinnedAt, today schedule, auto-unsnooze expiry, and Quiet Pool)', () => {
     const now = new Date(2026, 6, 15, 14, 0, 0).getTime()
     const sod = startOfLocalDay(now)

@@ -129,7 +129,7 @@ Link the AI task to a workspace. For a new schedule, open **Agent Control → Ad
 | --- | --- |
 | `↑` / `↓` / `Enter` | Move between cards and open details |
 | `X` | Select or deselect the focused card. During multi-select, `E` and `L` apply only to the selection |
-| `Ctrl+A` / `⌘A` | While selecting, include all filtered cards in List and Archive, or all expanded cards in Focus and Kanban |
+| `Ctrl+A` / `⌘A` | In selection mode, select all eligible tasks matching the filters, including collapsed groups. Count each task once. |
 | `E` | Archive a card or restore it in the archive box |
 | `L` | Move a card to or out of Later when the card menu allows it |
 | `B` | Open or close the archive box |
@@ -157,22 +157,24 @@ Under **New task → Research templates**, choose a simulation comparison, a rep
 
 | View | Question It Answers | What It Shows | Signature Actions |
 | :--- | :--- | :--- | :--- |
-| **Focus** | What needs my attention today? | Review requests, ongoing work, your picks, upcoming deadlines and today's completions. | Add to Today, snooze, select and archive. |
-| **Kanban** | What is running or blocked? | Upcoming, running, waiting for you and recently completed work. | Drag to dispatch, jump to a chat and check elapsed time and concurrency. |
+| **Focus** | What should I do today? | Today's Focus, Waiting for you, Reminders & deadlines, Execution, Completed today and Task storage. | Add to Today, reorder within a group, snooze and archive. |
+| **Kanban** | What is running or blocked? | Work to start, active work, tasks waiting for you and completions from the last seven days. The workspace filter applies by default. | Reorder a column, move cards, confirm a dispatch or open a chat. |
 | **List** | How much work remains across projects? | Separate counts for open, later and completed cards. The archive holds historical records. | Group by workspace, track, status, schedule or tag. Shift-click to select a range. |
+
+Open a card for full details. At 720 pixels of available width or more, all three views show tasks and details side by side with independent scrolling. The split button expands or restores the details pane. In narrower windows, use **Back** to return to the card. Resizing preserves edits in progress.
 
 ### Organize a card
 
 - **Today's Focus** shows your own picks, including previously starred tasks. Adding and removing tasks here preserves their priority, approval and schedule. Drag to reorder within the group.
-- **Upcoming & urgent** shows other urgent or overdue tasks, deadlines within 48 hours, and reminders or scheduled runs due by the end of today. Adding a task to Today removes it from this group. It returns if you remove it from Today and it still qualifies.
+- **Reminders & deadlines** shows other urgent or overdue tasks, deadlines within 48 hours, and reminders or scheduled runs due by the end of today. Adding a task to Today removes it from this group. It returns if you remove it from Today and it still qualifies.
 - **Unscheduled** holds undated items you are still considering. AI drafts still need review.
 - **Set due date** opens on today for a new deadline. The selected day is filled. Today stays outlined when you choose another day. Select **Today** to jump back. Today's suggestion starts at 09:00 and leaves at least 30 minutes to spare, or stays blank if it's too late. Other dates default to 09:00. Changing days preserves saved or manually entered times. **Done** applies the change. Esc or a click outside discards it. A deadline alone never dispatches a task.
-- **Board theme** is a personal choice shared across the sidebar and standalone window, even after a restart. Select **Follow agy** to match the host again. The board stores just the selection in `theme-preference.json` in its data directory. Your host and application defaults stay unchanged. Theme changes in the demo last only for that demo.
+- **Board theme** includes separate light and dark pairs for Maple and Spring. Use the sun or moon button to switch within a pair. Your selection is shared across the sidebar and standalone window, even after a restart. Select **Follow agy** to match the host again. The board stores just the selection in `theme-preference.json` in its data directory. Your host and application defaults stay unchanged. Theme changes in the demo last only for that demo.
 - **Scheduled & snoozed** groups items with a date, reminder, schedule or timed snooze. Near deadlines and due reminders return to your attention. A date does not approve a draft.
 - **Later** is a deliberate decision to set something aside. On an idle, undated to-do choose **⋯ → Move to Later**. This removes the task from Today, preserves approval and prevents dispatch. Low priority alone never moves a card here. **Return** restores normal eligibility without launching a session.
-- **Archive** keeps the record when you no longer need to follow up. Use the archive icon, the right-click menu, **⋯** or **E**. Use **Undo** or **Z** for a recent archive, or open **Archive box** in the toolbar to restore older cards. Restoring a card does not restart sessions or reverse conversation archival.
-- **Reorder** tasks using the handle in Today’s Focus or drag a card within a Kanban column. Each view keeps its own order. **Restore auto sort** clears manual ordering for the cards currently shown.
-- **Select** across groups by clicking individual cards or Shift-clicking a range. **Select group** and **Clear group** affect only that group. In List and Archive, **Select all** includes collapsed groups within your current filters. Cards with multiple tags count once. In Focus and Kanban, **Select visible** covers expanded groups only.
+- **Archive** keeps the record when you no longer need to follow up. Use the archive icon, right-click the card or press **E** with the card focused. Use **Undo** or **Z** for a recent archive, or open **Archive box** in the toolbar to restore older cards. Restoring a card does not restart sessions or reverse conversation archival.
+- **Reorder** cards within a Focus group or a Kanban column. The two views keep separate orders. Use **Sort by time** in Focus or **Restore auto sort** in a Kanban column to reset the displayed tasks.
+- **Select** across groups by clicking individual cards or Shift-clicking a range. **Select group** and **Clear group** affect only that group. In all three views and the archive, **Select all** includes collapsed groups matching the current filters and skips locked tasks. Cards with multiple tags count once.
 - For batch moves, **2/5** means only two out of five selected cards qualify. Check the names before confirming. **Delete** requires confirmation and is permanent.
 - **Archive Finished Chats** in Filters & Settings checks completed and archived cards in the selected workspace. The count excludes archived or missing chats, sources, references and conversations still in use. Refresh only checks status. Any failures appear below the button with a reason. Task history and links are kept.
 
@@ -322,7 +324,10 @@ Additional UX inspiration comes from Linear, Things 3, Raycast, and Claude Cowor
 
 ### `v0.3.0` (unreleased)
 
-- **Organize cards** across Unscheduled, Scheduled & snoozed and Later. Select several cards, archive or undo, and restore tasks from the archive. Focus and Kanban keep separate orders. Choose from 20 matching light and dark theme pairs.
+- **Organize cards** across Today, reminders, unscheduled tasks, scheduled items and Later. All three views and the archive support cross-group selection. Focus and Kanban keep independent orders. Wide layouts show full details beside the task list.
+- **Clean up finished chats** with a checked count, clear failure reasons and preserved history. Archived, missing and still-needed conversations are skipped.
+- **Set a deadline** by confirming date and time together.
+- **Choose a theme** from 21 light and dark pairs, including Maple and Spring. Your selection persists across windows and restarts.
 - **Share work with AI** using separate labels for human work, human confirmation and AI execution. Press `Esc` after confirming a step to return to its card. Planning stays read-only. Explicit restrictions on the approved work carry over to execution.
 - **Research templates** add one-page briefs, selected runs, visual checks, review history and input change alerts.
 - **Step execution and review** now support read-only planning, approval, file and command checks, continuous runs, isolated parallel branches and independent review.

@@ -131,9 +131,9 @@ describe('Wave 2: resolveTaskCta single primary CTA guardrail', () => {
 
 describe('Paired board themes and contrast guard', () => {
   it('pairs every light and dark option in both directions without changing existing defaults', () => {
-    expect(THEME_PAIRS).toHaveLength(20)
-    expect(new Set(ALL_PRESETS.map(p => p.id)).size).toBe(40)
-    expect(new Set(THEME_PAIRS.map(pair => pair.name)).size).toBe(20)
+    expect(THEME_PAIRS).toHaveLength(21)
+    expect(new Set(ALL_PRESETS.map(p => p.id)).size).toBe(42)
+    expect(new Set(THEME_PAIRS.map(pair => pair.name)).size).toBe(21)
     for (const [i, { light, dark }] of THEME_PAIRS.entries()) {
       expect(LIGHT_PRESETS[i]).toBe(light)
       expect(DARK_PRESETS[i]).toBe(dark)
@@ -322,6 +322,8 @@ describe('Paired board themes and contrast guard', () => {
 
     const stylesCss = fs.readFileSync(path.join(process.cwd(), 'src/client/styles.css'), 'utf8')
     const viewsCss = fs.readFileSync(path.join(process.cwd(), 'src/client/views.css'), 'utf8')
+    const collectionCss = fs.readFileSync(path.join(process.cwd(), 'src/client/collections.css'), 'utf8')
+    expect(collectionCss).not.toMatch(/var\(--accent\b/)
     expect(stylesCss).not.toMatch(/var\(--accent\b/)
     expect(viewsCss).not.toMatch(/var\(--accent\b/)
 
@@ -333,29 +335,17 @@ describe('Paired board themes and contrast guard', () => {
     expect(g).toBeGreaterThanOrEqual(235)
     expect(b).toBeGreaterThanOrEqual(235)
 
-    // Topbar .icon-btn rests with transparent background and .ddl-rail uses continuous border-right
+    // The unselected header control stays quiet.
     const iconBtnMatch = stylesCss.match(/\.icon-btn\s*\{[^}]*\}/)
     expect(iconBtnMatch).not.toBeNull()
     expect(iconBtnMatch![0]).toMatch(/background:\s*transparent/)
-    const ddlRailMatch = stylesCss.match(/\.ddl-rail\s*\{[^}]*\}/)
-    expect(ddlRailMatch).not.toBeNull()
-    expect(ddlRailMatch![0]).toMatch(/border-right:\s*1px\s+solid/)
-    expect(stylesCss).not.toMatch(/\.focus-timeline-row:only-child\s+\.ddl-rail::before/)
 
-    // Selected list row uses soft full-row highlight without inset 2.5px left corner-hook
-    const listSelectedMatch = stylesCss.match(/\.list-row\.is-selected\s*\{[^}]*\}/)
-    expect(listSelectedMatch).not.toBeNull()
-    expect(listSelectedMatch![0]).not.toMatch(/inset\s+2\.5px\s+0\s+0/)
-
-    // Quiet Pool strictly single-line (no flex-wrap: wrap) & snooze label has no pill box
-    const poolMainMatch = viewsCss.match(/\.quiet-pool-row-main\s*\{[^}]*\}/)
-    expect(poolMainMatch).not.toBeNull()
-    expect(poolMainMatch![0]).not.toMatch(/flex-wrap:\s*wrap/)
-    const narrowPoolMatch = viewsCss.match(/\.board-shell\.is-narrow\s+\.quiet-pool-row\s*\{[^}]*\}/)
-    expect(narrowPoolMatch).not.toBeNull()
-    expect(narrowPoolMatch![0]).not.toMatch(/flex-wrap:\s*wrap/)
-    const snoozeMetaMatch = viewsCss.match(/\.quiet-pool-time\.is-snoozed\s*\{[^}]*\}/)
-    expect(snoozeMetaMatch).not.toBeNull()
-    expect(snoozeMetaMatch![0]).not.toMatch(/background:|border-radius:/)
+    // One rail and one selection treatment for all three surfaces, including the compact variant.
+    expect(collectionCss).toMatch(/\.task-route\s*\{[^}]*width:\s*1px;[^}]*var\(--task-rail\)/)
+    expect(collectionCss).toMatch(/\.collection-task\[data-on\]\s*\{[^}]*var\(--task-current\)[^}]*var\(--task-edge\)/)
+    expect(collectionCss).toMatch(/\.collection-task\[data-pick=checked\]\s*\{[^}]*var\(--task-picked\)/)
+    expect(collectionCss).toMatch(/@container cards[^]*\.task-info\s*\{[^}]*grid-area:\s*info/)
+    expect(collectionCss).toMatch(/\.task-heading > span\s*\{[^}]*overflow-wrap:\s*anywhere/)
+    expect(collectionCss).toContain('prefers-reduced-motion: reduce')
   })
 })

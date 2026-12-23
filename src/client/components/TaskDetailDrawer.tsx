@@ -1,3 +1,4 @@
+import { useDetailLayout } from './TaskWorkspace.tsx'
 import {
   useCallback,
   useEffect,
@@ -369,9 +370,6 @@ export interface TaskDetailViewProps {
   variant?: 'drawer' | 'inline'
   showBackButton?: boolean
   backLabel?: string
-  showKanbanPin?: boolean
-  kanbanDetailPinned?: boolean
-  onToggleKanbanPin?: () => void
   onSelectTaskId?: (taskId: string) => void
   onDeriveFollowUp?: (sourceTask: TaskRecord) => void
   onPushUndo?: (entry: UndoActionEntry) => void
@@ -395,9 +393,6 @@ export function TaskDetailView({
   variant = 'drawer',
   showBackButton = true,
   backLabel,
-  showKanbanPin = false,
-  kanbanDetailPinned = false,
-  onToggleKanbanPin,
   onSelectTaskId,
   onDeriveFollowUp,
   onPushUndo,
@@ -547,10 +542,21 @@ export function TaskDetailView({
   useLayoutEffect(() => {
     const el = titleInputRef.current
     if (!el) return
-    el.style.height = 'auto'
-    if (el.scrollHeight > 0) {
-      el.style.height = `${el.scrollHeight}px`
+    const fit = () => {
+      el.style.height = 'auto'
+      if (el.scrollHeight > 0) el.style.height = `${el.scrollHeight}px`
     }
+    fit()
+    if (!el.parentElement || typeof ResizeObserver === 'undefined') return
+    let width = el.parentElement.clientWidth
+    const observer = new ResizeObserver(() => {
+      const next = el.parentElement?.clientWidth
+      if (!next || next === width) return
+      width = next
+      fit()
+    })
+    observer.observe(el.parentElement)
+    return () => observer.disconnect()
   }, [titleDraft, task.id])
 
   const titleDirty = titleDraft !== task.title
@@ -634,12 +640,19 @@ export function TaskDetailView({
   }, [activeTab, convLimit, convSearch, showAllConvs, task.workspaceId, task.workspacePath])
 
   // Esc closes detail drawer (when not focused inside editable element or secondary menu)
+  const [leaving, setLeaving] = useState(false)
+  useEffect(() => { if (!detailIsDirty) setLeaving(false) }, [detailIsDirty, task.id])
+  const requestClose = useCallback(() => {
+    if (busy) return
+    if (detailIsDirty) setLeaving(true)
+    else onClose()
+  }, [busy, detailIsDirty, onClose])
   const surface = useRef<HTMLDivElement>(null)
   useEffect(() => {
     const shell = surface.current?.closest<HTMLElement>('.board-shell')
     if (!showBackButton || !shell) return
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape' || !boardKeyTarget(shell, e)) return
+      if (e.key !== 'Escape' || !boardKeyTarget(shell, e) || surface.current?.closest('[inert]')) return
       if (showMorePopover) {
         setShowMorePopover(false)
         return
@@ -658,11 +671,12 @@ export function TaskDetailView({
       }
       if (isEditableElement(e.target)) return
       e.preventDefault()
-      onClose()
+      if (leaving) setLeaving(false)
+      else requestClose()
     }
     shell.addEventListener('keydown', onKey)
     return () => shell.removeEventListener('keydown', onKey)
-  }, [onClose, preview, showBackButton, showMorePopover])
+  }, [leaving, requestClose, preview, showBackButton, showMorePopover])
 
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }))
   const needsPerm = requiresPermissionConfirmation(task, sessionDefaultPermission)
@@ -1392,6 +1406,7 @@ export function TaskDetailView({
     }
   }
 
+  const pane = useDetailLayout()
   const resolvedBackLabel = backLabel ?? (locale === 'zh' ? '返回' : 'Back')
   const titleCharCap = Math.max(30, initialTask.title.length)
 
@@ -1411,7 +1426,8 @@ export function TaskDetailView({
             data-role="detail-back-btn"
             className="detail-back-btn"
             title={locale === 'zh' ? '按 Esc 返回' : 'Press Esc to go back'}
-            onClick={onClose}
+            disabled={busy}
+            onClick={requestClose}
           >
             <ArrowLeft size={13} />
             <span>{resolvedBackLabel}</span>
@@ -1463,21 +1479,17 @@ export function TaskDetailView({
             </span>
           )}
 
-          {showKanbanPin && onToggleKanbanPin && (
+          {pane && (
             <button
               type="button"
               data-role="detail-pin-btn"
-              className={`icon-btn icon-btn-sm${kanbanDetailPinned ? ' is-active' : ''}`}
-              title={
-                kanbanDetailPinned
-                  ? locale === 'zh'
-                    ? '切换为悬浮抽屉（不压缩看板）'
-                    : 'Switch to slide-over drawer'
-                  : locale === 'zh'
-                    ? '固定为右侧并排分栏'
-                    : 'Pin side-by-side split pane'
-              }
-              onClick={onToggleKanbanPin}
+              className={`icon-btn icon-btn-sm${pane.expanded ? '' : ' is-active'}`}
+              aria-pressed={!pane.expanded}
+              aria-label={locale === 'zh' ? '并排显示任务和详情' : 'Show tasks and details side by side'}
+              title={pane.expanded
+                ? locale === 'zh' ? '并排显示任务和详情' : 'Show tasks and details side by side'
+                : locale === 'zh' ? '展开详情' : 'Expand details'}
+              onClick={pane.toggle}
             >
               <Columns2 size={13} />
             </button>
@@ -1569,6 +1581,18 @@ export function TaskDetailView({
           </div>
         </div>
       </header>
+
+      {leaving && detailIsDirty && (
+        <div className="detail-unsaved" role="alert">
+          <span>{locale === 'zh' ? '有未保存的修改' : 'Unsaved changes'}</span>
+          <button type="button" className="btn btn-xs" onClick={() => setLeaving(false)}>
+            {locale === 'zh' ? '继续编辑' : 'Keep editing'}
+          </button>
+          <button type="button" className="btn btn-xs btn-ghost" disabled={busy} onClick={onClose}>
+            {locale === 'zh' ? '放弃修改并返回' : 'Discard and return'}
+          </button>
+        </div>
+      )}
 
       {/* 2. SCROLLABLE WORKBENCH BODY */}
       <div className="detail-scroll-body" data-role="detail-scroll">

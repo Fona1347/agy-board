@@ -23,7 +23,7 @@ describe('Personal board appearance', () => {
     expect(first('revision')).toHaveProperty('themeSelection', undefined)
     expect(existsSync(file)).toBe(false)
     const original = fx.service.getSnapshot()
-    for (const selection of ['maple-dark', 'maple-light', 'default-light', 'default-dark', 'agy']) {
+    for (const selection of ['maple-dark', 'maple-light', 'spring-light', 'spring-dark', 'default-light', 'default-dark', 'agy']) {
       expect(first('preferences/theme', { selection, other: true })).toEqual({ ok: true })
       const second = open()
       expect(second('snapshot')).toMatchObject({ themeSelection: selection, revision, tasks: original.tasks })
@@ -74,5 +74,35 @@ it('keeps Maple actions, completion, hover and checked cards distinct in both mo
     const { cssVars: colors } = computeThemeTokens({ selection, contrast: 'default', hostPalette })
     expect(colors['--board-selected-edge']).toBe('none')
     expect(colors['--board-primary']).not.toBe('#8DBE74')
+  }
+})
+
+it('pairs Spring independently and clears its reading colors for custom seeds and other presets', () => {
+  const hostPalette = resolveHostPalette({ explicitHostPolarity: 'dark' })
+  const colors = (selection: 'spring-dark' | 'spring-light' | 'maple-dark' | 'agy', accent?: string) =>
+    computeThemeTokens({ selection, contrast: 'default', hostPalette, customSeeds: { dark: { accent } } }).cssVars
+  const dark = colors('spring-dark')
+  const light = colors('spring-light')
+  expect(dark).toMatchObject({
+    '--board-paper': '#232222', '--fg': '#C9C5BC', '--fg-muted': '#B3B1AB', '--task-title': '#E7E4DB',
+    '--board-primary': '#91D462', '--task-point': '#5EA67C', '--task-rail': '#91C079',
+    '--task-current': '#343E33', '--task-picked': '#3A4737', '--task-edge': '#86B571',
+  })
+  expect(light).toMatchObject({
+    '--board-paper': '#FFFDF8', '--fg': '#282C34', '--primary-ink': '#06621E',
+    '--board-primary': '#2F845E', '--task-rail': '#3EA174', '--task-current': '#E8F4EB',
+  })
+  expect(colors('maple-dark')['--board-primary']).toBe('#8DBE74')
+  for (const palette of [light, dark]) {
+    for (const ink of ['--task-title', '--fg-muted', '--primary-ink', '--warn-ink', '--danger-ink']) {
+      for (const bg of ['--board-paper', '--task-current', '--task-picked', '--task-tile']) {
+        expect(contrastRatio(hexToRgb(palette[ink])!, hexToRgb(palette[bg])!)).toBeGreaterThanOrEqual(4.5)
+      }
+    }
+  }
+  for (const other of [colors('spring-dark', '#CBA6F7'), colors('agy')]) {
+    expect(other['--task-point']).toEqual(other['--primary-ink'])
+    expect(other['--task-rail']).not.toBe(dark['--task-rail'])
+    expect(other['--task-picked']).not.toBe(dark['--task-picked'])
   }
 })

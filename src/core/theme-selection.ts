@@ -1,6 +1,6 @@
 // The host accepts only the same small choice of preset IDs as the board UI.
 // Never accept paths, arbitrary CSS or host configuration as a theme preference.
-const families = ['modern', 'github', 'ayu', 'owl', 'rosepine', 'claude', 'maple', 'xcode'] as const
+const families = ['modern', 'github', 'ayu', 'owl', 'rosepine', 'claude', 'maple', 'spring', 'xcode'] as const
 const presets = [
   'dracula-light', 'monokai-light', 'nord-light', 'tokyo-day', 'vesper-light',
   'default-light', 'legacy-light', 'catppuccin-latte', 'everforest-light', 'gruvbox-light',

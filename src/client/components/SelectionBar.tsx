@@ -25,7 +25,7 @@ interface Props {
   workspaces: WorkspaceRecord[]
   busy: boolean
   run: (action: BatchTaskAction, items: TaskRecord[], options?: BatchOptions) => void
-  scopeCount?: number
+  scopeCount: number
   selectAll: () => void
   clearChecks: () => void
   exit: () => void
@@ -86,8 +86,7 @@ export function SelectionBar({
     : laterCount === count && count > 0 ? (zh ? '先移回待办，再加入今日' : 'Move back before adding to Today') : ''
   const multiDirection = (groups.pin.length > 0 && groups.unpin.length > 0) || (laterCount > 0 && laterCount < count)
   const allSelected = count > 0 && count === scopeCount
-  const selectLabel = list ? (zh ? '全选 ' + scopeCount + ' 项' : 'Select all ' + scopeCount)
-    : (zh ? '全选可见项' : 'Select visible')
+  const selectLabel = (zh ? '全选 ' + scopeCount + ' 项' : 'Select all ' + scopeCount)
   const extras = list && count > 0 && !archived && !laterCount
   // Count the actions that actually fit, including partial batches in both directions.
   const requiredWidth = archived ? (zh ? 325 : 410) :
@@ -129,9 +128,9 @@ export function SelectionBar({
         <>
           <div className="selection-summary">
             <strong aria-live="polite">{zh ? '已选 ' + count + ' 项' : count + ' selected'}</strong>
-            {!allSelected && <button type="button" className="btn btn-xs btn-ghost select-scope" disabled={busy}
-              aria-keyshortcuts="Control+A Meta+A" title={list ? (zh ? '当前筛选结果，含折叠的组 (Ctrl+A)' : 'Filtered tasks, including folded groups') :
-                (zh ? '只选已展开的卡片 (Ctrl+A)' : 'Only tasks in expanded groups')}
+            {!allSelected && <button type="button" className="btn btn-xs btn-ghost select-scope" disabled={busy || !scopeCount}
+              aria-keyshortcuts="Control+A Meta+A" title={zh ? '选择当前视图可整理的任务，含折叠的组 (Ctrl+A)' :
+                'All eligible tasks in this view, including folded groups (Ctrl+A)'}
               onClick={selectAll}>{selectLabel}</button>}
             {count > 0 && <button type="button" className="btn btn-xs btn-ghost clear-selection"
               data-complete={allSelected || undefined} disabled={busy} onClick={clearChecks}>

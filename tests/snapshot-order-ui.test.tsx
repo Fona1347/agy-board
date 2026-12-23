@@ -147,6 +147,9 @@ describe('Board refresh ordering', () => {
     }
     await reply()
     expect(screen.getByTestId('demo-sandbox-banner')).toBeVisible()
+    const waiting = screen.getByRole('button', { name: /Waiting for you|等你处理/ })
+    expect(waiting).toHaveAttribute('aria-expanded', 'false')
+    fireEvent.click(waiting)
     expect(screen.getByTestId('task-card-demo-reminder-due')).toBeInTheDocument()
     expect(screen.queryByText('Live report 2')).toBeNull()
   })

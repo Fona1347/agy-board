@@ -2,13 +2,14 @@ import {
   createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState,
   type MouseEvent, type ReactNode, type RefObject,
 } from 'react'
-import { Archive, ArchiveRestore, Check, ChevronLeft, ChevronRight, Ellipsis, Flag, Inbox, ListChecks, Moon, Target, Trash2, X } from 'lucide-react'
+import { Archive, ArchiveRestore, Check, ChevronLeft, ChevronRight, Clock, Ellipsis, EyeOff, Flag, Inbox, ListChecks, Moon, Target, Trash2, X } from 'lucide-react'
 import { canMoveToLater, type BatchTaskAction, type TaskRecord, type WorkspaceRecord } from '../../core/types.ts'
 import { boardApi } from '../api.ts'
 import { formatPriorityLabel, tr, type Locale } from '../i18n.ts'
 import { undoArchive } from '../plan-undo.ts'
 import { boardKeyTarget, boardOverlayOpen, isEditableElement, keepBoardFocus, shouldIgnoreBoardShortcut, type UndoActionEntry } from '../shortcuts.ts'
 
+import { computeSnoozeTarget, isTaskSnoozed } from '../viewFilters.ts'
 import { canChooseToday, taskLocked as locked } from '../organization.ts'
 import { SelectionBar, type BatchOptions } from './SelectionBar.tsx'
 
@@ -20,6 +21,8 @@ interface Menu {
   anchor: HTMLElement
   confirm?: boolean
   priority?: boolean
+  snooze?: boolean
+  compact?: boolean
   context?: boolean
 }
 
@@ -33,6 +36,7 @@ interface Organizer {
   toggleGroup: (tasks: TaskRecord[]) => void
   toggle: (task: TaskRecord, rangeRoot?: Element | null) => void
   forget: (id: string) => void
+  register: (ids: string[]) => void
   start: () => void
 }
 
@@ -42,8 +46,19 @@ export function useOrganizer() { return useContext(Context) }
 export function usePicking() { return !!useOrganizer()?.selection }
 
 
+/** The view owns membership, independent of which groups have mounted rows.
+ * Keep just ids here. A selection itself holds the receipts seen by the user. */
+export function useSelectionScope(items: readonly TaskRecord[]) {
+  const register = useOrganizer()?.register
+  useLayoutEffect(() => {
+    register?.([...new Set(items.map(t => t.id))])
+  }, [register, items])
+}
+
 /** A menu / range always refers to the version seen at the time of the click. */
-export function CardOrganizer({ children, boardRef, detail, locale, tasks, now, scope, list, archived: archiveBox = false, workspaces = [], onUndo, onToast, onChanged, hasPendingEdit }: {
+export function CardOrganizer({ children, boardRef, detail, locale, tasks, now, scope, list, archived: archiveBox = false, workspaces = [], onUndo, onToast, onChanged, hasPendingEdit,
+  onTogglePin, onSnoozeTask, onToggleIgnore, onToggleTodoSubPhase,
+}: {
   children: ReactNode
   boardRef: RefObject<HTMLDivElement | null>
   detail: TaskRecord | null
@@ -58,6 +73,10 @@ export function CardOrganizer({ children, boardRef, detail, locale, tasks, now, 
   onToast: (message: string, options?: { canUndo?: boolean }) => void
   onChanged: (ids: string[]) => Promise<void>
   hasPendingEdit: (id: string) => boolean
+  onTogglePin?: (id: string, pinned: boolean) => void
+  onSnoozeTask?: (id: string, until: number | null) => void
+  onToggleIgnore?: (id: string, ignore: boolean) => void
+  onToggleTodoSubPhase?: (task: TaskRecord) => void
 }) {
   const [menu, setMenu] = useState<Menu | null>(null)
   const [selection, setSelection] = useState<Selection | null>(null)
@@ -71,47 +90,46 @@ export function CardOrganizer({ children, boardRef, detail, locale, tasks, now, 
     anchor.current = null
   }, [])
   useLayoutEffect(clear, [clear, scope])
-  // A list group may fold or show the same task under several tags. Its DOM
-  // lifetime does not determine whether an item belongs to the filtered result.
+  const [membership, setMembership] = useState<string[]>([])
+  const register = useCallback((ids: string[]) => {
+    setMembership(prev => ids.length === prev.length && ids.every((id, i) => id === prev[i]) ? prev : ids)
+  }, [])
+  const byId = new Map(tasks.map(t => [t.id, t]))
+  const scopeItems = (list ? [...byId.values()] : membership.flatMap(id => byId.get(id) ?? [])).filter(t => !locked(t))
+  const selectable = new Set(scopeItems.map(t => t.id))
   useLayoutEffect(() => {
-    if (!list) return
-    const ids = new Set(tasks.map(task => task.id))
-    setSelection(prev => {
-      if (!prev || [...prev.keys()].every(id => ids.has(id))) return prev
-      const next = new Map([...prev].filter(([id]) => ids.has(id)))
-      return next.size ? next : null
-    })
-  }, [list, tasks])
+    if (!selection || [...selection.keys()].every(id => selectable.has(id))) return
+    // Changing a filter or a task becoming busy must cancel any pending review.
+    setSelection(new Map([...selection].filter(([id]) => selectable.has(id))))
+  }, [selection, selectable])
   const forget = useCallback((id: string) => {
-    if (!list) setSelection(prev => {
-      if (!prev?.has(id)) return prev
-      const next = new Map(prev)
-      next.delete(id)
-      return next
-    })
     setMenu(prev => prev?.task.id === id ? null : prev)
     if (anchor.current === id) anchor.current = null
-  }, [list])
+  }, [])
+  const blocked = () => busy || (!!detail && hasPendingEdit(detail.id))
 
   function start(task?: TaskRecord) {
+    if (blocked() || task && !selectable.has(task.id)) return
     keepBoardFocus(boardRef.current)
     setMenu(null)
     setSelection(task ? new Map([[task.id, task]]) : new Map())
     anchor.current = task?.id ?? null
   }
 
-  const byId = new Map(tasks.map(t => [t.id, t]))
   function visibleIds(root?: Element | null) {
-    return [...new Set(Array.from(root?.querySelectorAll<HTMLElement>('[data-organize-id]') ?? [], el => el.dataset.organizeId!))]
+    const rows = Array.from(root?.querySelectorAll<HTMLElement>('[data-organize-id]') ?? [])
+    return [...new Set(rows.filter(row => !row.closest('[inert],[hidden]')).map(row => row.dataset.organizeId!))]
   }
   function toggleGroup(group: TaskRecord[], selectOnly = false) {
-    if (busy) return
+    if (blocked()) return
+    const eligible = group.filter(t => selectable.has(t.id))
+    if (!eligible.length) return
     anchor.current = null
     setMenu(null)
     setSelection(previous => {
       const next = new Map(previous)
-      const remove = !selectOnly && group.every(t => next.has(t.id))
-      for (const item of group) {
+      const remove = !selectOnly && eligible.every(t => next.has(t.id))
+      for (const item of eligible) {
         if (remove) next.delete(item.id)
         // Never replace the receipt seen at selection time with a newer one.
         else if (!next.has(item.id)) next.set(item.id, item)
@@ -121,17 +139,18 @@ export function CardOrganizer({ children, boardRef, detail, locale, tasks, now, 
   }
 
   function toggle(task: TaskRecord, rangeRoot?: Element | null) {
-    if (busy) return
+    if (blocked() || !selectable.has(task.id)) return
     const ids = visibleIds(rangeRoot)
-    const a = anchor.current ? ids.indexOf(anchor.current) : -1
+    const a = ids.indexOf(anchor.current ?? detail?.id ?? '')
     const b = ids.indexOf(task.id)
     anchor.current = task.id
     setSelection(previous => {
       const next = new Map(previous)
+      if (!previous && detail && task.id !== detail.id && selectable.has(detail.id)) next.set(detail.id, detail)
       if (a >= 0 && b >= 0 && a !== b) {
         for (const id of ids.slice(Math.min(a, b), Math.max(a, b) + 1)) {
           const item = byId.get(id)
-          if (item && !next.has(id)) next.set(id, item)
+          if (item && selectable.has(id) && !next.has(id)) next.set(id, item)
         }
       } else if (next.has(task.id)) next.delete(task.id)
       else next.set(task.id, task)
@@ -139,8 +158,12 @@ export function CardOrganizer({ children, boardRef, detail, locale, tasks, now, 
     })
   }
 
-  const selectAll = () => toggleGroup(list ? tasks :
-    visibleIds(boardRef.current).flatMap(id => byId.get(id) ?? []), true)
+  const selectAll = () => {
+    // The Select all button disappears when every eligible id is selected.
+    // Preserve keyboard ownership before unmounting that button.
+    if (boardRef.current?.ownerDocument.activeElement?.matches('.select-scope')) keepBoardFocus(boardRef.current)
+    toggleGroup(scopeItems, true)
+  }
 
   useLayoutEffect(() => {
     const el = menuRef.current
@@ -214,6 +237,17 @@ export function CardOrganizer({ children, boardRef, detail, locale, tasks, now, 
   })
   const archived = menu?.task.archivedAt !== undefined
   const movingBack = menu?.task.userMarks?.laterAt !== undefined
+  const pinned = menu?.task.userMarks?.pinnedAt !== undefined
+  const ignored = menu?.task.userMarks?.ignoredAt !== undefined
+  const menuRow = menu?.anchor.closest('[data-organize-id]')
+  const showToday = menu && canChooseToday(menu.task, now) &&
+    (menu.context || menu.compact || !menuRow?.querySelector('.today-toggle'))
+  const chooseAction = (action: () => void) => {
+    if (!menu || busy || hasPendingEdit(menu.task.id)) return
+    menu.anchor.focus({ preventScroll: true })
+    setMenu(null)
+    action()
+  }
 
   useEffect(() => {
     const shell = boardRef.current
@@ -266,6 +300,7 @@ export function CardOrganizer({ children, boardRef, detail, locale, tasks, now, 
       const row = target.closest<HTMLElement>('[data-organize-id]')
       if ((key === 'arrowup' || key === 'arrowdown') && (target === row || target === shell || target.matches('.archive-box-trigger'))) {
         const rows = [...shell.querySelectorAll<HTMLElement>('.board-main [data-organize-id]')]
+          .filter(row => !row.closest('[inert],[hidden]'))
         if (!rows.length) return
         consume()
         const i = rows.indexOf(target)
@@ -310,13 +345,13 @@ export function CardOrganizer({ children, boardRef, detail, locale, tasks, now, 
 
   const bar = selection && <SelectionBar locale={locale} now={now} selection={selection} items={selected}
     list={list} archived={archiveBox} workspaces={workspaces} busy={busy} run={run}
-    scopeCount={list ? byId.size : undefined}
+    scopeCount={scopeItems.length}
     selectAll={selectAll}
     clearChecks={() => start()} exit={() => { keepBoardFocus(boardRef.current); clear() }} />
 
   return (
     <Context.Provider value={{
-      locale, busy, selection, openId: menu?.task.id, run, toggle, toggleGroup, forget,
+      locale, busy, selection, openId: menu?.task.id, run, toggle, toggleGroup, forget, register,
       open: value => setMenu(prev => prev?.anchor === value.anchor ? null : value),
       start: () => { if (!busy) selection ? clear() : start() },
     }}>
@@ -334,7 +369,22 @@ export function CardOrganizer({ children, boardRef, detail, locale, tasks, now, 
             const idx = buttons.indexOf(e.target as HTMLButtonElement)
             buttons[(idx + (e.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length]?.focus()
           }}>
-          {menu.priority ? (
+          {menu.snooze ? (
+            <>
+              <button type="button" role="menuitem" onClick={() => setMenu({ ...menu, snooze: false })}>
+                <ChevronLeft size={14} />{tr(locale, 'snooze')}
+              </button>
+              {(['2h', 'tonight', 'tomorrow', 'nextMonday'] as const).map(preset => {
+                const at = computeSnoozeTarget(preset, now)
+                if (preset === 'tonight' && new Date(at).getDate() !== new Date(now).getDate()) return null
+                const label = { '2h': 'snooze2h', tonight: 'snoozeTonight', tomorrow: 'snoozeTomorrow', nextMonday: 'snoozeNextMonday' } as const
+                return <button type="button" key={preset} role="menuitem"
+                  onClick={() => chooseAction(() => onSnoozeTask?.(menu.task.id, at))}>
+                  <Clock size={14} />{tr(locale, label[preset])}
+                </button>
+              })}
+            </>
+          ) : menu.priority ? (
             <>
               <button type="button" role="menuitem" onClick={() => setMenu({ ...menu, priority: false })}>
                 <ChevronLeft size={14} />{tr(locale, 'priority')}
@@ -358,7 +408,7 @@ export function CardOrganizer({ children, boardRef, detail, locale, tasks, now, 
             </>
           ) : (
             <>
-              <button type="button" role="menuitem" onClick={() => start(menu.task)}>
+              <button type="button" role="menuitem" disabled={locked(menu.task)} onClick={() => start(menu.task)}>
                 <ListChecks size={14} />{tr(locale, 'organizeCards')}
               </button>
               {!archived && menu.task.phase !== 'closed' && <button type="button" role="menuitem"
@@ -366,11 +416,30 @@ export function CardOrganizer({ children, boardRef, detail, locale, tasks, now, 
                 <Flag size={14} />{tr(locale, 'priority')}
                 <span className="menu-priority">{formatPriorityLabel(menu.task.priority, locale)}</span><ChevronRight size={13} />
               </button>}
-              {menu.context && canChooseToday(menu.task, now) && <button type="button" role="menuitem"
-                onClick={() => void run(menu.task.userMarks?.pinnedAt ? 'unpin' : 'pin', [menu.task])}>
-                <Target size={14} />{tr(locale, menu.task.userMarks?.pinnedAt ? 'unpinFromFocus' : 'pinToFocus')}
+              {showToday && <button type="button" role="menuitem"
+                onClick={() => onTogglePin ? chooseAction(() => onTogglePin(menu.task.id, !pinned))
+                  : void run(pinned ? 'unpin' : 'pin', [menu.task])}>
+                <Target size={14} />{tr(locale, pinned ? 'unpinFromFocus' : 'pinToFocus')}
               </button>}
-              {!archived && ((movingBack && menu.context) || canMoveToLater(menu.task, now)) && (
+              {!archived && !movingBack && !ignored && !locked(menu.task) && onSnoozeTask &&
+                (menu.task.phase === 'todo' || menu.task.phase === 'needs_you') &&
+                (isTaskSnoozed(menu.task, now) ? <button type="button" role="menuitem"
+                  onClick={() => chooseAction(() => onSnoozeTask(menu.task.id, null))}>
+                  <Clock size={14} />{tr(locale, 'unsnooze')}
+                </button> : <button type="button" role="menuitem" onClick={() => setMenu({ ...menu, snooze: true })}>
+                  <Clock size={14} />{tr(locale, 'snooze')}<ChevronRight size={13} />
+                </button>)}
+              {onToggleTodoSubPhase && list && menu.compact && !archived && !movingBack &&
+                menu.task.phase === 'todo' && menu.task.subPhase !== 'idea' && !locked(menu.task) &&
+                <button type="button" role="menuitem" onClick={() => chooseAction(() => onToggleTodoSubPhase(menu.task))}>
+                  <Check size={14} />{menu.task.subPhase === 'draft' ? tr(locale, 'approveDraft')
+                    : menu.task.subPhase === 'backlog' ? zh ? '转为就绪' : 'Set Ready' : zh ? '移回备选' : 'Move to Backlog'}
+                </button>}
+              {onToggleIgnore && !archived && !movingBack && menu.task.phase !== 'closed' && !locked(menu.task) &&
+                <button type="button" role="menuitem" onClick={() => chooseAction(() => onToggleIgnore(menu.task.id, !ignored))}>
+                  <EyeOff size={14} />{tr(locale, ignored ? 'recover' : 'ignoreTask')}
+                </button>}
+              {!archived && ((movingBack && (menu.context || menu.compact)) || canMoveToLater(menu.task, now)) && (
                 <button type="button" role="menuitem" onClick={() => void run(movingBack ? 'return_to_queue' : 'move_later', [menu.task])}>
                   {movingBack ? <Inbox size={14} /> : <Moon size={14} />}
                   {tr(locale, movingBack ? 'returnQueue' : 'moveLater')}
@@ -417,12 +486,6 @@ export function TodayButton({ task, locale, now, onToggle, text = false }: {
   </button>
 }
 
-export function PriorityBadge({ task, locale }: { task: TaskRecord; locale: Locale }) {
-  if (task.priority !== 'urgent' && task.priority !== 'high') return null
-  return <span className={task.priority === 'urgent' ? 'priority-label is-urgent' : 'priority-label'}
-    title={tr(locale, 'priority')}>{formatPriorityLabel(task.priority, locale)}</span>
-}
-
 export function ReturnToQueue({ task }: { task: TaskRecord }) {
   const state = useContext(Context)
   if (!state) return null
@@ -442,18 +505,12 @@ export function OrganizeButton() {
     <span>{state.selection ? (state.locale === 'zh' ? '退出' : 'Exit') : (state.locale === 'zh' ? '多选' : 'Select')}</span></button>
 }
 
-// Keep the original control in the layout. Its exact dimensions vary by row
-// and locale. Overlaying the checkbox leaves even two-line titles undisturbed.
-export function SelectionSlot({ task, children }: { task: TaskRecord; children: ReactNode }) {
-  return <span className="selection-slot">{children}<SelectionBox task={task} /></span>
-}
-
 export function SelectionBox({ task, list = false }: { task: TaskRecord; list?: boolean }) {
   const state = useOrganizer()
-  if (!state || (!list && !state.selection)) return null
+  if (!state?.selection) return null
   return <input type="checkbox"
-    className={list ? 'list-row-check' + (state.selection ? ' is-visible' : '') : 'card-pick'}
-    checked={state.selection?.has(task.id) ?? false} disabled={state.busy} onChange={() => {}}
+    className={list ? 'list-row-check is-visible' : 'card-pick'}
+    checked={state.selection.has(task.id)} disabled={state.busy || locked(task)} onChange={() => {}}
     aria-label={(state.locale === 'zh' ? '选择 ' : 'Select ') + task.title}
     onClick={e => {
       e.stopPropagation()
@@ -464,9 +521,12 @@ export function SelectionBox({ task, list = false }: { task: TaskRecord; list?: 
 export function SelectGroup({ items }: { items: TaskRecord[] }) {
   const state = useOrganizer()
   if (!state?.selection || !items.length) return null
-  const all = items.every(t => state.selection!.has(t.id))
-  return <button type="button" className="select-group" disabled={state.busy}
-    onClick={() => state.toggleGroup(items)}>{tr(state.locale, all ? 'deselectAllGroup' : 'selectAllGroup')}</button>
+  const eligible = items.filter(t => !locked(t))
+  if (!eligible.length) return null
+  const n = eligible.filter(t => state.selection!.has(t.id)).length
+  const all = n === eligible.length
+  return <button type="button" className="select-group" disabled={state.busy} aria-pressed={n && !all ? 'mixed' : all}
+    onClick={() => state.toggleGroup(eligible)}>{tr(state.locale, all ? 'deselectAllGroup' : 'selectAllGroup')}</button>
 }
 
 /** Reuse the card's click target for selection. Child controls and drag handles must not also fire. */
@@ -489,7 +549,7 @@ export function useCardRows() {
     onPointerDownCapture: state.selection ? (event: MouseEvent) => event.stopPropagation() : undefined,
     onClickCapture: (event: MouseEvent<HTMLElement>) => {
       if ((event.target as Element).closest('input.card-pick,input.list-row-check')) return
-      if (state.selection || event.ctrlKey || event.metaKey) {
+      if (state.selection || event.ctrlKey || event.metaKey || event.shiftKey) {
         event.stopPropagation()
         event.currentTarget.focus({ preventScroll: true })
         state.toggle(task, event.shiftKey ? event.currentTarget.closest('.board-main, .list-master-pane') : null)
@@ -517,7 +577,8 @@ export function CardTools({ task }: { task: TaskRecord }) {
         onClick={e => {
           const anchor = e.currentTarget
           const box = anchor.getBoundingClientRect()
-          state.open({ task, x: box.right, y: box.bottom + 3, anchor })
+          const compact = getComputedStyle(anchor).getPropertyValue('--compact-tools').trim() === '1'
+          state.open({ task, x: box.right, y: box.bottom + 3, anchor, compact })
         }}><Ellipsis size={15} /></button>
     </span>
   )

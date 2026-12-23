@@ -440,6 +440,7 @@ const extraFamilies: ReadonlyArray<readonly [ExtraFamily, string, PaletteSeeds, 
   ['rosepine', 'Rosé Pine', ['#FAF4ED', '#575279', '#797593', '#B4637A'], ['#191724', '#E0DEF4', '#908CAA', '#EBBCBA']],
   ['claude', 'Claude', ['#FAFAF8', '#2A2A28', '#5C5C56', '#C2613A'], ['#1F1F1E', '#C3C1BA', '#B7B5A6', '#D87757']],
   ['maple', 'Maple', ['#FBFBFC', '#394554', '#606B7A', '#426B35'], ['#202022', '#D1D8E2', '#A6AFBC', '#8DBE74']],
+  ['spring', 'Spring', ['#FFFDF8', '#282C34', '#5D645F', '#2F845E'], ['#232222', '#C9C5BC', '#B3B1AB', '#91D462']],
   ['xcode', 'Xcode', ['#FFFFFF', '#000000', '#505055', '#128CFF'], ['#232222', '#DCDCDC', '#BBBBBB', '#128CFF']],
 ]
 
@@ -462,6 +463,29 @@ const detailsByPreset: Partial<Record<ThemePresetId, ThemeDetails>> = {
     canvasTint: 0.012, sectionTint: 0.06, paperTint: 0.016, hoverTint: 0.055, selectionTint: 0.175,
   },
 }
+
+// Navigation, the time rail and selected cards are deliberately separate. In
+// Spring dark the headings stay cool, while the rail uses Maple's quieter green.
+const readingPalettes = {
+  'maple-light': {
+    title: '#263341', hover: '#F4F5F6', outline: '#C9D0D6', current: '#EAF2E6', picked: '#E0EDDB', edge: '#568345',
+    lane: '#F3F5F5', tile: '#FFFFFF', line: '#DFE4E5', rule: '#E9EDEE',
+  },
+  'maple-dark': {
+    title: '#E3E7EB', hover: '#313235', outline: '#505359', current: '#343E33', picked: '#3A4737', edge: '#86B571',
+    lane: '#202123', tile: '#2D2E30', line: '#3C3E40', rule: '#303235',
+  },
+  'spring-light': {
+    title: '#282C34', hover: '#F2F6ED', outline: '#C9D8CF', current: '#E8F4EB', picked: '#DEF2E8', edge: '#2F845E',
+    lane: '#F3F2ED', tile: '#FFFEFB', line: '#E5E3DB', rule: '#E6E6DE',
+    point: '#3EA174', rail: '#3EA174', ink: '#06621E', buttonText: '#FFFFFF', soft: '#E8F4EB',
+  },
+  'spring-dark': {
+    title: '#E7E4DB', hover: '#2D2E2A', outline: '#52584F', current: '#343E33', picked: '#3A4737', edge: '#86B571',
+    lane: '#1E1D1D', tile: '#2C2C2B', line: '#403F3C', rule: '#363535',
+    point: '#5EA67C', rail: '#91C079', ink: '#91D462', buttonText: '#20241C', soft: '#27392E',
+  },
+} as const
 
 const lights = [...originalLight, ...lightVariants]
 export const THEME_PAIRS = [
@@ -742,6 +766,11 @@ export function computeThemeTokens(options: {
       ? rgbToHex(mixRgb(hexToRgb(effFg)!, hexToRgb(effBg)!, 0.36))
       : baseSrc.mutedFg
 
+  // Custom seeds and stronger contrast always go through the generated palette.
+  const reading = contrast === 'default' && selection !== 'agy' && selection in readingPalettes &&
+    effBg === baseSrc.bg && effFg === baseSrc.fg && effPrimary === baseSrc.primary
+    ? readingPalettes[selection as keyof typeof readingPalettes] : undefined
+  const spring = reading && 'point' in reading ? reading : undefined
   const isDark = baseSrc.polarity === 'dark'
   const minCr = contrast === 'strong' ? 5.4 : 4.65
 
@@ -749,7 +778,7 @@ export function computeThemeTokens(options: {
   const fgRawRgb = hexToRgb(effFg) ?? [237, 235, 230]
   const s1Rgb = isDark ? mixRgb(bgRgb, [0, 0, 0], 0.24) : mixRgb(bgRgb, fgRawRgb, 0.046)
   const s1HoverRgb = isDark ? mixRgb(bgRgb, [255, 255, 255], 0.12) : mixRgb(bgRgb, fgRawRgb, 0.088)
-  const s2Rgb = hexToRgb(effCard) ?? bgRgb
+  const s2Rgb = spring ? bgRgb : hexToRgb(effCard) ?? bgRgb
   const s2HoverRgb = isDark ? mixRgb(s2Rgb, [255, 255, 255], 0.08) : mixRgb(s2Rgb, fgRawRgb, 0.04)
   const railRgb = isDark ? mixRgb(bgRgb, [0, 0, 0], 0.28) : mixRgb(bgRgb, fgRawRgb, 0.05)
 
@@ -757,25 +786,26 @@ export function computeThemeTokens(options: {
   // Start from its background so reducing the tint does not darken the whole board.
   const priBaseRgb = hexToRgb(effPrimary) ?? [229, 152, 70]
   const surfaceBase = isDark && !details ? s1Rgb : bgRgb
-  const canvas = selection === 'agy' || hexToRgb(polCustom?.bg)
+  const canvas = spring || selection === 'agy' || hexToRgb(polCustom?.bg)
     ? bgRgb
     : mixRgb(surfaceBase, priBaseRgb, details?.canvasTint ?? (isDark ? 0.075 : 0.055))
-  const section = mixRgb(surfaceBase, priBaseRgb, details?.sectionTint ?? (isDark ? 0.15 : 0.105))
-  const paper = mixRgb(s2Rgb, priBaseRgb, details?.paperTint ?? (isDark ? 0.04 : 0.012))
-  const hover = mixRgb(s2Rgb, priBaseRgb, details?.hoverTint ?? (isDark ? 0.11 : 0.065))
-  const selected = details ? mixRgb(s2Rgb, priBaseRgb, details.selectionTint) : undefined
-  const priSoftRgb = mixRgb(s2Rgb, priBaseRgb, isDark ? 0.18 : 0.12)
+  const section = spring ? hexToRgb(isDark ? '#2A2C29' : '#F3F6F4')! : mixRgb(surfaceBase, priBaseRgb, details?.sectionTint ?? (isDark ? 0.15 : 0.105))
+  const paper = spring ? bgRgb : mixRgb(s2Rgb, priBaseRgb, details?.paperTint ?? (isDark ? 0.04 : 0.012))
+  const hover = spring ? hexToRgb(spring.hover)! : mixRgb(s2Rgb, priBaseRgb, details?.hoverTint ?? (isDark ? 0.11 : 0.065))
+  const selected = spring ? hexToRgb(spring.picked)! : details ? mixRgb(s2Rgb, priBaseRgb, details.selectionTint) : undefined
+  const priSoftRgb = spring ? hexToRgb(spring.soft)! : mixRgb(s2Rgb, priBaseRgb, isDark ? 0.18 : 0.12)
   // Selected cards can contain secondary text and every status.
   const themedSurfaces = [canvas, section, paper, hover, priSoftRgb]
   if (selected) themedSurfaces.push(selected)
   const allSurfaces = [bgRgb, s1Rgb, s1HoverRgb, s2Rgb, s2HoverRgb, railRgb, ...themedSurfaces]
 
-  const fgHex = ensureContrastInk(fgRawRgb, allSurfaces, baseSrc.polarity, Math.max(5.8, minCr))
-  const mutedHex = ensureContrastInk(hexToRgb(effMuted) ?? fgRawRgb, allSurfaces, baseSrc.polarity, minCr)
-  const subtleHex = ensureContrastInk(hexToRgb(baseSrc.subtleFg) ?? fgRawRgb, allSurfaces, baseSrc.polarity, minCr)
-  const cta = ensureSolidCtaPair(priBaseRgb, baseSrc.primaryFg)
+  // The approved paper palette is contrast-tested down to its checked surface.
+  const fgHex = spring ? baseSrc.fg : ensureContrastInk(fgRawRgb, allSurfaces, baseSrc.polarity, Math.max(5.8, minCr))
+  const mutedHex = spring ? baseSrc.mutedFg : ensureContrastInk(hexToRgb(effMuted) ?? fgRawRgb, allSurfaces, baseSrc.polarity, minCr)
+  const subtleHex = spring ? mutedHex : ensureContrastInk(hexToRgb(baseSrc.subtleFg) ?? fgRawRgb, allSurfaces, baseSrc.polarity, minCr)
+  const cta = spring ? { bg: effPrimary, fg: spring.buttonText } : ensureSolidCtaPair(priBaseRgb, baseSrc.primaryFg)
   const inkSurfaces = [s2Rgb, s1Rgb, bgRgb, ...themedSurfaces]
-  const priInkHex = ensureContrastInk(priBaseRgb, inkSurfaces, baseSrc.polarity, minCr)
+  const priInkHex = ensureContrastInk(spring ? hexToRgb(spring.ink)! : priBaseRgb, inkSurfaces, baseSrc.polarity, minCr)
 
   const s0Hex = rgbToHex(bgRgb)
   const s1Hex = rgbToHex(s1Rgb)
@@ -817,6 +847,20 @@ export function computeThemeTokens(options: {
     '--board-hover': rgbToHex(hover),
     '--board-selected': selected ? rgbToHex(selected) : 'color-mix(in srgb, var(--board-primary) 10%, var(--board-paper))',
     '--board-selected-edge': selected ? 'inset 3px 0 0 ' + priInkHex : 'none',
+    // Always emit all of these so changing presets never retains a previous rail.
+    '--task-title': reading?.title ?? fgHex,
+    '--task-point': spring?.point ?? priInkHex,
+    '--task-rail': spring?.rail ?? priInkHex,
+    '--task-checked': selection === 'spring-dark' && spring ? '#8DBE74' : cta.bg,
+    '--task-hover': reading?.hover ?? rgbToHex(hover),
+    '--task-hover-line': reading?.outline ?? 'var(--hairline-strong)',
+    '--task-current': reading?.current ?? priSoftHex,
+    '--task-picked': reading?.picked ?? 'var(--board-selected)',
+    '--task-edge': reading?.edge ?? priInkHex,
+    '--task-lane': reading?.lane ?? 'var(--board-section)',
+    '--task-tile': reading?.tile ?? 'var(--board-paper)',
+    '--task-line': reading?.line ?? 'var(--hairline-strong)',
+    '--task-rule': reading?.rule ?? 'var(--hairline)',
     '--board-primary': cta.bg,
     '--board-primary-fg': cta.fg,
     '--primary-soft': priSoftHex,
@@ -852,7 +896,8 @@ export function computeThemeTokens(options: {
     '--agy-primary-ink': priInkHex,
   }
 
-  const roles = details ?? baseSrc
+  const roles = (selection === 'spring-dark' || selection === 'spring-light'
+    ? detailsByPreset[isDark ? 'maple-dark' : 'maple-light'] : details) ?? baseSrc
   const semSpecs: Array<[string, string]> = [
     ['ok', roles.ok],
     ['active', roles.active],

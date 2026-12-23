@@ -407,7 +407,7 @@ describe('Wave 5: Brief 1-line collapse, lineage chain, Z undo/return-draft, and
     expect(transitionPayloads).toHaveLength(3)
   })
 
-  it('omits .focus-recessed-bay on wide Focus view (>=580px), keeps it on narrow (<580px), and renders single-line Quiet Pool rows', async () => {
+  it('keeps dates, the timeline and storage actions in the same card structure across widths', async () => {
     const now = Date.now()
     const snap = buildLineageSnapshot()
     snap.tasks = [
@@ -473,7 +473,7 @@ describe('Wave 5: Brief 1-line collapse, lineage chain, Z undo/return-draft, and
     ]
     globalThis.fetch = vi.fn(async () => new Response(JSON.stringify(snap), { status: 200 })) as unknown as typeof fetch
 
-    // Wide viewport (>= 580px) -> paper surface without .focus-recessed-bay
+    // Both widths use the same DOM so changing density cannot reset a drag or selection.
     const wideSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (
       this: HTMLElement,
     ) {
@@ -482,21 +482,22 @@ describe('Wave 5: Brief 1-line collapse, lineage chain, Z undo/return-draft, and
     try {
       const { unmount } = render(<App initialSnapshot={snap} />)
       const focusWide = screen.getByTestId('focus-view')
-      expect(focusWide.getAttribute('data-focus-timeline')).toBe('visible')
-      expect(within(focusWide).queryByTestId('focus-today-bay')).toBeNull()
       expect(within(focusWide).getByTestId('focus-today-list')).toBeInTheDocument()
       expect(within(focusWide).getByTestId('ddl-tick-t-today-dated')).toBeInTheDocument()
-      expect(within(focusWide).getByTestId('ddl-tick-t-today-undated').querySelector('.ddl-node')).toHaveClass('is-undated')
-      // Scheduled task without dueAt uses schedule.nextRunAt and must NOT get .is-undated
-      expect(within(focusWide).getByTestId('ddl-tick-t-scheduled-noddl').querySelector('.ddl-node')).not.toHaveClass('is-undated')
+      expect(within(focusWide).getByTestId('ddl-tick-t-today-undated').querySelector('.task-untimed')).toBeInTheDocument()
+      // Scheduled task without dueAt uses schedule.nextRunAt and still shows the time
+      expect(within(focusWide).getByTestId('ddl-tick-t-scheduled-noddl').querySelector('.task-time')).toHaveTextContent(/\d+:\d+/)
 
-      // Quiet Pool row keeps 3-part single-line anatomy with unified action buttons
+      // A snoozed draft still offers approval. Unsnooze lives in More.
       const poolBox = within(focusWide).getByTestId('quiet-pool-box')
       fireEvent.click(poolBox.querySelector('button')!)
       const poolRow = within(poolBox).getByTestId('quiet-pool-row-t-pool-draft')
-      expect(poolRow.querySelector('.quiet-pool-row-main')).toBeInTheDocument()
-      expect(poolRow.querySelector('.quiet-pool-meta')).toBeInTheDocument()
-      expect(poolRow.querySelectorAll('.quiet-pool-action-btn').length).toBe(2)
+      expect(poolRow.querySelector('.task-heading')).toBeInTheDocument()
+      expect(poolRow.querySelector('.task-facts .task-time')).toBeInTheDocument()
+      expect(within(poolRow).getByTestId('quiet-approve-draft-t-pool-draft')).toBeEnabled()
+      fireEvent.click(poolRow.querySelector('.card-more')!)
+      expect(screen.getByRole('menuitem', { name: /解除延后|Unsnooze/i })).toBeEnabled()
+      fireEvent.keyDown(poolRow, { key: 'Escape' })
 
       // Kanban review card without session uses calm .btn-ok (NOT bright solid .btn-primary)
       fireEvent.click(screen.getByRole('button', { name: /Kanban|看板/i }))
@@ -516,7 +517,7 @@ describe('Wave 5: Brief 1-line collapse, lineage chain, Z undo/return-draft, and
       wideSpy.mockRestore()
     }
 
-    // Narrow viewport (< 580px) -> retains .focus-recessed-bay & omits leading '—' dash on undated cards
+    // The timeline uses a slim rail in narrow containers.
     const narrowSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (
       this: HTMLElement,
     ) {
@@ -526,11 +527,10 @@ describe('Wave 5: Brief 1-line collapse, lineage chain, Z undo/return-draft, and
       globalThis.localStorage?.clear()
       render(<App initialSnapshot={snap} />)
       const focusNarrow = screen.getByTestId('focus-view')
-      expect(focusNarrow.getAttribute('data-focus-timeline')).toBe('hidden')
-      expect(within(focusNarrow).getByTestId('focus-today-bay')).toBeInTheDocument()
-      expect(within(focusNarrow).queryByTestId('focus-today-list')).toBeNull()
-      const undatedCard = within(focusNarrow).getByTestId('task-card-t-today-undated')
-      expect(undatedCard.querySelector('.focus-inline-tick')).toBeNull()
+      const today = within(focusNarrow).getByTestId('focus-today-list')
+      const undatedCard = within(today).getByTestId('task-card-t-today-undated')
+      expect(undatedCard.querySelector('.task-route')).toBeInTheDocument()
+      expect(undatedCard.querySelector('.task-untimed')).toBeInTheDocument()
     } finally {
       narrowSpy.mockRestore()
     }

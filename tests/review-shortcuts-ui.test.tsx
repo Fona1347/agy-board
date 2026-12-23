@@ -350,8 +350,10 @@ describe('Review shortcuts (A/F/S/D), input guards, quick Worktree Diff, and pag
     expect(screen.queryByTestId('dispatch-confirm-dialog')).not.toBeInTheDocument()
     if (field === 'list') {
       fireEvent.click(screen.getByTestId('toggle-subphase-' + task.id))
-      fireEvent.click(screen.getByRole('checkbox', { name: 'Select ' + task.title }))
-      fireEvent.click(within(screen.getByTestId('list-batch-bar')).getByRole('button', { name: /设 Ready|Set Ready/ }))
+      fireEvent.click(screen.getByTestId('task-card-' + task.id), { ctrlKey: true })
+      // Selection would hide this editor. Block it before the first mutation.
+      expect(screen.queryByTestId('list-batch-bar')).toBeNull()
+      expect(fieldInput).toHaveValue('Revised text')
       expect(sent('tasks/batch')).toEqual([])
     }
     expect(sent('tasks/transition')).toEqual([])

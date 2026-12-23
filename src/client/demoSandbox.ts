@@ -789,8 +789,8 @@ function buildInitialData(now: number, locale: Locale): {
       id: 'demo-todo-overdue',
       title: zh ? '修复 Safari 下 Sticky 表头阴影重叠（已逾期）' : 'Fix sticky header shadow overlap in Safari (Overdue)',
       description: zh
-        ? '逾期红标样式演示：截止时间早于当前时刻，在焦点时间轴置顶显示。'
-        : 'Overdue DDL styling sample: due timestamp is in the past and pins near top of Focus timeline.',
+        ? '这张卡已逾期，显示在「提醒与截止」。需要今天处理时可手动加入「今日聚焦」。'
+        : 'This overdue task appears in Reminders & deadlines. Add it to Today if you plan to work on it today.',
       prompt: 'Inspect z-index and backdrop blur on sticky headers.',
       phase: 'todo',
       subPhase: 'ready',
@@ -817,8 +817,8 @@ function buildInitialData(now: number, locale: Locale): {
       id: 'demo-todo-today',
       title: zh ? '补充看板快捷键说明与引导文档（今日截止）' : 'Document board keyboard shortcuts & guide (Due today)',
       description: zh
-        ? '今天到期，已手动加入「今日聚焦」。移出今日后仍会出现在「需要留意」。'
-        : 'Due today and added to Today. Removing it from Today keeps it in Upcoming & urgent.',
+        ? '今天到期，已手动加入「今日聚焦」。移出今日后仍会出现在「提醒与截止」。'
+        : 'Due today and added to Today. Removing it from Today moves it to Reminders & deadlines.',
       prompt: 'Add keyboard shortcut reference section to README.',
       phase: 'todo',
       subPhase: 'ready',
@@ -922,8 +922,8 @@ function buildInitialData(now: number, locale: Locale): {
       id: 'demo-closed-today',
       title: zh ? '统一深浅双主题表面色板与对比度校准' : 'Calibrate dark/light surface palette & contrast',
       description: zh
-        ? '今日已完成样本：在焦点视图归入「今日已完成」，在看板归入「已收尾 → 今天」。'
-        : 'Completed today sample: grouped into Completed Today in Focus view and Today bucket in Kanban.',
+        ? '这张卡今天完成，可以在焦点的「今日已完成」或看板的「已完成」栏找到。'
+        : 'Find this task in Completed today in Focus or in the Completed column in Kanban.',
       prompt: 'Audit CSS variables for light and dark themes.',
       phase: 'closed',
       subPhase: 'done',

@@ -1,18 +1,18 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { startTransition, useEffect, useMemo, useOptimistic, useState, type ReactNode } from 'react'
 import {
   DndContext,
-  DragOverlay,
   KeyboardSensor,
   closestCorners,
   useDroppable,
   useSensor,
   useSensors,
   type DragEndEvent,
-  type DragStartEvent,
+  pointerWithin,
+  type CollisionDetection,
 } from '@dnd-kit/core'
 import { SortableContext, sortableKeyboardCoordinates, verticalListSortingStrategy } from '@dnd-kit/sortable'
-import { ChevronDown, ChevronRight, FolderGit2, Layers, Play, RotateCcw, ShieldAlert } from 'lucide-react'
-import { applyCardOrder, type CardOrders } from '../../core/card-order.ts'
+import { Activity, CircleDashed, CircleCheck, FolderGit2, Layers, MessageCircleMore, Play, RotateCcw, ShieldAlert } from 'lucide-react'
+import { applyCardOrder, mergeCardOrder, type CardOrders } from '../../core/card-order.ts'
 import { CardPointerSensor, useCardDrop } from '../card-drop.ts'
 import { requiresPermissionConfirmation } from '../../core/handover.ts'
 import type { TaskPermission, TaskPhase, TaskRecord, WorkspaceRecord } from '../../core/types.ts'
@@ -22,7 +22,11 @@ import { bucketClosedTasks, formatWorkspaceBadge, pathBasename } from '../utils.
 import { filterKanbanTasks } from '../viewFilters.ts'
 import type { ListGroupBy } from './ListView.tsx'
 import { PopoverMenu } from './PopoverMenu.tsx'
-import { StatusGlyph } from './StatusGlyph.tsx'
+import { LandingSlot } from './CollectionMotion.tsx'
+import { TaskGroup, TaskStorage, useGroupChoices, type Pool } from './TaskGroup.tsx'
+import { ReturnToQueue, usePicking, useSelectionScope } from './CardOrganizer.tsx'
+import { taskLocked } from '../organization.ts'
+import { canRequestDispatch } from '../cta.ts'
 import { SortableTaskCard, TaskCard } from './TaskCard.tsx'
 
 export type BoardLayoutTier = 'narrow' | 'medium' | 'wide'
@@ -30,6 +34,7 @@ export type KanbanGroupBy = 'columns' | 'tracks' | 'repos'
 
 interface KanbanViewProps {
   tasks: TaskRecord[]
+  searching?: boolean
   workspaces?: WorkspaceRecord[]
   activeWorkspacePaths?: string[]
   selectedTaskId?: string | null
@@ -51,7 +56,7 @@ interface KanbanViewProps {
   onAcceptScheduleCycle?: (taskId: string) => void
   cardOrders?: CardOrders
   onMovePhase: (taskId: string, targetPhase: TaskPhase, visibleOrder?: string[]) => void
-  onReorderPhase: (phase: TaskPhase, orderedIds: string[], reset?: boolean) => void
+  onReorderPhase: (phase: TaskPhase, orderedIds: string[], reset?: boolean) => void | Promise<void>
   onDispatchTask?: (taskId: string) => Promise<void> | void
   onConfirmAndDispatch?: (taskId: string) => Promise<void> | void
   onSwitchToList?: (groupBy?: ListGroupBy) => void
@@ -80,8 +85,16 @@ function DroppableZone({
   )
 }
 
+// A pointer must be inside a card or its actual lane. Nearest-corner fallback
+// alone can accidentally move a task when releasing in the gutter or storage.
+const laneCollision: CollisionDetection = args => {
+  if (!args.pointerCoordinates) return closestCorners(args)
+  const hits = pointerWithin(args)
+  return hits.sort((a, b) => Number(String(a.id).startsWith('col:')) - Number(String(b.id).startsWith('col:')))
+}
+
 export function KanbanView({
-  tasks,
+  tasks, searching,
   workspaces = [],
   activeWorkspacePaths = [],
   selectedTaskId = null,
@@ -108,12 +121,17 @@ export function KanbanView({
   onConfirmAndDispatch,
   onSwitchToList,
 }: KanbanViewProps) {
-  const [draggingId, setDraggingId] = useState<string | null>(null)
-  const [collapseClosed, setCollapseClosed] = useState(true)
-  const [pendingLaunch, setPendingLaunch] = useState<{ taskId: string; visibleOrder?: string[] } | null>(null)
+  const [folds, setFolds] = useGroupChoices(searching)
+  const picking = usePicking()
+  const zh = locale === 'zh'
+  const fold = (id: string) => {
+    const open = folds[id] ?? true
+    return { open, toggle: () => setFolds(prev => ({ ...prev, [id]: !open })) }
+  }
+  const [pendingLaunch, setPendingLaunch] = useState<{ taskId: string; receipt?: string; visibleOrder?: string[] } | null>(null)
   const [launching, setLaunching] = useState(false)
   const [tickSec, setTickSec] = useState(0)
-  const [repoScope, setRepoScope] = useState<'single' | 'all'>('single')
+  const [repoScope, setRepoScope] = useState<'single' | 'all'>('all')
   const [kanbanGroupBy, setKanbanGroupBy] = useState<KanbanGroupBy>('columns')
   const [trackFilter, setTrackFilter] = useState<string>('__all__')
 
@@ -228,17 +246,19 @@ export function KanbanView({
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
   )
 
+  const [orders, previewOrder] = useOptimistic(cardOrders, (prior, { phase, ids }: { phase: TaskPhase; ids: string[] }) =>
+    ({ ...prior, [phase]: mergeCardOrder(prior?.[phase] ?? [], ids) }))
   const byPhase: Record<TaskPhase, TaskRecord[]> = {
-    needs_you: applyCardOrder(needsYou, cardOrders?.needs_you),
-    active: applyCardOrder(active, cardOrders?.active),
+    needs_you: applyCardOrder(needsYou, orders?.needs_you),
+    active: applyCardOrder(active, orders?.active),
     on_hold: onHold,
-    todo: applyCardOrder(readyTodos, cardOrders?.todo),
-    closed: applyCardOrder(recentClosed, cardOrders?.closed),
+    todo: applyCardOrder(readyTodos, orders?.todo),
+    closed: applyCardOrder(recentClosed, orders?.closed),
   }
   const closedBuckets = bucketClosedTasks(byPhase.closed, now)
   const resetSort = (phase: TaskPhase) => {
-    const order = cardOrders?.[phase]
-    if (!order?.length || !byPhase[phase].some(t => order.includes(t.id))) return null
+    const order = orders?.[phase]
+    if (searching || !order?.length || !byPhase[phase].some(t => order.includes(t.id))) return null
     return (
       <button type="button" title={tr(locale, 'resetManualOrder')} aria-label={tr(locale, 'resetManualOrder')}
         className="order-reset" onClick={() => onReorderPhase(phase, byPhase[phase].map(t => t.id), true)}>
@@ -247,8 +267,11 @@ export function KanbanView({
     )
   }
 
-  const draggingTask = draggingId ? tasks.find((t) => t.id === draggingId) : undefined
-  const pendingLaunchTask = pendingLaunch ? tasks.find((t) => t.id === pendingLaunch.taskId) : undefined
+  const pendingLaunchTask = pendingLaunch && byPhase.todo.find(t =>
+    t.id === pendingLaunch.taskId && t.planReceipt === pendingLaunch.receipt && !taskLocked(t))
+  useEffect(() => {
+    if (picking || !pendingLaunchTask || kanbanGroupBy !== 'columns') setPendingLaunch(null)
+  }, [picking, pendingLaunchTask, kanbanGroupBy])
 
   const resolveDropPhase = (overId: string): TaskPhase | undefined => {
     if (overId === 'col:needs_you') return 'needs_you'
@@ -261,18 +284,14 @@ export function KanbanView({
     return overTask.phase
   }
 
-  const handleDragStart = (event: DragStartEvent) => {
-    setDraggingId(String(event.active.id))
-  }
-
   const handleDragEnd = (event: DragEndEvent) => {
-    setDraggingId(null)
+    if (picking || searching || pendingLaunch || launching) return
     const { active: dragActive, over } = event
     if (!over) return
     const activeId = String(dragActive.id)
     const overId = String(over.id)
     const activeTask = tasks.find((t) => t.id === activeId)
-    if (!activeTask) return
+    if (!activeTask || taskLocked(activeTask) || activeTask.phase === 'on_hold') return
 
     const targetPhase = resolveDropPhase(overId)
     if (!targetPhase || targetPhase === 'on_hold') return
@@ -283,7 +302,10 @@ export function KanbanView({
         ? closedBuckets.find(b => b.tasks.some(t => t.id === activeId))?.tasks ?? []
         : byPhase[targetPhase]
       const next = reorder(list, event)
-      if (next) onReorderPhase(targetPhase, next)
+      if (next) startTransition(async () => {
+        previewOrder({ phase: targetPhase, ids: next })
+        await onReorderPhase(targetPhase, next)
+      })
       return
     }
 
@@ -292,7 +314,8 @@ export function KanbanView({
     visibleOrder?.splice(targetIdx, 0, activeId)
 
     if (activeTask.phase === 'todo' && targetPhase === 'active') {
-      setPendingLaunch({ taskId: activeTask.id, visibleOrder })
+      setFolds(prev => ({ ...prev, active: true }))
+      setPendingLaunch({ taskId: activeTask.id, receipt: activeTask.planReceipt, visibleOrder })
       return
     }
 
@@ -301,52 +324,19 @@ export function KanbanView({
 
   const showCardWorkspaceTag = showWorkspaceTag && effectiveRepoScope !== 'single' && kanbanGroupBy !== 'repos'
 
-  const renderCardItem = (task: TaskRecord, compact = false) => (
-    <TaskCard
-      key={task.id}
-      task={task}
-      locale={locale}
-      sessionDefaultPermission={sessionDefaultPermission}
-      now={task.phase === 'active' ? effectiveNow : now}
-      compact={compact}
-      minimalKanban
-      selected={selectedTaskId === task.id}
-      showWorkspaceTag={showCardWorkspaceTag}
-      isCurrentConversation={Boolean(currentConversationTaskIds?.has(task.id))}
-      onOpen={onOpenTask}
-      onFilterWorkspace={onFilterWorkspace}
-      onToggleManualComplete={onToggleManualComplete}
-      onJump={onJump}
-      onJumpTask={onJumpTask}
-      onConfirmPermission={onConfirmPermission}
-      onApproveAndClose={onApproveAndClose}
-      onApproveDraft={onApproveDraft}
-      onAcceptScheduleCycle={onAcceptScheduleCycle}
-    />
-  )
-
-  const renderSortable = (task: TaskRecord, compact = false) => (
-    <SortableTaskCard
-      key={task.id}
-      task={task}
-      locale={locale}
-      sessionDefaultPermission={sessionDefaultPermission}
-      now={task.phase === 'active' ? effectiveNow : now}
-      compact={compact}
-      minimalKanban
-      selected={selectedTaskId === task.id}
-      showWorkspaceTag={showCardWorkspaceTag}
-      isCurrentConversation={Boolean(currentConversationTaskIds?.has(task.id))}
-      onOpen={onOpenTask}
-      onFilterWorkspace={onFilterWorkspace}
-      onToggleManualComplete={onToggleManualComplete}
-      onJump={onJump}
-      onJumpTask={onJumpTask}
-      onConfirmPermission={onConfirmPermission}
-      onApproveAndClose={onApproveAndClose}
-      onApproveDraft={onApproveDraft}
-      onAcceptScheduleCycle={onAcceptScheduleCycle}
-    />
+  const cardProps = (task: TaskRecord) => ({
+    task, locale, sessionDefaultPermission,
+    now: task.phase === 'active' ? effectiveNow : now,
+    compact: task.phase === 'closed',
+    selected: selectedTaskId === task.id,
+    showWorkspaceTag: showCardWorkspaceTag,
+    isCurrentConversation: !!currentConversationTaskIds?.has(task.id),
+    onOpen: onOpenTask, onFilterWorkspace, onToggleManualComplete, onJump, onJumpTask,
+    onConfirmPermission, onApproveAndClose, onApproveDraft, onAcceptScheduleCycle,
+  })
+  const stored = (task: TaskRecord, section: Pool) => (
+    <TaskCard key={task.id} {...cardProps(task)} section={section} surface="focus"
+      utilities={section === 'later' && <ReturnToQueue task={task} />} />
   )
 
   const trackGroups = useMemo(() => {
@@ -358,12 +348,7 @@ export function KanbanView({
       arr.push(t)
       map.set(key, arr)
     }
-    return [...map.entries()].map(([trackName, items]) => {
-      const doneCount = items.filter((t) => t.phase === 'closed').length
-      const activeCount = items.filter((t) => t.phase === 'active').length
-      const needsCount = items.filter((t) => t.phase === 'needs_you').length
-      return { trackName, items, doneCount, activeCount, needsCount }
-    })
+    return [...map.entries()].map(([trackName, items]) => ({ trackName, items }))
   }, [trackScopedTasks, locale])
 
   const repoGroups = useMemo(() => {
@@ -396,6 +381,8 @@ export function KanbanView({
       .sort((a, b) => (a.isActive === b.isActive ? b.items.length - a.items.length : a.isActive ? -1 : 1))
   }, [trackScopedTasks, workspaces, activeWorkspacePaths, locale])
 
+  const canLaunch = pendingLaunchTask && pendingLaunchTask.taskKind !== 'human' &&
+    pendingLaunchTask.subPhase !== 'draft' && canRequestDispatch(pendingLaunchTask, sessionDefaultPermission)
   const pendingHasWorkspace = Boolean(pendingLaunchTask?.workspacePath || pendingLaunchTask?.workspaceId)
   const pendingNeedsPerm = pendingLaunchTask
     ? requiresPermissionConfirmation(pendingLaunchTask, sessionDefaultPermission)
@@ -413,6 +400,16 @@ export function KanbanView({
       locale === 'zh' ? `定时守候 (${scheduledFutureCount})` : `Scheduled (${scheduledFutureCount})`,
     )
   }
+
+  const laneIds = new Set(Object.values(byPhase).flat().map(t => t.id))
+  const pool = trackScopedTasks.filter(t => t.phase === 'todo' && t.userMarks?.ignoredAt === undefined &&
+    t.archivedAt === undefined && (kanbanGroupBy === 'columns' ? !laneIds.has(t.id) : t.userMarks?.laterAt !== undefined))
+
+  useSelectionScope([
+    ...(kanbanGroupBy === 'columns' ? Object.values(byPhase).flat() :
+      (kanbanGroupBy === 'tracks' ? trackGroups : repoGroups).flatMap(g => g.items)),
+    ...pool,
+  ])
 
   const subbar = (
     <div className="kanban-subbar" data-role="kanban-subbar">
@@ -466,14 +463,14 @@ export function KanbanView({
           className={`seg-btn seg-btn-compact${kanbanGroupBy === 'columns' ? ' active' : ''}`}
           onClick={() => setKanbanGroupBy('columns')}
         >
-          {locale === 'zh' ? '四阶段 1→4' : '4-Stage'}
+          {zh ? '按阶段' : 'By stage'}
         </button>
         <button
           type="button"
           className={`seg-btn seg-btn-compact${kanbanGroupBy === 'tracks' ? ' active' : ''}`}
           onClick={() => setKanbanGroupBy('tracks')}
         >
-          {locale === 'zh' ? '按主线聚拢' : 'By Track'}
+          {zh ? '按主线' : 'By Track'}
         </button>
         <button
           type="button"
@@ -483,199 +480,83 @@ export function KanbanView({
             setKanbanGroupBy('repos')
           }}
         >
-          {locale === 'zh' ? '按项目仓库' : 'By Repo'}
+          {zh ? '按项目' : 'By Repo'}
         </button>
       </div>
     </div>
   )
 
-  if (kanbanGroupBy === 'tracks') {
-    return (
-      <div className="kanban-board" data-testid="kanban-view">
-        {subbar}
-        {trackGroups.length === 0 ? (
-          <div className="kanban-empty-lane">{tr(locale, 'emptyNone')}</div>
-        ) : (
-          <div className={layoutTier === 'narrow' ? 'kanban-lane-stack' : 'kanban-group-grid'}>
-            {trackGroups.map((grp) => {
-              const pct = grp.items.length > 0 ? Math.round((grp.doneCount / grp.items.length) * 100) : 0
-              return (
-                <section key={grp.trackName} className="kanban-lane-panel" data-testid={`kanban-track-${grp.trackName}`}>
-                  <div className="kanban-section-head">
-                    <span className="kanban-section-title">
-                      <Layers size={13} aria-hidden="true" />
-                      <span>{grp.trackName}</span>
-                      <span className="kanban-count-pill tabular-nums">{grp.items.length}</span>
-                    </span>
-                    <div className="row-wrap" style={{ gap: 6 }}>
-                      {grp.activeCount > 0 && (
-                        <span className="kanban-count-pill is-active tabular-nums">
-                          {grp.activeCount} {locale === 'zh' ? '运行' : 'run'}
-                        </span>
-                      )}
-                      {grp.needsCount > 0 && (
-                        <span className="kanban-count-pill is-warn tabular-nums">
-                          {grp.needsCount} {locale === 'zh' ? '待审' : 'attn'}
-                        </span>
-                      )}
-                      <span className="mini-progress-wrap">
-                        <span className="mini-progress-track">
-                          <span className="mini-progress-fill" style={{ width: `${pct}%` }} />
-                        </span>
-                        <span>{grp.doneCount}/{grp.items.length}</span>
-                      </span>
-                    </div>
-                  </div>
-                  <div className="kanban-lane-stack">
-                    {grp.items.map((t) => renderCardItem(t, t.phase === 'closed'))}
-                  </div>
-                </section>
-              )
-            })}
-          </div>
-        )}
+  const stack = (items: TaskRecord[], held = false) => (
+    <SortableContext items={items.map(t => t.id)} strategy={verticalListSortingStrategy}>
+      <div className="task-stack">
+        {!items.length && !held && <div className="collection-hint">{tr(locale, 'emptyNone')}</div>}
+        {items.map(task => <SortableTaskCard key={task.id} {...cardProps(task)} disabled={held || searching || !!pendingLaunch} />)}
+        <LandingSlot items={items} />
       </div>
-    )
-  }
+    </SortableContext>
+  )
+  const storage = <TaskStorage tasks={pool} renderCard={stored} now={now} locale={locale}
+    searching={searching} primaryEmpty={!laneIds.size}
+    summary={kanbanGroupBy === 'columns' && hiddenSummaryParts.length > 0 ?
+      <span className="group-hint" data-testid="kanban-hidden-summary">{hiddenSummaryParts.join(' · ')}</span> : undefined}
+    actions={onSwitchToList && <button type="button" className="collection-reset"
+      onClick={() => onSwitchToList(backlogCount === 0 && scheduledFutureCount > 0 ? 'schedule' : 'status')}>
+      {zh ? '列表 →' : 'List →'}
+    </button>} />
 
-  if (kanbanGroupBy === 'repos') {
+  if (kanbanGroupBy !== 'columns') {
+    const tracks = kanbanGroupBy === 'tracks'
+    const groups = tracks ? trackGroups.map(g => ({ ...g, key: g.trackName, label: g.trackName, isActive: false })) : repoGroups
     return (
-      <div className="kanban-board" data-testid="kanban-view">
+      <div className="flow-board collection-scroll" data-testid="kanban-view">
         {subbar}
-        {repoGroups.length === 0 ? (
-          <div className="kanban-empty-lane">{tr(locale, 'emptyNone')}</div>
-        ) : (
-          <div className={layoutTier === 'narrow' ? 'kanban-lane-stack' : 'kanban-group-grid'}>
-            {repoGroups.map((grp) => {
-              const activeCount = grp.items.filter((t) => t.phase === 'active').length
-              const needsCount = grp.items.filter((t) => t.phase === 'needs_you').length
-              return (
-                <section key={grp.key} className="kanban-lane-panel" data-testid={`kanban-repo-${grp.key}`}>
-                  <div className="kanban-section-head">
-                    <span className="kanban-section-title">
-                      <FolderGit2 size={13} aria-hidden="true" />
-                      <span>{grp.label}</span>
-                      {grp.isActive && (
-                        <span className="current-session-pill">{locale === 'zh' ? '当前仓' : 'Active'}</span>
-                      )}
-                      <span className="kanban-count-pill tabular-nums">{grp.items.length}</span>
-                    </span>
-                    <div className="row-wrap" style={{ gap: 6 }}>
-                      {activeCount > 0 && (
-                        <span className="kanban-count-pill is-active tabular-nums">
-                          {activeCount} {locale === 'zh' ? '运行' : 'run'}
-                        </span>
-                      )}
-                      {needsCount > 0 && (
-                        <span className="kanban-count-pill is-warn tabular-nums">
-                          {needsCount} {locale === 'zh' ? '待审' : 'attn'}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                  {grp.items.length === 0 ? (
-                    <div className="kanban-empty-lane is-compact">{tr(locale, 'emptyNone')}</div>
-                  ) : (
-                    <div className="kanban-lane-stack">
-                      {grp.items.map((t) => renderCardItem(t, t.phase === 'closed'))}
-                    </div>
-                  )}
-                </section>
-              )
-            })}
-          </div>
-        )}
+        <div className="flow-grid flow-sets">
+          {groups.map(({ key, label, isActive, items }) => {
+            const done = items.filter(t => t.phase === 'closed').length
+            const running = items.filter(t => t.phase === 'active').length
+            const waiting = items.filter(t => t.phase === 'needs_you').length
+            return <TaskGroup key={key} name="project" icon={tracks ? Layers : FolderGit2}
+              title={label} items={items} {...fold(kanbanGroupBy + ':' + key)}
+              testId={(tracks ? 'kanban-track-' : 'kanban-repo-') + key}
+              hint={isActive && <span className="group-hint">{zh ? '当前仓' : 'Active'}</span>}>
+              <div className="flow-summary">
+                <span>{zh ? '已完成' : 'Done'} {done}/{items.length}</span>
+                {running > 0 && <span>{tr(locale, 'active')} {running}</span>}
+                {waiting > 0 && <span>{zh ? '等你处理' : 'Waiting'} {waiting}</span>}
+              </div>
+              <div className="task-stack">
+                {items.map(t => <TaskCard key={t.id} {...cardProps(t)} />)}
+              </div>
+            </TaskGroup>
+          })}
+          {!groups.length && <div className="collection-hint">{tr(locale, 'emptyNone')}</div>}
+        </div>
+        {storage}
       </div>
     )
   }
 
   return (
-    <DndContext
-      sensors={sensors}
-      collisionDetection={closestCorners}
-      onDragStart={handleDragStart}
-      onDragEnd={handleDragEnd}
-    >
-      <div className="kanban-board" data-testid="kanban-view" onPointerUpCapture={captureRelease}>
+    <DndContext sensors={sensors} collisionDetection={laneCollision} onDragEnd={handleDragEnd}>
+      <div className="flow-board collection-scroll" data-testid="kanban-view" onPointerUpCapture={captureRelease}
+        data-width={layoutTier}>
         {subbar}
-        {/* Forward 4-Stage Columns: 1. Ready/Draft -> 2. Concurrent Active (+On Hold) -> 3. Needs Review/Baton -> 4. Closed 7d */}
-        <div
-          className={`kanban-stage-grid${collapseClosed ? ' is-col4-collapsed' : ''}`}
-          data-kanban-mode="columns"
-        >
-          {/* Stage 1: Todo / Draft */}
-          <section className="kanban-lane-panel">
-            <div className="kanban-section-head">
-              <span className="kanban-section-title">
-                <span className="kanban-stage-num">1</span>
-                <span className="truncate">
-                  {byPhase.todo.some((t) => t.subPhase === 'draft')
-                    ? locale === 'zh'
-                      ? '待启动 / 草稿'
-                      : 'Ready & Drafts'
-                    : locale === 'zh'
-                      ? '待启动 Ready'
-                      : 'Ready to Start'}
-                </span>
-                <span className="kanban-count-pill tabular-nums">{byPhase.todo.length}</span>
-              </span>
-              {resetSort('todo')}
-            </div>
-
-            {hiddenSummaryParts.length > 0 && (
-              <div className="kanban-hidden-summary" data-testid="kanban-hidden-summary">
-                <span>{hiddenSummaryParts.join(' · ')}</span>
-                {onSwitchToList && (
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-ghost"
-                    onClick={() =>
-                      onSwitchToList(backlogCount === 0 && scheduledFutureCount > 0 ? 'schedule' : 'status')
-                    }
-                  >
-                    {locale === 'zh' ? '列表 →' : 'List →'}
-                  </button>
-                )}
-              </div>
-            )}
-
-            <DroppableZone id="col:todo" className="kanban-drop-box is-borderless">
-              <SortableContext items={byPhase.todo.map((t) => t.id)} strategy={verticalListSortingStrategy}>
-                {byPhase.todo.length === 0 ? (
-                  <div className="kanban-empty-lane is-compact">{tr(locale, 'emptyNone')}</div>
-                ) : (
-                  <div className="kanban-lane-stack">
-                    {byPhase.todo.map((t) => renderSortable(t))}
-                  </div>
-                )}
-              </SortableContext>
-            </DroppableZone>
-          </section>
-
-          {/* Stage 2: Concurrent Running (+ On Hold sub-lane) */}
-          <section className="kanban-lane-panel">
-            <div className="kanban-section-head">
-              <span className="kanban-section-title">
-                <span className="kanban-stage-num">2</span>
-                <span>{locale === 'zh' ? '并发运行中' : tr(locale, 'active')}</span>
-                {resetSort('active')}
-              </span>
-              <span
-                className="kanban-count-pill is-active kanban-concurrency-pill tabular-nums"
-                data-testid="kanban-concurrency-pill"
-              >
-                {locale === 'zh'
-                  ? `并发 ${byPhase.active.length}/${maxConcurrentLaunches}`
-                  : `Running ${byPhase.active.length}/${maxConcurrentLaunches}`}
-              </span>
-            </div>
-
+        <div className="flow-grid" data-kanban-mode="columns">
+          <TaskGroup name="todo" title={zh ? '待开始' : 'To do'} icon={CircleDashed} items={byPhase.todo}
+            actions={resetSort('todo')} {...fold('todo')}>
+            <DroppableZone id="col:todo" className="flow-drop">{stack(byPhase.todo)}</DroppableZone>
+          </TaskGroup>
+          <TaskGroup name="active" title={zh ? '执行中' : 'In progress'} icon={Activity}
+            items={[...byPhase.active, ...onHold]} actions={resetSort('active')} {...fold('active')}
+            hint={<span className="group-hint" data-testid="kanban-concurrency-pill">
+              {zh ? '并发' : 'Running'} {active.length}/{maxConcurrentLaunches}
+            </span>}>
             {pendingLaunchTask && pendingLaunch && (
               <div className="kanban-launch-strip" data-testid="kanban-launch-strip">
                 <div className="kanban-launch-strip-title">
                   {locale === 'zh'
-                    ? `将「${pendingLaunchTask.title}」移入在做：`
-                    : `Move "${pendingLaunchTask.title}" to In Progress:`}
+                    ? `将「${pendingLaunchTask.title}」移入执行中？`
+                    : `Move "${pendingLaunchTask.title}" to In Progress?`}
                   {!pendingHasWorkspace && (
                     <span className="badge badge-warn" style={{ marginLeft: 6 }}>
                       {tr(locale, 'noWorkspace')}
@@ -683,7 +564,14 @@ export function KanbanView({
                   )}
                 </div>
                 <div className="kanban-launch-strip-actions">
-                  {pendingHasWorkspace ? (
+                  {!canLaunch ? (
+                    <button type="button" className="btn btn-xs" onClick={() => {
+                      onOpenTask(pendingLaunchTask.id)
+                      setPendingLaunch(null)
+                    }}>
+                      {zh ? '查看详情' : 'Open details'}
+                    </button>
+                  ) : pendingHasWorkspace ? (
                     pendingNeedsPerm ? (
                       <button
                         type="button"
@@ -748,7 +636,7 @@ export function KanbanView({
                       setPendingLaunch(null)
                     }}
                   >
-                    {locale === 'zh' ? '仅移至在做 (人工)' : 'Move Only (Manual)'}
+                    {locale === 'zh' ? '仅移动（人工执行）' : 'Move Only (Manual)'}
                   </button>
                   <button
                     type="button"
@@ -761,138 +649,35 @@ export function KanbanView({
                 </div>
               </div>
             )}
-
-            <DroppableZone
-              id="col:active"
-              className={`kanban-drop-box ${byPhase.active.length === 0 ? 'is-empty' : 'is-borderless'}`}
-            >
-              <SortableContext items={byPhase.active.map((t) => t.id)} strategy={verticalListSortingStrategy}>
-                {byPhase.active.length === 0 ? (
-                  <div className="kanban-empty-lane is-compact">{tr(locale, 'emptyNone')}</div>
-                ) : (
-                  <div className="kanban-lane-stack">
-                    {byPhase.active.map((t) => renderSortable(t))}
-                  </div>
-                )}
-              </SortableContext>
+            <DroppableZone id="col:active" className="flow-drop">{stack(byPhase.active)}</DroppableZone>
+            <DroppableZone id="col:on_hold" className="flow-hold" disabled>
+              {onHold.length > 0 && stack(onHold, true)}
             </DroppableZone>
-
-            <div className="kanban-hold-sub">
-              <div className="kanban-section-head">
-                <span className="kanban-section-title" style={{ fontSize: 12 }}>
-                  <StatusGlyph phase="on_hold" size={12} />
-                  <span>{tr(locale, 'onHold')}</span>
-                  <span className="kanban-count-pill is-danger tabular-nums">{byPhase.on_hold.length}</span>
-                </span>
-                <span className="kanban-section-hint">{tr(locale, 'onHoldSystemManaged')}</span>
-              </div>
-              <DroppableZone
-                id="col:on_hold"
-                className={`kanban-drop-box lane-on-hold ${byPhase.on_hold.length === 0 ? 'is-empty' : 'is-borderless'}`}
-                disabled
-              >
-                <SortableContext items={byPhase.on_hold.map((t) => t.id)} strategy={verticalListSortingStrategy}>
-                  {byPhase.on_hold.length === 0 ? (
-                    <div className="kanban-empty-lane is-compact">{tr(locale, 'emptyNone')}</div>
-                  ) : (
-                    <div className="kanban-lane-stack">
-                      {byPhase.on_hold.map((t) => renderSortable(t))}
-                    </div>
-                  )}
-                </SortableContext>
-              </DroppableZone>
-            </div>
-          </section>
-
-          {/* Stage 3: Needs Attention / Human Relay Baton */}
-          <section className="kanban-lane-panel">
-            <div className="kanban-section-head">
-              <span className="kanban-section-title">
-                <span className="kanban-stage-num">3</span>
-                <span>{locale === 'zh' ? '待验收 / 轮到你' : tr(locale, 'needsYou')}</span>
-                <span className="kanban-count-pill is-warn tabular-nums">{byPhase.needs_you.length}</span>
-              </span>
-              {resetSort('needs_you')}
-            </div>
-            <DroppableZone id="col:needs_you" className="kanban-drop-box is-borderless">
-              <SortableContext items={byPhase.needs_you.map((t) => t.id)} strategy={verticalListSortingStrategy}>
-                {byPhase.needs_you.length === 0 ? (
-                  <div className="kanban-empty-lane is-compact">{tr(locale, 'emptyNone')}</div>
-                ) : (
-                  <div className="kanban-lane-stack">
-                    {byPhase.needs_you.map((t) => renderSortable(t))}
-                  </div>
-                )}
-              </SortableContext>
+          </TaskGroup>
+          <TaskGroup name="waiting" title={zh ? '等你处理' : 'Waiting for you'} icon={MessageCircleMore}
+            items={byPhase.needs_you} actions={resetSort('needs_you')} {...fold('needs_you')}>
+            <DroppableZone id="col:needs_you" className="flow-drop">{stack(byPhase.needs_you)}</DroppableZone>
+          </TaskGroup>
+          <TaskGroup name="closed" title={zh ? '已完成' : 'Completed'} icon={CircleCheck}
+            items={byPhase.closed} hint={<span className="group-hint">{zh ? '近 7 天' : '7 days'}</span>}
+            actions={resetSort('closed')} {...fold('closed')}>
+            <DroppableZone id="col:closed" className="flow-drop">
+              {closedBuckets.length ? closedBuckets.map(({ bucket, tasks: bucketTasks }) => (
+                <div key={bucket} className="closed-bucket">
+                  {closedBuckets.length > 1 && <div className="sublane-label">{tr(locale, bucket)} ({bucketTasks.length})</div>}
+                  {stack(bucketTasks)}
+                </div>
+              )) : <div className="collection-hint">{tr(locale, 'emptyNone')}</div>}
             </DroppableZone>
-          </section>
-
-          {/* Stage 4: Recent 7d Completed */}
-          <section className={`kanban-lane-panel kanban-stage-col4${collapseClosed ? ' is-collapsed' : ''}`}>
-            <DroppableZone id="col:closed" className="kanban-drop-box is-borderless">
-              <div className="kanban-section-head">
-                <button
-                  type="button"
-                  className="focus-group-toggle"
-                  aria-label={collapseClosed ? 'Expand archive' : 'Collapse archive'}
-                  onClick={() => setCollapseClosed((c) => !c)}
-                >
-                  <span className="kanban-stage-num">4</span>
-                  {collapseClosed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
-                  <span>{tr(locale, 'recent7dClosed')}</span>
-                  <span className="kanban-count-pill tabular-nums">{byPhase.closed.length}</span>
-                </button>
-                {!collapseClosed && resetSort('closed')}
-                {!collapseClosed && olderClosedCount > 0 && onSwitchToList && (
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-ghost kanban-older-link"
-                    onClick={() => onSwitchToList('status')}
-                  >
-                    {locale === 'zh'
-                      ? `查看更早 ${olderClosedCount} 条历史记录 →`
-                      : `View ${olderClosedCount} older items →`}
-                  </button>
-                )}
-              </div>
-              {!collapseClosed && (
-                <SortableContext items={byPhase.closed.map((t) => t.id)} strategy={verticalListSortingStrategy}>
-                  <div className="kanban-closed-body">
-                    {byPhase.closed.length === 0 ? (
-                      <div className="kanban-empty-lane is-compact">{tr(locale, 'emptyNone')}</div>
-                    ) : (
-                      closedBuckets.map(({ bucket, tasks: bucketTasks }) => (
-                        <div key={bucket} className="closed-bucket">
-                          <div className="sublane-label">
-                            {tr(locale, bucket)} ({bucketTasks.length})
-                          </div>
-                          <div className="kanban-lane-stack">
-                            {bucketTasks.map((t) => renderSortable(t, true))}
-                          </div>
-                        </div>
-                      ))
-                    )}
-                  </div>
-                </SortableContext>
-              )}
-            </DroppableZone>
-          </section>
+            {olderClosedCount > 0 && onSwitchToList && (
+              <button type="button" className="collection-reset" onClick={() => onSwitchToList('status')}>
+                {zh ? '查看更早 ' + olderClosedCount + ' 条历史记录 →' : 'View ' + olderClosedCount + ' older items →'}
+              </button>
+            )}
+          </TaskGroup>
         </div>
+        {storage}
       </div>
-
-      <DragOverlay style={{ pointerEvents: 'none' }}>
-        {draggingTask ? (
-          <TaskCard
-            task={draggingTask}
-            locale={locale}
-            sessionDefaultPermission={sessionDefaultPermission}
-            now={draggingTask.phase === 'active' ? effectiveNow : now}
-            showWorkspaceTag={showWorkspaceTag}
-            onOpen={() => {}}
-            onFilterWorkspace={() => {}}
-          />
-        ) : null}
-      </DragOverlay>
     </DndContext>
   )
 }

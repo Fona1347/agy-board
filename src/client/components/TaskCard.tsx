@@ -1,19 +1,14 @@
-import type { CSSProperties } from 'react'
+import type { CSSProperties, PointerEventHandler, ReactNode } from 'react'
 import { useSortable } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import {
-  Bot,
-  Check,
-  CheckCircle2,
-  Clock,
-  Columns2,
-  ExternalLink,
-  FileText,
-  GitBranch,
-  ShieldAlert,
-  Timer,
+  Bot, Check, CheckCircle2, Columns2, ExternalLink, FileText, Flag, GitBranch,
+  GripVertical, LockKeyhole, ShieldAlert, Timer,
 } from 'lucide-react'
-import { CardTools, PriorityBadge, SelectionSlot, TodayButton, useCardRows, usePicking } from './CardOrganizer.tsx'
+import { CardTools, SelectionBox, TodayButton, useCardRows, useOrganizer, usePicking } from './CardOrganizer.tsx'
+import { ease, reducedMotion, useLanding } from './CollectionMotion.tsx'
+import { taskFacts, type TaskSection, type TaskSurface } from './task-facts.ts'
+import { taskLocked } from '../organization.ts'
 import { requiresPermissionConfirmation } from '../../core/handover.ts'
 import {
   formatObjectiveReceipt,
@@ -25,14 +20,8 @@ import { nextExecutableStep, researchNeedsCheck } from '../../core/subgoals.ts'
 import { modelLabel, pendingQuestionLabel, reviewModelLabel } from '../runner-display.ts'
 import { hasOpenExecution, type TaskPermission, type TaskRecord } from '../../core/types.ts'
 import { hasPendingPersonalWork, isPersonalRound, needsRangeRelease } from '../cta.ts'
-import { formatPhaseSubPhaseLabel, tr, type Locale } from '../i18n.ts'
-import {
-  firstLinePreview,
-  formatRelativeAge,
-  formatShortDue,
-  formatWorkspaceBadge,
-  latestPrimaryConversation,
-} from '../utils.ts'
+import { formatPriorityLabel, tr, type Locale } from '../i18n.ts'
+import { firstLinePreview, formatWorkspaceBadge, latestPrimaryConversation } from '../utils.ts'
 import { isRecurringActiveSchedule, ScheduleMicroBadge } from './ScheduleComposer.tsx'
 import { formatElapsedTimer } from '../viewFilters.ts'
 import { StatusGlyph } from './StatusGlyph.tsx'
@@ -56,11 +45,6 @@ export function resolveNeedsYouBadgeClass(task: TaskRecord, needsPerm: boolean):
   return 'badge-ok'
 }
 
-function formatReminderClock(epoch: number): string {
-  const d = new Date(epoch)
-  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
-}
-
 export interface TaskCardProps {
   task: TaskRecord
   locale: Locale
@@ -70,10 +54,9 @@ export interface TaskCardProps {
   minimalKanban?: boolean
   selected?: boolean
   showWorkspaceTag?: boolean
-  interactiveWrapper?: boolean
   isCurrentConversation?: boolean
   onOpen: (taskId: string) => void
-  onFilterWorkspace: (workspaceKey: string) => void
+  onFilterWorkspace?: (workspaceKey: string) => void
   onToggleManualComplete?: (task: TaskRecord) => void
   onJump?: (conversationId: string, options?: { split?: 'right' }) => void
   onJumpTask?: (taskId: string, conversationId: string, options?: { split?: 'right' }) => void
@@ -81,66 +64,57 @@ export interface TaskCardProps {
   onApproveAndClose?: (taskId: string) => void
   onApproveDraft?: (task: TaskRecord) => void
   onAcceptScheduleCycle?: (taskId: string) => void
+  surface?: TaskSurface
+  section?: TaskSection
+  handle?: ReactNode
+  dragTitle?: PointerEventHandler<HTMLSpanElement>
+  timeEdge?: 'before' | 'after'
+  utilities?: ReactNode
+  onTogglePin?: (id: string, pin: boolean) => void
+  ledger?: string
+  groupedByStatus?: boolean
+  suppressSchedule?: boolean
 }
 
 export function TaskCard({
-  task,
-  locale,
-  sessionDefaultPermission,
-  now,
-  compact = false,
-  minimalKanban: _minimalKanban = false,
-  selected = false,
-  showWorkspaceTag = true,
-  interactiveWrapper = true,
-  isCurrentConversation = false,
-  onOpen,
-  onFilterWorkspace,
-  onToggleManualComplete,
-  onJump,
-  onJumpTask,
-  onConfirmPermission,
-  onApproveAndClose,
-  onApproveDraft,
-  onAcceptScheduleCycle,
+  task, locale, sessionDefaultPermission, now, compact = false, selected = false, showWorkspaceTag = true,
+  isCurrentConversation = false, onOpen, onFilterWorkspace, onToggleManualComplete, onJump, onJumpTask,
+  onConfirmPermission, onApproveAndClose, onApproveDraft, onAcceptScheduleCycle, onTogglePin,
+  surface = 'lane', section, handle, dragTitle, timeEdge, utilities, ledger, groupedByStatus, suppressSchedule,
 }: TaskCardProps) {
   const row = useCardRows()
-  const taskKind = task.taskKind ?? 'agent'
+  const organizer = useOrganizer()
+  const picking = !!organizer?.selection
+  const checked = !!organizer?.selection?.has(task.id)
+  const zh = locale === 'zh'
+  const focus = surface === 'focus'
+  const list = surface === 'list'
+  const pool = focus && (section === 'queue' || section === 'dated' || section === 'later')
+  const archived = task.archivedAt !== undefined
+  const done = task.phase === 'closed'
+  const later = task.userMarks?.laterAt !== undefined
+  const inbox = task.phase === 'needs_you'
+  const locked = taskLocked(task)
   const needsPerm = requiresPermissionConfirmation(task, sessionDefaultPermission)
   const openExecution = hasOpenExecution(task)
   const primaryConv = latestPrimaryConversation(task)
   const rollup = task.subgoalRollup
   const wsBadge = formatWorkspaceBadge(task, tr(locale, 'unboundBadge'))
-  const isIgnored = Boolean(task.userMarks?.ignoredAt)
-  const dueInfo =
-    task.dueAt !== undefined && task.phase !== 'closed' ? formatShortDue(task.dueAt, now, locale) : null
-  const ageText = formatRelativeAge(task.updatedAt || task.createdAt, now, locale)
-
   const staleInputs = researchNeedsCheck(task)
-  const canManualToggle = Boolean(
-    !hasPendingPersonalWork(task) && (!staleInputs || task.phase === 'closed') && onToggleManualComplete && !needsPerm && !openExecution && task.phase !== 'active',
-  )
-
-  const handleToggleCircle = (e: React.MouseEvent) => {
-    e.stopPropagation()
-    if (canManualToggle && onToggleManualComplete) {
-      onToggleManualComplete(task)
-    }
-  }
-
-  const interactiveProps = interactiveWrapper
-    ? {
-        tabIndex: 0,
-        'aria-label': task.title,
-        onKeyDown: (e: React.KeyboardEvent) => {
-          if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
-            e.preventDefault()
-            onOpen(task.id)
-          }
-        },
-      }
-    : {}
-
+  const canToggle = onToggleManualComplete && !archived && !later && !locked &&
+    !hasPendingPersonalWork(task) && (!staleInputs || done) && !needsPerm && !inbox && task.phase !== 'active'
+  const label = done ? (zh ? '重新打开' : 'Reopen') : isPersonalRound(task)
+    ? tr(locale, 'completeRound') : zh ? '标记完成' : 'Mark complete'
+  const facts = taskFacts(task, surface, section, now, locale, needsPerm)
+  const StatusIcon = facts.icon
+  const showStatus = facts.label && (!groupedByStatus || facts.overdue || inbox)
+  const titleClass = focus ? 'focus-row-title' : list ? 'list-row-title' : 'card-title'
+  const title = task.title
+  const high = !done && !archived && (task.priority === 'high' || task.priority === 'urgent')
+  const showProject = showWorkspaceTag && !wsBadge.isUnbound
+  const onTimeline = section === 'today' || section === 'attention'
+  const projectInRail = !facts.time && !showStatus && showProject && !onTimeline
+  const on = picking ? checked : selected
   const tintClass = resolveTaskTintClass(task, needsPerm)
   const receipt = resolveReviewReceipt(task)
   const review = latestReviewState(task)
@@ -148,7 +122,6 @@ export function TaskCard({
   const fileCount = receipt ? receipt.fileRefCount : task.refs.filter((r) => r.kind === 'file').length
   const activeSubgoal = nextExecutableStep(task)
   const sandboxLabel = task.worktreeBranch || activeSubgoal?.sandboxDir || ''
-  const reminderClock = task.reminderAt !== undefined && task.phase !== 'closed' ? formatReminderClock(task.reminderAt) : ''
   const safeBlocked =
     pendingQuestionLabel(task, locale === 'zh') || (task.blockedReason && !isSystemReviewBoilerplate(task.blockedReason) ? task.blockedReason : '')
   const safeNext =
@@ -164,188 +137,17 @@ export function TaskCard({
       else onJump(conversationId)
     }
   }
-
-  // Hóng InboxCard: ONLY needs_you cards expose compact action buttons
-  if (task.phase === 'needs_you' && !compact) {
-    const statusLabel = formatPhaseSubPhaseLabel(task.phase, task.subPhase, locale)
-    const receiptLineText = receipt
-      ? (receipt.source === 'objective'
-          ? (safeBlocked || safeNext || formatObjectiveReceipt(receipt, locale))
-          : receipt.summary)
-      : (safeBlocked || safeNext || safeDesc)
-
-    return (
-      <div
-        className={`task-card is-inbox${tintClass ? ` ${tintClass}` : ''}${isIgnored ? ' is-ignored' : ''}${isCurrentConversation ? ' is-current-session' : ''}${selected ? ' is-selected' : ''}`}
-        onClick={() => onOpen(task.id)}
-        {...interactiveProps} {...row(task)}
-        data-testid={`task-card-${task.id}`}
-      >
-        <div className="card-main-row">
-          <div className="card-title-group">
-            <SelectionSlot task={task}>
-              <span style={{ display: 'inline-flex', marginTop: 2 }}><StatusGlyph phase={task.phase} subPhase={task.subPhase} size={15} /></span>
-            </SelectionSlot>
-            <div className="card-title">{staleInputs && <span className="input-warning-pill">{locale === 'zh' ? '输入已变化' : 'Inputs changed'}</span>} {task.title}</div>
-          </div>
-          <div className="card-right-tags">
-            {isCurrentConversation && (
-              <span className="current-session-pill" data-testid={`current-session-pill-${task.id}`}>
-                {tr(locale, 'currentSessionBadge')}
-              </span>
-            )}
-            <span className={`badge ${resolveNeedsYouBadgeClass(task, needsPerm)}`}>{statusLabel}</span>
-          </div>
-        </div>
-
-        {model && <div className="truncate text-warn" title={model}>{model}</div>}
-        {(rollup.total > 0 || fileCount > 0 || sandboxLabel || task.timeSlot || reminderClock || dueInfo || task.schedule || (showWorkspaceTag && !wsBadge.isUnbound)) && (
-          <div className="card-footer-left">
-            {rollup.total > 0 && (
-              <span className="mini-progress-wrap">
-                <span className="mini-progress-track">
-                  <span
-                    className="mini-progress-fill"
-                    style={{ width: `${Math.round((rollup.done / rollup.total) * 100)}%` }}
-                  />
-                </span>
-                <span>
-                  {rollup.done}/{rollup.total}
-                </span>
-              </span>
-            )}
-            {fileCount > 0 && (
-              <span className="receipt-obj-chip tabular-nums" data-testid={`card-file-count-${task.id}`}>
-                <FileText size={10} aria-hidden="true" />
-                <span>{fileCount} {locale === 'zh' ? '产出' : tr(locale, 'fileChangesCount')}</span>
-              </span>
-            )}
-            {sandboxLabel && (
-              <span className="badge card-worktree-badge" title={task.worktreePath || sandboxLabel}>
-                <GitBranch size={10} aria-hidden="true" />
-                <span>{sandboxLabel}</span>
-              </span>
-            )}
-            {task.timeSlot && (
-              <span className="badge tabular-nums">
-                <Clock size={10} aria-hidden="true" />
-                <span>{task.timeSlot}</span>
-              </span>
-            )}
-            {dueInfo && (
-              <span className={dueInfo.isOverdue ? 'text-danger' : 'text-warn'} style={{ fontSize: 11 }}>
-                {dueInfo.text}
-              </span>
-            )}
-            <ScheduleMicroBadge task={task} locale={locale} now={now} />
-            {showWorkspaceTag && !wsBadge.isUnbound && (
-              <button
-                type="button"
-                className="ws-micro-tag"
-                title={task.workspacePath || wsBadge.label}
-                onPointerDown={(e) => e.stopPropagation()}
-                onClick={(e) => {
-                  e.stopPropagation()
-                  onFilterWorkspace(wsBadge.filterKey)
-                }}
-              >
-                {wsBadge.label}
-              </button>
-            )}
-          </div>
-        )}
-
-        {receiptLineText && (
-          <div
-            className={`card-subtext${receipt ? ' is-receipt' : ''}`}
-            title={receiptLineText}
-            data-testid={`card-receipt-${task.id}`}
-          >
-            {receipt?.source === 'ai' && (
-              <>
-                <Bot size={11} className="receipt-bot-icon" aria-hidden="true" />
-                <span className="receipt-tag">{tr(locale, 'aiReceiptTag')}</span>
-              </>
-            )}
-            <span className={`receipt-line-text${receipt?.source === 'error' ? ' receipt-err-text' : ''}`}>
-              {receiptLineText}
-            </span>
-          </div>
-        )}
-
-        <div
-          className="inbox-actions-row"
-          onPointerDown={(e) => e.stopPropagation()}
-          onKeyDown={(e) => e.stopPropagation()}
-          onClick={(e) => e.stopPropagation()}
-        >
-          <div className="inbox-actions-btns">
-            {needsPerm && onConfirmPermission && (
-              <button
-                type="button"
-                className="btn btn-xs btn-primary"
-                onClick={() => onConfirmPermission(task.id)}
-              >
-                <ShieldAlert size={11} />
-                <span>{tr(locale, 'confirmPermission')}</span>
-              </button>
-            )}
-
-            {primaryConv && canJump && (
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3, flexWrap: 'nowrap' }}>
-                <button
-                  type="button"
-                  className={`btn btn-xs${preferOpenSession ? ' btn-primary' : ''}`}
-                  onClick={() => triggerJump(primaryConv.conversationId)}
-                  title={primaryConv.title || primaryConv.conversationId}
-                >
-                  <ExternalLink size={11} />
-                  <span>{tr(locale, 'openSession')}</span>
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-xs btn-ghost"
-                  onClick={() => triggerJump(primaryConv.conversationId, { split: 'right' })}
-                  aria-label={tr(locale, 'splitRight')}
-                  title={`${tr(locale, 'splitRight')} · ${locale === 'zh' ? '右侧分屏对照查看此对话' : 'Compare conversation side-by-side'}`}
-                >
-                  <Columns2 size={11} />
-                </button>
-              </span>
-            )}
-
-            {!staleInputs && !hasPendingPersonalWork(task) && !needsRangeRelease(task) && !needsPerm && !openExecution && !review?.needsInspection && rollup.requiredRemaining === 0 && (
-              isRecurringActiveSchedule(task) && (onAcceptScheduleCycle || onApproveAndClose) ? (
-                <button
-                  type="button"
-                  className="btn btn-xs btn-ok"
-                  onClick={() => (onAcceptScheduleCycle ?? onApproveAndClose)!(task.id)}
-                >
-                  <CheckCircle2 size={11} />
-                  <span>{tr(locale, isPersonalRound(task) ? 'completeRound' : 'acceptRound')}</span>
-                </button>
-              ) : onApproveAndClose ? (
-                <button
-                  type="button"
-                  className="btn btn-xs btn-ok"
-                  onClick={() => onApproveAndClose(task.id)}
-                >
-                  <CheckCircle2 size={11} />
-                  <span>{tr(locale, 'approveAndClose')}</span>
-                </button>
-              ) : null
-            )}
-          </div>
-
-          <span className="card-age">{ageText}</span>
-          <CardTools task={task} />
-        </div>
-      </div>
-    )
-  }
-
-  const reviewDraft = task.phase === 'todo' && task.subPhase === 'draft' && !compact && onApproveDraft
-  const pct = rollup.total > 0 ? Math.round((rollup.done / rollup.total) * 100) : 0
+  const receiptLineText = receipt
+    ? receipt.source === 'objective' ? (safeBlocked || safeNext ||
+      (!receipt.subgoalTotal && !receipt.fileRefCount && !receipt.hasWorktree && !task.executions.length && safeDesc) ||
+      formatObjectiveReceipt(receipt, locale)) : receipt.summary
+    : safeBlocked || safeNext || safeDesc
+  const showSummary = !list && !compact && !pool && (inbox || receipt || safeBlocked || task.phase === 'on_hold')
+  const telemetry = receipt && (receipt.source !== 'objective' || safeBlocked || safeNext) ? [
+    receipt.subgoalTotal ? receipt.subgoalDone + '/' + receipt.subgoalTotal : '',
+    receipt.fileRefCount ? receipt.fileRefCount + ' ' + tr(locale, 'fileChangesCount') : '',
+    receipt.hasWorktree ? 'WT' : '',
+  ].filter(Boolean).join(' · ') : ''
   const isActivePhase = task.phase === 'active'
   const activeExec = isActivePhase ? [...task.executions].reverse().find((e) => e.endedAt === undefined) : undefined
   const elapsedText =
@@ -356,215 +158,221 @@ export function TaskCard({
     isActivePhase && !compact
       ? nextExecutableStep(task)
       : undefined
-
+  const showDraft = !!onApproveDraft && !later && !compact && !archived && task.phase === 'todo' && task.subPhase === 'draft'
+  const nextRun = task.schedule?.nextRunAt ?? task.schedule?.at
+  const onRail = task.schedule?.enabled && nextRun !== undefined && nextRun === facts.instant &&
+    !task.schedule.skippedReason && !task.schedule.missedSlotAt && !task.schedule.endedReason && task.schedule.mode !== 'after_completion'
+  const showSchedule = !suppressSchedule && !done && !archived && !onRail &&
+    (task.schedule || task.reminderAt !== undefined && task.reminderAt !== facts.instant)
+  const extra = !list && !compact && !archived && !later
+  const titleHint = [title, safeDesc, dragTitle && !picking && (zh ? '拖动标题排序' : 'Drag title to reorder')].filter(Boolean).join('\n')
+  const tone = 'is-' + facts.tone
+  const project = showProject && (!onFilterWorkspace ? <span className="task-project" title={task.workspacePath || wsBadge.label}>{wsBadge.label}</span> :
+    <button type="button" className="task-project" title={task.workspacePath || wsBadge.label}
+      onClick={() => onFilterWorkspace(wsBadge.filterKey)}>{wsBadge.label}</button>
+  )
   return (
-    <div
-      className={`task-card${tintClass ? ` ${tintClass}` : ''}${isIgnored ? ' is-ignored' : ''}${isCurrentConversation ? ' is-current-session' : ''}${selected ? ' is-selected' : ''}`}
-      onClick={() => onOpen(task.id)}
-      {...interactiveProps} {...row(task)}
-      data-testid={`task-card-${task.id}`}
-    >
-      <div className="card-main-row">
-        <div className="card-title-group">
-          <SelectionSlot task={task}>
-            <button
-              type="button"
-              className="status-icon-btn"
-              disabled={!canManualToggle}
-              aria-label={task.phase === 'closed' ? tr(locale, 'restore') : tr(locale, isPersonalRound(task) ? 'completeRound' : 'approvePass')}
-              onPointerDown={(e) => e.stopPropagation()}
-              onClick={handleToggleCircle}
-              style={{ marginTop: 1 }}
-            >
-              <StatusGlyph phase={task.phase} subPhase={task.subPhase} size={15} />
-            </button>
-          </SelectionSlot>
-          <div className="card-title">{staleInputs && <span className="input-warning-pill">{locale === 'zh' ? '输入已变化' : 'Inputs changed'}</span>} {task.title}</div>
-        </div>
-
-        <div className="card-right-tags">
-          {isCurrentConversation && (
-            <span className="current-session-pill" data-testid={`current-session-pill-${task.id}`}>
-              {tr(locale, 'currentSessionBadge')}
-            </span>
-          )}
-          {elapsedText && (
-            <span className="badge badge-active card-elapsed-pill tabular-nums" data-testid={`elapsed-${task.id}`}>
-              <Timer size={10} aria-hidden="true" />
-              <span>{elapsedText}</span>
-            </span>
-          )}
-          {!elapsedText && task.phase === 'todo' && task.subPhase === 'idea' && (
-            <span className="badge">{locale === 'zh' ? '💡 想法' : '💡 Idea'}</span>
-          )}
-          {!reviewDraft && !elapsedText && task.phase === 'todo' && task.subPhase === 'draft' && (
-            <span className="badge badge-warn" title={tr(locale, 'draftBadge')}>
-              {tr(locale, 'draftBadge')}
-            </span>
-          )}
-          {!elapsedText && task.phase === 'on_hold' && <span className="badge badge-danger">{tr(locale, 'blockedPill')}</span>}
-          {!elapsedText && <PriorityBadge task={task} locale={locale} />}
-        </div>
+    <article {...row(task)}
+      className={['collection-task', tintClass, selected && !picking && 'is-selected', isCurrentConversation && 'is-current-session'].filter(Boolean).join(' ')}
+      data-testid={pool ? 'quiet-pool-row-' + task.id : 'task-card-' + task.id}
+      data-surface={surface} data-section={section} data-tone={facts.tone}
+      data-now={timeEdge} data-timed={facts.instant !== undefined || undefined} data-done={done || undefined} data-on={on || undefined} data-locked={locked || undefined}
+      data-menu={organizer?.openId === task.id || undefined} data-drag-title={!!dragTitle && !picking || undefined}
+      aria-current={selected && !picking || undefined}
+      tabIndex={0}
+      onClick={event => {
+        if ((event.target as Element).closest('button,input,select,a,[role="menu"]')) return
+        event.currentTarget.focus({ preventScroll: true })
+        onOpen(task.id)
+      }}
+      onKeyDown={event => {
+        if (event.target !== event.currentTarget || event.defaultPrevented || event.nativeEvent.isComposing) return
+        if (event.key === ' ' || event.key === 'Enter') {
+          event.preventDefault()
+          if (organizer && (picking || event.key === ' ')) organizer.toggle(task)
+          else onOpen(task.id)
+        }
+      }}>
+      {onTimeline && <span className="task-route" aria-hidden="true"><i /></span>}
+      {timeEdge && <span className="time-edge" aria-hidden="true" />}
+      <div className="task-heading">
+        <span className={titleClass} title={titleHint}
+          onPointerDown={event => { if (!picking && event.pointerType !== 'touch') dragTitle?.(event) }}>{title}</span>
       </div>
-
-      {model && <div className="truncate text-warn" title={model}>{model}</div>}
-      {!compact && receipt ? (
-        (() => {
-          const receiptDisplayText =
-            receipt.summary || safeBlocked || safeNext || formatObjectiveReceipt(receipt, locale) || safeDesc
-          return (
-            <div
-              className="card-subtext is-receipt"
-              title={receiptDisplayText}
-              data-testid={`card-receipt-${task.id}`}
-            >
-              {receipt.source === 'ai' && (
-                <>
-                  <Bot size={11} className="receipt-bot-icon" aria-hidden="true" />
-                  <span className="receipt-tag">{tr(locale, 'aiReceiptTag')}</span>
-                </>
-              )}
-              <span className={`receipt-line-text${receipt.source === 'error' ? ' receipt-err-text' : ''}`}>
-                {receiptDisplayText}
-              </span>
+      <div className="task-info">
+        <div className="task-mark">
+          {(!picking && canToggle) ? (
+            <button className="task-check" type="button" aria-label={label} title={label}
+              onClick={() => onToggleManualComplete(task)}>
+              {done && <Check size={12} strokeWidth={3} />}
+            </button>
+          ) : !picking ? <StatusGlyph phase={task.phase} subPhase={task.subPhase} size={15} /> : null}
+          {picking && locked ? <LockKeyhole size={14} aria-label={zh ? '执行中，暂不可整理' : 'Locked while running'} />
+            : <SelectionBox task={task} list={list} />}
+        </div>
+        <div className="task-facts"
+          data-testid={focus && !pool ? 'ddl-tick-' + task.id : undefined}>
+          {showStatus && <span className={'task-state ' + tone} data-testid={list ? 'list-status-pill-' + task.id : undefined}>
+            {StatusIcon && <StatusIcon size={12} />}{facts.label}
+          </span>}
+          {facts.time && <span className="task-time" title={facts.instant === undefined ? undefined : new Date(facts.instant).toLocaleString(locale)}>
+            {onRail && task.schedule?.mode === 'cron' && '↻ '}{facts.time}
+          </span>}
+          {!facts.time && !showStatus && onTimeline && <span className="task-untimed">{zh ? '未定时' : 'Untimed'}</span>}
+          {projectInRail && project}
+        </div>
+        <div className="task-caption">
+          {facts.deadline && <span className="task-deadline">{facts.deadline}</span>}
+          {!projectInRail && project}
+          {high && <span className={'task-importance' + (task.priority === 'urgent' ? ' is-danger' : '')} title={tr(locale, 'priority') + ' · ' + formatPriorityLabel(task.priority, locale)}>
+            <Flag size={11} />{formatPriorityLabel(task.priority, locale)}
+          </span>}
+          {staleInputs && <span className="input-warning-pill">{zh ? '输入已变化' : 'Inputs changed'}</span>}
+          {isCurrentConversation && <span className="current-session-pill" data-testid={'current-session-pill-' + task.id}>{tr(locale, 'currentSessionBadge')}</span>}
+          {showSchedule &&
+            <ScheduleMicroBadge task={task} locale={locale} now={now} />}
+          {isActivePhase && elapsedText && !list && <span className="task-elapsed" data-testid={'elapsed-' + task.id}><Timer size={11} />{elapsedText}</span>}
+          {!list && !compact && !pool && !!rollup.total && !receipt && !nextOpenSubgoal && <span className="task-progress">{rollup.done}/{rollup.total}</span>}
+          {list && ledger && <span className="list-row-meta">
+            <span className="subtitle-ellipsis" title={ledger}>{ledger}</span>
+          </span>}
+          {surface === 'lane' && !compact && fileCount > 0 && <span data-testid={'card-file-count-' + task.id}><FileText size={11} />{fileCount} {zh ? '产出' : tr(locale, 'fileChangesCount')}</span>}
+        </div>
+        {handle}
+        <div className="task-tools"><CardTools task={task} /></div>
+      </div>
+      <div className="task-quick" onPointerDown={e => e.stopPropagation()} onClick={e => e.stopPropagation()} inert={picking}>
+        {showDraft && (
+          <button type="button" className="quiet-pool-action-btn is-approve" aria-label={tr(locale, 'approveDraft')}
+            title={tr(locale, 'approveDraft')} data-testid={(pool ? 'quiet-approve-draft-' : 'card-approve-draft-') + task.id}
+            onClick={() => onApproveDraft(task)}>
+            <Check size={12} />{zh ? '通过' : 'Approve'}
+          </button>
+        )}
+        {pool && !archived && !later && !compact && <TodayButton task={task} now={now} locale={locale} onToggle={onTogglePin} text={pool} />}
+        {utilities}
+      </div>
+      <div className="task-context">
+        {!list && <>
+          {model && (isActivePhase || inbox) && <div className="task-model" title={model}>{model}</div>}
+          {!compact && !pool && receiptLineText && (
+            <div className={`task-summary${focus ? ' focus-row-subtitle' : ''}${showSummary ? '' : ' is-secondary'}`}
+              title={receiptLineText}
+              data-testid={(receipt || inbox ? focus ? 'focus-receipt-' : 'card-receipt-' : 'card-subtext-') + task.id}>
+              {receipt?.source === 'ai' && <span className="receipt-tag"><Bot size={11} />{tr(locale, 'aiReceiptTag')}</span>}
+              <span className={'subtitle-ellipsis' + (receipt?.source === 'error' ? ' receipt-err-text' : '')}>{receiptLineText}</span>
+              {focus && telemetry && <span className="task-telemetry">{telemetry}</span>}
             </div>
-          )
-        })()
-      ) : (
-        !compact && (safeBlocked || safeNext || safeDesc) && (
-          <div
-            className="card-subtext"
-            title={safeBlocked || safeNext || safeDesc}
-            data-testid={`card-subtext-${task.id}`}
-          >
-            {safeBlocked || safeNext || safeDesc}
-          </div>
-        )
-      )}
-
-      {nextOpenSubgoal && (
-        <div className="card-subtext card-next-subgoal" title={nextOpenSubgoal.title}>
-          ↳ {rollup.done}/{rollup.total}: {nextOpenSubgoal.title}
-        </div>
-      )}
-
-      <div className={`card-footer-row${reviewDraft ? ' has-draft-action' : ''}`}>
-        <div className="card-footer-left">
-          {rollup.total > 0 && (
-            <span className="mini-progress-wrap">
-              <span className="mini-progress-track">
-                <span className="mini-progress-fill" style={{ width: `${pct}%` }} />
-              </span>
-              <span>
-                {rollup.done}/{rollup.total}
-              </span>
-            </span>
           )}
-          {!compact && fileCount > 0 && (
-            <span className="receipt-obj-chip tabular-nums" data-testid={`card-file-count-${task.id}`}>
-              <FileText size={10} aria-hidden="true" />
-              <span>{fileCount} {locale === 'zh' ? '产出' : tr(locale, 'fileChangesCount')}</span>
-            </span>
-          )}
-          {sandboxLabel && (isActivePhase || !compact) && (
-            <span className="badge card-worktree-badge" title={task.worktreePath || sandboxLabel}>
-              <GitBranch size={10} aria-hidden="true" />
-              <span>{sandboxLabel}</span>
-            </span>
-          )}
-          {dueInfo ? (
-            <span
-              className={dueInfo.isOverdue ? 'text-danger' : dueInfo.isSoon ? 'text-warn' : 'text-muted'}
-              style={{ fontSize: 11 }}
-            >
-              {dueInfo.text}
-            </span>
-          ) : reminderClock &&
-            taskKind === 'human' &&
-            !(!task.schedule && task.reminderAt !== undefined && (task.remindedAt === undefined || task.remindedAt < task.reminderAt)) ? (
-            <span className="text-muted tabular-nums" style={{ fontSize: 11 }}>
-              <Clock size={10} style={{ display: 'inline', verticalAlign: '-1px', marginRight: 3 }} />
-              {reminderClock}
-            </span>
-          ) : null}
-          <ScheduleMicroBadge task={task} locale={locale} now={now} />
-          {showWorkspaceTag && !wsBadge.isUnbound && (
-            <button
-              type="button"
-              className="ws-micro-tag"
-              title={task.workspacePath || wsBadge.label}
-              onPointerDown={(e) => e.stopPropagation()}
-              onClick={(e) => {
-                e.stopPropagation()
-                onFilterWorkspace(wsBadge.filterKey)
-              }}
-            >
-              {wsBadge.label}
-            </button>
-          )}
-        </div>
-        <div className="card-actions">
-          {reviewDraft && (
-            <button
-              type="button"
-              className="btn btn-xs btn-ok approve-card-draft"
-              data-testid={`card-approve-draft-${task.id}`}
-              title={`${tr(locale, 'approveDraft')} (A)`}
-              onPointerDown={(e) => e.stopPropagation()}
-              onClick={(e) => {
-                e.stopPropagation()
-                reviewDraft(task)
-              }}
-            >
-              <Check size={12} />
-              <span>{locale === 'zh' ? '通过草稿' : 'Approve draft'}</span>
-            </button>
-          )}
-          {isActivePhase && !compact && primaryConv && canJump && (
-            <button
-              type="button"
-              className="btn btn-xs btn-ghost card-active-jump-btn"
-              title={tr(locale, 'openSession')}
-              aria-label={tr(locale, 'openSession')}
-              onPointerDown={(e) => e.stopPropagation()}
-              onClick={(e) => {
-                e.stopPropagation()
-                triggerJump(primaryConv.conversationId)
-              }}
-            >
-              ↗
-            </button>
-          )}
-          <TodayButton task={task} locale={locale} now={now} />
-          <CardTools task={task} />
-        </div>
+          {nextOpenSubgoal && <div className="task-next" title={nextOpenSubgoal.title}>
+            ↳ {rollup.done}/{rollup.total}: {nextOpenSubgoal.title}
+          </div>}
+          {sandboxLabel && (isActivePhase || !compact) && <div className="task-branch" title={task.worktreePath || sandboxLabel}>
+            <GitBranch size={10} />{sandboxLabel}
+          </div>}
+        </>}
       </div>
-    </div>
+      {extra && (inbox || (isActivePhase && primaryConv && canJump)) && (
+        <div className="task-actions" onPointerDown={e => e.stopPropagation()} onClick={e => e.stopPropagation()} inert={picking}>
+          {inbox && needsPerm && onConfirmPermission && (
+            <button
+              type="button"
+              className="btn btn-xs btn-primary"
+              onClick={() => onConfirmPermission(task.id)}
+            >
+              <ShieldAlert size={11} />
+              <span>{tr(locale, 'confirmPermission')}</span>
+            </button>
+          )}
+
+          {primaryConv && canJump && (
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3, flexWrap: 'nowrap' }}>
+              <button
+                type="button"
+                className={`btn btn-xs${preferOpenSession ? ' btn-primary' : ''}`}
+                onClick={() => triggerJump(primaryConv.conversationId)}
+                title={primaryConv.title || primaryConv.conversationId}
+              >
+                <ExternalLink size={11} />
+                <span>{tr(locale, 'openSession')}</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-xs btn-ghost"
+                onClick={() => triggerJump(primaryConv.conversationId, { split: 'right' })}
+                aria-label={tr(locale, 'splitRight')}
+                title={`${tr(locale, 'splitRight')} · ${locale === 'zh' ? '右侧分屏对照查看此对话' : 'Compare conversation side-by-side'}`}
+              >
+                <Columns2 size={11} />
+              </button>
+            </span>
+          )}
+
+          {inbox && !staleInputs && !hasPendingPersonalWork(task) && !needsRangeRelease(task) && !needsPerm && !openExecution && !review?.needsInspection && rollup.requiredRemaining === 0 && (
+            isRecurringActiveSchedule(task) && (onAcceptScheduleCycle || onApproveAndClose) ? (
+              <button
+                type="button"
+                className="btn btn-xs btn-ok"
+                onClick={() => (onAcceptScheduleCycle ?? onApproveAndClose)!(task.id)}
+              >
+                <CheckCircle2 size={11} />
+                <span>{tr(locale, isPersonalRound(task) ? 'completeRound' : 'acceptRound')}</span>
+              </button>
+            ) : task.subPhase === 'review' && onApproveAndClose ? (
+              <button
+                type="button"
+                className="btn btn-xs btn-ok"
+                onClick={() => onApproveAndClose(task.id)}
+              >
+                <CheckCircle2 size={11} />
+                <span>{tr(locale, 'approveAndClose')}</span>
+              </button>
+            ) : null
+          )}
+        </div>
+      )}
+    </article>
   )
 }
 
-export function SortableTaskCard(props: TaskCardProps) {
-  const dragDisabled = usePicking() || hasOpenExecution(props.task)
-  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
-    id: props.task.id,
-    disabled: dragDisabled,
-    data: { task: props.task, phase: props.task.phase },
+/** Keep the row's real height in the sortable list, even when the text wraps.
+ * Do not let handles, selection boxes or action buttons start a second drag. */
+export function SortableTaskCard(props: TaskCardProps & { disabled?: boolean }) {
+  const picking = usePicking()
+  const focus = props.surface === 'focus'
+  const disabled = !!props.disabled || picking || taskLocked(props.task)
+  const drag = useSortable({
+    id: props.task.id, disabled: { draggable: disabled, droppable: picking }, data: { task: props.task, phase: props.task.phase },
+    transition: { duration: reducedMotion() ? 0 : 158, easing: ease },
+    animateLayoutChanges: () => false,
   })
+  useLanding(drag)
   const style: CSSProperties = {
-    transform: CSS.Transform.toString(transform),
-    transition,
+    transform: CSS.Translate.toString(drag.transform),
+    transition: drag.isSorting ? drag.transition : undefined,
   }
+  const handle = !disabled && (
+    <button type="button" ref={drag.setActivatorNodeRef}
+      className={'task-grip' + (focus ? ' focus-drag-handle' : '')}
+      {...drag.attributes} {...drag.listeners}
+      aria-label={focus ? tr(props.locale, 'reorderFocus') : props.locale === 'zh' ? '拖动卡片' : 'Drag task'}
+      title={props.locale === 'zh' ? '拖动排序，或按空格后用方向键移动' : 'Drag or use Space and arrow keys'}
+      onClick={e => e.stopPropagation()}>
+      <GripVertical size={13} />
+    </button>
+  )
   return (
-    <div
-      ref={setNodeRef}
-      style={style}
-      className={isDragging ? 'is-dragging' : undefined}
-      {...attributes}
-      role={undefined}
-      aria-label={props.task.title}
-      {...listeners}
-    >
-      <TaskCard {...props} interactiveWrapper={false} />
+    <div ref={drag.setNodeRef} style={style}
+      className={`task-sortable${focus ? ' focus-sortable' : ''}${drag.isDragging ? ' is-dragging' : ''}`}
+      onPointerDown={disabled || focus ? undefined : e => {
+        if (!(e.target as Element).closest('button,input,select,a,[role="menu"]') && e.pointerType !== 'touch') {
+          drag.listeners?.onPointerDown?.(e)
+        }
+      }}>
+      <TaskCard {...props} handle={handle} dragTitle={disabled ? undefined : e => {
+        e.stopPropagation()
+        drag.listeners?.onPointerDown?.(e)
+      }} />
     </div>
   )
 }

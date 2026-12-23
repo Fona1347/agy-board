@@ -53,6 +53,14 @@ export function isTaskSnoozed(task: TaskRecord, now: number): boolean {
   return task.userMarks?.snoozedUntil !== undefined && task.userMarks.snoozedUntil > now
 }
 
+// Keep an outstanding alert visible until it has actually been handled.
+// A previously acknowledged reminder must not mask the next deadline.
+export function pendingReminder(task: TaskRecord) {
+  if (task.reminderAt === undefined) return
+  if (task.remindedAt === undefined || task.remindedAt < task.reminderAt ||
+      (task.phase === 'needs_you' && task.subPhase === 'reminder_due')) return task.reminderAt
+}
+
 // "Today" is an explicit choice. A deadline can surface a task without
 // implicitly making that choice or making Remove from Today appear to fail.
 export function focusTodoSection(task: TaskRecord, now: number): 'today' | 'attention' | null {
@@ -61,7 +69,7 @@ export function focusTodoSection(task: TaskRecord, now: number): 'today' | 'atte
   if (task.userMarks?.pinnedAt !== undefined) return 'today'
   if (task.priority === 'urgent' || (task.dueAt !== undefined && task.dueAt <= now + FORTY_EIGHT_HOURS_MS)) return 'attention'
   const eod = endOfLocalDay(now)
-  if (task.reminderAt !== undefined && task.reminderAt <= eod) return 'attention'
+  if ((pendingReminder(task) ?? Infinity) <= eod || (task.schedule?.snoozedReminderAt ?? Infinity) <= eod) return 'attention'
   if (task.schedule?.enabled && task.schedule.nextRunAt !== undefined && task.schedule.nextRunAt <= eod) return 'attention'
   return null
 }
@@ -141,10 +149,29 @@ export function partitionFocusTasks(tasks: readonly TaskRecord[], now: number): 
 
 export function nextAttentionAt(task: TaskRecord, now: number): number | undefined {
   if (isTaskSnoozed(task, now)) return task.userMarks!.snoozedUntil
-  const times = [task.dueAt, task.reminderAt, task.schedule?.snoozedReminderAt,
+  if (task.dueAt !== undefined && task.dueAt < now) return task.dueAt
+  const times = [task.dueAt, pendingReminder(task), task.schedule?.snoozedReminderAt,
     task.schedule?.enabled ? task.schedule.nextRunAt ?? task.schedule.at : undefined]
     .filter((at): at is number => at !== undefined)
   return times.length ? Math.min(...times) : undefined
+}
+
+/** A manual sequence is a plan, not a change to deadlines. If it no longer
+ * represents time order there is no honest place for a now marker. */
+export function timelinePosition(items: readonly TaskRecord[], now: number) {
+  let prior = -Infinity
+  let firstFuture: string | undefined
+  let lastTimed: string | undefined
+  for (const task of items) {
+    const at = nextAttentionAt(task, now) ?? Infinity
+    if (at < prior) return
+    prior = at
+    if (!Number.isFinite(at)) continue
+    lastTimed = task.id
+    if (at >= now && firstFuture === undefined) firstFuture = task.id
+  }
+  if (firstFuture) return { id: firstFuture, edge: 'before' as const }
+  if (lastTimed) return { id: lastTimed, edge: 'after' as const }
 }
 
 export function splitQuietPool(tasks: readonly TaskRecord[], now: number) {

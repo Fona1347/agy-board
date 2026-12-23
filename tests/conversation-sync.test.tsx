@@ -292,6 +292,37 @@ describe('Conversation-synced Aux Pane & jump focus handoff', () => {
     expect(screen.getByTestId('task-detail-drawer')).toBeInTheDocument()
   })
 
+  it('keeps an unsaved detail when another chat focus signal arrives, and ignores its replay', async () => {
+    const first = makeTask({ id: 'edit', title: 'Keep editing' })
+    const other = makeTask({ id: 'other', title: 'Another task' })
+    const snap = makeSnapshot([first, other])
+    let focus = { taskId: first.id, nonce: 'open', ts: Date.now() }
+    window.sidecar = {
+      getWorkspaceUris: async () => [],
+      onWorkspaceChange: () => () => {},
+      fetch: vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.includes('/api/revision')) return Response.json({ revision: 1, serverTime: Date.now(), focus })
+        if (url.includes('/api/snapshot')) return Response.json(snap)
+        return Response.json({ task: url.includes('/other') ? other : first, events: [] })
+      }),
+    }
+    render(<App />)
+    const title = await screen.findByDisplayValue(first.title)
+    fireEvent.change(title, { target: { value: 'Do not lose this' } })
+    focus = { taskId: other.id, nonce: 'while-editing', ts: Date.now() }
+    fireEvent.focus(window)
+    await waitFor(() => expect(sessionStorage.getItem('agy-board:lastHandledFocusNonce')).toBe(focus.nonce))
+    expect(screen.getByTestId('task-detail-drawer')).toHaveAttribute('data-detail-id', first.id)
+    expect(title).toHaveValue('Do not lose this')
+    fireEvent.click(screen.getByTestId('cancel-title-btn'))
+    fireEvent.focus(window)
+    expect(screen.getByDisplayValue(first.title)).toBe(title)
+    focus = { ...focus, nonce: 'after-cancel' }
+    fireEvent.focus(window)
+    expect(await screen.findByDisplayValue(other.title)).toBeVisible()
+  })
+
   it('sends a conversation-scoped focus handoff on Open Session click and applies it only in the matching Aux Pane', async () => {
     const tShared1 = makeTask({
       id: 't-shared-1',

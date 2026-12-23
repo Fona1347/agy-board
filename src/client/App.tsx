@@ -81,7 +81,8 @@ import {
 } from './components/ScheduleComposer.tsx'
 import { StatusGlyph } from './components/StatusGlyph.tsx'
 import { PopoverMenu, type PopoverMenuOption } from './components/PopoverMenu.tsx'
-import { TaskDetailDrawer, TaskDetailView } from './components/TaskDetailDrawer.tsx'
+import { MIN_SPLIT_WIDTH, TaskWorkspace } from './components/TaskWorkspace.tsx'
+import { TaskDetailView } from './components/TaskDetailDrawer.tsx'
 import { ThemeStudioPopover, getPresetBadgeLabel } from './components/ThemeStudioPopover.tsx'
 import { readInitialLocale, tr, type Locale } from './i18n.ts'
 import {
@@ -280,6 +281,27 @@ function saveLastHandledFocusNonce(nonce: string): void {
   }
 }
 
+// Snapshot polling can return an unchanged revision across midnight. Advance
+// the server clock locally without fetching or rewriting any task timestamps.
+function useBoardClock(serverTime: number | undefined) {
+  const [tick, setTick] = useState<{ base: number; time: number }>()
+  useEffect(() => {
+    if (serverTime === undefined) return
+    const started = Date.now()
+    let timer: ReturnType<typeof setTimeout>
+    const schedule = (time: number) => {
+      timer = setTimeout(() => {
+        const current = serverTime + (Date.now() - started)
+        setTick({ base: serverTime, time: current })
+        schedule(current)
+      }, 60_000 - time % 60_000)
+    }
+    schedule(serverTime)
+    return () => clearTimeout(timer)
+  }, [serverTime])
+  return tick && tick.base === serverTime ? tick.time : serverTime ?? Date.now()
+}
+
 export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
   const shellRef = useRef<HTMLDivElement>(null)
   const revisionRef = useRef<number>(initialSnapshot?.revision ?? 0)
@@ -291,7 +313,10 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
   const lastHandledFocusNonceRef = useRef<string | null>(readLastHandledFocusNonce())
 
   const [snapshot, setSnapshot] = useState<BoardSnapshot | null>(initialSnapshot ?? null)
-  const [pendingFocusTaskId, setPendingFocusTaskId] = useState<string | null>(readInitialUrlTaskId)
+  const [pendingFocus, setPendingFocus] = useState<{ id: string; announce: boolean } | null>(() => {
+    const id = readInitialUrlTaskId()
+    return id ? { id, announce: false } : null
+  })
   const [containerWidth, setContainerWidth] = useState<number>(() =>
     typeof window !== 'undefined' ? window.innerWidth : 1024,
   )
@@ -344,6 +369,10 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
   const focusDetail = useRef<string | null>(null)
   const returnToCard = useRef<string | null>(null)
   const openTaskDetail = useCallback((taskId: string) => {
+    if (detailDirty && taskId !== selectedTaskId) {
+      setToast({ message: tr(locale, 'savePlanFirst') })
+      return
+    }
     const active = shellRef.current?.ownerDocument.activeElement
     const keepListFocus = active?.matches('.list-master-detail:not(.is-narrow) .list-master-pane')
     focusDetail.current = active && shellRef.current?.contains(active) && !keepListFocus ? taskId : null
@@ -351,7 +380,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
     setShowArchived(target?.archivedAt !== undefined)
     setUserDrilledIn(true)
     setSelectedTaskId(taskId)
-  }, [])
+  }, [detailDirty, locale, selectedTaskId])
 
   const closeTaskDetail = useCallback(() => {
     const shell = shellRef.current
@@ -364,7 +393,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
     setDetailDirty(false)
     setSelectedTaskId(null)
   }, [])
-  const [kanbanDetailPinned, setKanbanDetailPinned] = useState(false)
+  const singlePane = containerWidth < MIN_SPLIT_WIDTH
   const [showNewModal, setShowNewModal] = useState(false)
   const [newTaskDefaults, setNewTaskDefaults] = useState<{
     workspaceId?: string
@@ -438,14 +467,22 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
   }, [snapshot])
 
   useEffect(() => {
-    if (!pendingFocusTaskId || !snapshot) return
-    const target = snapshot.tasks.find((t) => t.id === pendingFocusTaskId)
+    if (!pendingFocus || !snapshot) return
+    // A chat handoff can arrive while the user is typing, even before the
+    // target's snapshot arrives. Consume it once, without a delayed switch.
+    if (detailDirty && selectedTaskId !== pendingFocus.id) {
+      setPendingFocus(null)
+      showToast(tr(locale, 'savePlanFirst'))
+      return
+    }
+    const target = snapshot.tasks.find(t => t.id === pendingFocus.id)
     if (!target) return
     setShowArchived(target.archivedAt !== undefined)
     setUserDrilledIn(true)
     setSelectedTaskId(target.id)
-    setPendingFocusTaskId(null)
-  }, [pendingFocusTaskId, snapshot])
+    setPendingFocus(null)
+    if (pendingFocus.announce) showToast(locale === 'zh' ? `已定位到任务：${target.title}` : `Focused task: ${target.title}`)
+  }, [pendingFocus, snapshot, selectedTaskId, detailDirty, locale, showToast])
 
   useEffect(() => {
     if (!showFilterPopover) return
@@ -570,13 +607,10 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
   }
 
   const setViewMode = (next: BoardViewMode) => {
-    if (showArchived) {
+    if (showArchived || next !== viewMode) {
       if (detailDirty) return showToast(tr(locale, 'savePlanFirst'))
       setShowArchived(false)
       closeTaskDetail()
-    }
-    if (viewMode === 'list' && next !== 'list') {
-      setSelectedTaskId(null)
     }
     setViewModeState(next)
     try {
@@ -687,18 +721,8 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
         saveLastHandledFocusNonce(focus.nonce)
         if (nowRef - focus.ts > FOCUS_REQUEST_TTL_MS) return
       }
-      setPendingFocusTaskId(focus.taskId)
-      const currentTasks = snapshotRef.current?.tasks ?? []
-      const existing = currentTasks.find((t) => t.id === focus.taskId)
-      if (existing) {
-        setShowArchived(existing.archivedAt !== undefined)
-        setUserDrilledIn(true)
-        setSelectedTaskId(existing.id)
-        setPendingFocusTaskId(null)
-        showToast(locale === 'zh' ? `已定位到任务：${existing.title}` : `Focused task: ${existing.title}`)
-      } else {
-        void fetchSnapshot()
-      }
+      setPendingFocus({ id: focus.taskId, announce: true })
+      if (!snapshotRef.current?.tasks.some(t => t.id === focus.taskId)) void fetchSnapshot()
     }
     const checkRevisionAndHostTheme = () => {
       const detectedConv = readHostConversationId()
@@ -783,7 +807,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
         document.removeEventListener('visibilitychange', onVisible)
       }
     }
-  }, [fetchSnapshot, initialSnapshot, demoMode, locale, showToast, beginThemeRead])
+  }, [fetchSnapshot, initialSnapshot, demoMode, beginThemeRead])
 
   const activeHostMode = polledHostTheme ?? snapshot?.hostTheme ?? null
   const pinnedHostTheme =
@@ -1003,7 +1027,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
 
   useEffect(() => {
     if (!currentConversationId || !followConversation || demoMode || !snapshot || showArchived) return
-    if (pendingFocusTaskId || detailDirty) return
+    if (pendingFocus || detailDirty) return
     if (autoSyncedConvRef.current === currentConversationId) return
     const top = conversationMatches[0]
     if (!top) return
@@ -1014,7 +1038,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
     const target = allTasks.find((t) => t.id === top.taskId)
     if (!target) return
     autoSyncedConvRef.current = currentConversationId
-    if (containerWidth < 820 && viewMode === 'focus' && !userDrilledIn) {
+    if (singlePane && !userDrilledIn) {
       // Narrow Aux Pane: keep FocusView list visible & rely on Current Session Bar until user clicks
       return
     }
@@ -1023,14 +1047,14 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
     }
   }, [
     allTasks,
-    containerWidth,
+    singlePane,
     conversationMatches,
     currentConversationId,
     demoMode,
     detailDirty,
     followConversation,
     showArchived,
-    pendingFocusTaskId,
+    pendingFocus,
     selectedTaskId,
     snapshot,
     userDrilledIn,
@@ -1210,7 +1234,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
       ? activeWorkspaceLabel || normalizeFsPath(workspaceFilter.replace(/^path:/, ''))
       : tr(locale, 'allWorkspaces')
 
-  const now = snapshot?.serverTime ?? Date.now()
+  const now = useBoardClock(snapshot?.serverTime)
   const dueReminderTasks = useMemo(
     () =>
       allTasks.filter(
@@ -1258,6 +1282,8 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
   }, [dispatchRequest, dispatchConfirmTask])
 
   const enterDemoSandbox = useCallback(() => {
+    if (detailDirty) return showToast(tr(locale, 'savePlanFirst'))
+    setPendingFocus(null)
     preSandboxStateRef.current = {
       snapshot,
       workspaceFilter,
@@ -1285,7 +1311,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
     setSnapshot(ctrl.getSnapshot())
     setShowFilterPopover(false)
     showToast(tr(locale, 'demoSandboxEntered'))
-  }, [discardPendingReads, locale, onlyScheduled, onlyThisWorkspace, search, selectedTag, showArchived, showToast, snapshot, workspaceFilter])
+  }, [detailDirty, discardPendingReads, locale, onlyScheduled, onlyThisWorkspace, search, selectedTag, showArchived, showToast, snapshot, workspaceFilter])
 
   const resetDemoSandbox = useCallback(() => {
     if (!demoControllerRef.current) return
@@ -1425,7 +1451,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
   const handleAlertStartSession = async (task: TaskRecord) => {
     if (hasPendingEdit(task.id)) return
     if (!task.workspacePath && !task.workspaceId) {
-      setSelectedTaskId(task.id)
+      openTaskDetail(task.id)
       return
     }
     try {
@@ -1658,7 +1684,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
   )
 
   const isDetailVisible = Boolean(
-    selectedTask && (viewMode !== 'focus' || containerWidth >= 820 || userDrilledIn || detailDirty),
+    selectedTask && (!singlePane || userDrilledIn || detailDirty),
   )
 
   // Only follow a user opening a card. A background conversation match must not take focus from chat.
@@ -2119,6 +2145,8 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
         boardRef={shellRef} detail={isDetailVisible ? selectedTask : null}
         tasks={filteredTasks} locale={locale} list={viewMode === 'list'} now={now}
         workspaces={sortedWorkspaces} archived={showArchived}
+        onSnoozeTask={handleSnoozeTask} onToggleIgnore={handleToggleIgnore} onTogglePin={handleTogglePin}
+        onToggleTodoSubPhase={handleToggleTodoSubPhase}
         scope={JSON.stringify([viewMode, demoMode, showArchived, search, onlyThisWorkspace, workspaceFilter, onlyScheduled, selectedTag])}
         onUndo={pushUndo} onToast={showToast} hasPendingEdit={hasPendingEdit}
         onChanged={async (ids) => {
@@ -2129,11 +2157,11 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
       {/* Single-Row Quiet Workbench Toolbar */}
       <header id="board-topbar" className="board-header">
         <div className="header-left">
-          <span className="brand-title">{tr(locale, 'todosTitle')}</span>
           <div className="view-tabs" role="tablist" aria-label="View mode">
             <button
               type="button"
               className={`view-tab-btn${viewMode === 'focus' ? ' is-active' : ''}`}
+              aria-pressed={viewMode === 'focus'}
               onClick={() => setViewMode('focus')}
             >
               <Target size={13} />
@@ -2142,6 +2170,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
             <button
               type="button"
               className={`view-tab-btn${viewMode === 'kanban' ? ' is-active' : ''}`}
+              aria-pressed={viewMode === 'kanban'}
               onClick={() => setViewMode('kanban')}
             >
               <Columns3 size={13} />
@@ -2150,6 +2179,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
             <button
               type="button"
               className={`view-tab-btn${viewMode === 'list' && !showArchived ? ' is-active' : ''}`}
+              aria-pressed={viewMode === 'list' && !showArchived}
               onClick={() => setViewMode('list')}
             >
               <List size={13} />
@@ -2159,7 +2189,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
         </div>
 
         <div className="header-right">
-          {(!isDetailVisible || (viewMode === 'list' && containerWidth >= 740)) && <OrganizeButton />}
+          {(!isDetailVisible || !singlePane) && <OrganizeButton />}
           <button type="button" className={`icon-btn archive-box-trigger${showArchived ? ' is-active' : ''}`}
             aria-label={tr(locale, 'archiveBox')} title={tr(locale, 'archiveBox') + ' (B)'} aria-keyshortcuts="B"
             aria-pressed={showArchived} onClick={toggleArchiveBox}>
@@ -2201,7 +2231,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
           ) : (
             <button
               type="button"
-              className={`icon-btn${showNarrowSearch || search ? ' is-active' : ''}`}
+              className={`icon-btn header-search-toggle${showNarrowSearch || search ? ' is-active' : ''}`}
               onClick={() => setShowNarrowSearch((v) => !v)}
               aria-label={tr(locale, 'searchPlaceholder')}
               title={tr(locale, 'searchPlaceholder')}
@@ -2287,6 +2317,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
           {!showArchived && <button
             type="button"
             className="btn btn-primary"
+            aria-label={tr(locale, 'newTask')} title={tr(locale, 'newTask')}
             onClick={() => {
               setNewTaskDefaults(resolveNewTaskDefaultsFromFilter())
               setShowNewModal(true)
@@ -2866,7 +2897,7 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
         </div>
       )}
 
-      {!showArchived && primaryConversationTask && !demoMode && (selectedTaskId !== primaryConversationTask.id || (viewMode === 'focus' && containerWidth < 820 && !(userDrilledIn || detailDirty))) && (
+      {!showArchived && primaryConversationTask && !demoMode && (selectedTaskId !== primaryConversationTask.id || !isDetailVisible) && (
         <div className="current-session-bar" data-testid="current-session-bar">
           <div className="current-session-bar-main">
             <span className="current-session-pill">
@@ -2917,150 +2948,109 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
         </div>
       )}
 
-      <main
-        className={`board-main${viewMode === 'list' ? ' is-list-mode' : ''}${
-          viewMode === 'kanban' && selectedTask && containerWidth >= 1160 && kanbanDetailPinned
-            ? ' is-split'
-            : ''
-        }${viewMode === 'focus' && selectedTask && containerWidth < 820 && (userDrilledIn || detailDirty) ? ' is-drill-mode' : ''}`}
-      >
-        {viewMode === 'focus' && !(selectedTask && containerWidth < 820 && (userDrilledIn || detailDirty)) && (
-          <FocusView
-            searching={!!search.trim()}
-            tasks={filteredTasks}
-            locale={locale}
-            sessionDefaultPermission={sessionDefaultPermission}
-            now={now}
-            showWorkspaceTag
-            currentConversationTaskIds={currentConversationTaskIds}
-            onOpenTask={openTaskDetail}
-            onFilterWorkspace={(key) => {
-              const normalized = normalizeCardWorkspaceFilter(key)
-              setOnlyThisWorkspace(false)
-              setWorkspaceFilter((cur) => (normalizeCardWorkspaceFilter(cur) === normalized ? '' : normalized))
-            }}
-            onToggleManualComplete={(t) => void handleToggleManualComplete(t)}
-            onToggleIgnore={(id, ignore) => void handleToggleIgnore(id, ignore)}
-            onTogglePin={(id, pin) => void handleTogglePin(id, pin)}
-            onSnoozeTask={(id, until) => void handleSnoozeTask(id, until)}
-            onJump={(cid, opts) => void handleJump(cid, opts)}
-            onJumpTask={(taskId, cid, opts) => void handleJump(cid, { ...opts, taskId })}
-            onConfirmPermission={(id) => void handleConfirmPermission(id)}
-            onApproveAndClose={(id) => void handleApproveAndClose(id)}
-            onApproveDraft={(t) => void handleApproveDraftToReady(t)}
-            onAcceptScheduleCycle={(id) => void handleAcceptScheduleCycle(id)}
-            manualOrder={snapshot?.cardOrders?.focus}
-            onReorderTodo={(ids, reset) => handleReorderPhase('focus', 'todo', ids, reset)}
-          />
+      <main className="board-main is-collection">
+        {viewMode !== 'list' && (
+          <TaskWorkspace taskId={isDetailVisible ? selectedTask?.id : undefined} narrow={singlePane}
+            detail={isDetailVisible && selectedTask && (
+              <TaskDetailView
+                key={selectedTask.id}
+                boardRevision={snapshot?.revision}
+                task={selectedTask}
+                allTasks={allTasks}
+                locale={locale}
+                workspaces={sortedWorkspaces}
+                recentConversations={snapshot?.recentConversations ?? []}
+                sessionDefaultPermission={sessionDefaultPermission}
+                autoOpenSession={autoOpenSession}
+                defaultTimeZone={snapshot?.timeZone}
+                isCurrentConversation={currentConversationTaskIds.has(selectedTask.id)}
+                variant="inline"
+                showBackButton
+                backLabel={viewMode === 'focus'
+                  ? locale === 'zh' ? '返回焦点' : 'Back to Focus'
+                  : locale === 'zh' ? '返回看板' : 'Back to Kanban'}
+                onSelectTaskId={openTaskDetail}
+                onDeriveFollowUp={handleDeriveFollowUp}
+                onPushUndo={pushUndo}
+                onDirtyChange={setDetailDirty}
+                onClose={closeTaskDetail}
+                onTaskUpdated={fetchSnapshot}
+                onToast={showToast}
+              />
+            )}>
+            {viewMode === 'focus' ? (
+              <FocusView
+                selectedTaskId={isDetailVisible ? selectedTaskId : null}
+                searching={!!search.trim()}
+                tasks={filteredTasks}
+                locale={locale}
+                sessionDefaultPermission={sessionDefaultPermission}
+                now={now}
+                showWorkspaceTag
+                currentConversationTaskIds={currentConversationTaskIds}
+                onOpenTask={openTaskDetail}
+                onFilterWorkspace={(key) => {
+                  const normalized = normalizeCardWorkspaceFilter(key)
+                  setOnlyThisWorkspace(false)
+                  setWorkspaceFilter((cur) => (normalizeCardWorkspaceFilter(cur) === normalized ? '' : normalized))
+                }}
+                onToggleManualComplete={(t) => void handleToggleManualComplete(t)}
+                onToggleIgnore={(id, ignore) => void handleToggleIgnore(id, ignore)}
+                onTogglePin={(id, pin) => void handleTogglePin(id, pin)}
+                onJump={(cid, opts) => void handleJump(cid, opts)}
+                onJumpTask={(taskId, cid, opts) => void handleJump(cid, { ...opts, taskId })}
+                onConfirmPermission={(id) => void handleConfirmPermission(id)}
+                onApproveAndClose={(id) => void handleApproveAndClose(id)}
+                onApproveDraft={(t) => void handleApproveDraftToReady(t)}
+                onAcceptScheduleCycle={(id) => void handleAcceptScheduleCycle(id)}
+                manualOrder={snapshot?.cardOrders?.focus}
+                onReorderTodo={(ids, reset) => handleReorderPhase('focus', 'todo', ids, reset)}
+              />
+            ) : (
+              <KanbanView
+                searching={!!search.trim()}
+                tasks={filteredTasks}
+                workspaces={sortedWorkspaces}
+                activeWorkspacePaths={
+                  demoMode ? snapshot?.activeWorkspacePaths ?? [] : activeWorkspacePaths
+                }
+                selectedTaskId={selectedTaskId}
+                locale={locale}
+                layoutTier={layoutTier}
+                sessionDefaultPermission={sessionDefaultPermission}
+                maxConcurrentLaunches={snapshot?.maxConcurrentLaunches ?? 3}
+                now={now}
+                showWorkspaceTag
+                currentConversationTaskIds={currentConversationTaskIds}
+                onOpenTask={openTaskDetail}
+                onFilterWorkspace={(key) => {
+                  const normalized = normalizeCardWorkspaceFilter(key)
+                  setOnlyThisWorkspace(false)
+                  setWorkspaceFilter((cur) => (normalizeCardWorkspaceFilter(cur) === normalized ? '' : normalized))
+                }}
+                onToggleManualComplete={(t) => void handleToggleManualComplete(t)}
+                onJump={(cid, opts) => void handleJump(cid, opts)}
+                onJumpTask={(taskId, cid, opts) => void handleJump(cid, { ...opts, taskId })}
+                onConfirmPermission={(id) => void handleConfirmPermission(id)}
+                onApproveAndClose={(id) => void handleApproveAndClose(id)}
+                onApproveDraft={(t) => void handleApproveDraftToReady(t)}
+                onAcceptScheduleCycle={(id) => void handleAcceptScheduleCycle(id)}
+                onMovePhase={(id, phase, order) => void handleMovePhase(id, phase, order)}
+                cardOrders={snapshot?.cardOrders}
+                onReorderPhase={(phase, ids, reset) => handleReorderPhase('kanban', phase, ids, reset)}
+                onDispatchTask={handleKanbanDispatch}
+                onConfirmAndDispatch={handleKanbanConfirmAndDispatch}
+                onSwitchToList={(nextGroupBy) => {
+                  if (nextGroupBy) setListGroupBy(nextGroupBy)
+                  setViewMode('list')
+                }}
+              />
+            )}
+          </TaskWorkspace>
         )}
-
-        {viewMode === 'focus' && selectedTask && containerWidth < 820 && (userDrilledIn || detailDirty) && (
-          <div className="single-drill-pane">
-            <TaskDetailView
-              key={selectedTask.id}
-              boardRevision={snapshot?.revision}
-              task={selectedTask}
-              allTasks={allTasks}
-              locale={locale}
-              workspaces={sortedWorkspaces}
-              recentConversations={snapshot?.recentConversations ?? []}
-              sessionDefaultPermission={sessionDefaultPermission}
-              autoOpenSession={autoOpenSession}
-              defaultTimeZone={snapshot?.timeZone}
-              isCurrentConversation={currentConversationTaskIds.has(selectedTask.id)}
-              variant="inline"
-              showBackButton
-              backLabel={locale === 'zh' ? '返回焦点' : 'Back to Focus'}
-              onSelectTaskId={openTaskDetail}
-              onDeriveFollowUp={handleDeriveFollowUp}
-              onPushUndo={pushUndo}
-              onDirtyChange={setDetailDirty}
-              onClose={closeTaskDetail}
-              onTaskUpdated={fetchSnapshot}
-              onToast={showToast}
-            />
-          </div>
-        )}
-
-        {viewMode === 'kanban' && (
-          <div
-            className={
-              selectedTask && containerWidth >= 1160 && kanbanDetailPinned ? 'board-split-main' : undefined
-            }
-          >
-            <KanbanView
-              tasks={filteredTasks}
-              workspaces={sortedWorkspaces}
-              activeWorkspacePaths={
-                demoMode ? snapshot?.activeWorkspacePaths ?? [] : activeWorkspacePaths
-              }
-              selectedTaskId={selectedTaskId}
-              locale={locale}
-              layoutTier={layoutTier}
-              sessionDefaultPermission={sessionDefaultPermission}
-              maxConcurrentLaunches={snapshot?.maxConcurrentLaunches ?? 3}
-              now={now}
-              showWorkspaceTag
-              currentConversationTaskIds={currentConversationTaskIds}
-              onOpenTask={openTaskDetail}
-              onFilterWorkspace={(key) => {
-                const normalized = normalizeCardWorkspaceFilter(key)
-                setOnlyThisWorkspace(false)
-                setWorkspaceFilter((cur) => (normalizeCardWorkspaceFilter(cur) === normalized ? '' : normalized))
-              }}
-              onToggleManualComplete={(t) => void handleToggleManualComplete(t)}
-              onJump={(cid, opts) => void handleJump(cid, opts)}
-              onJumpTask={(taskId, cid, opts) => void handleJump(cid, { ...opts, taskId })}
-              onConfirmPermission={(id) => void handleConfirmPermission(id)}
-              onApproveAndClose={(id) => void handleApproveAndClose(id)}
-              onApproveDraft={(t) => void handleApproveDraftToReady(t)}
-              onAcceptScheduleCycle={(id) => void handleAcceptScheduleCycle(id)}
-              onMovePhase={(id, phase, order) => void handleMovePhase(id, phase, order)}
-              cardOrders={snapshot?.cardOrders}
-              onReorderPhase={(phase, ids, reset) => void handleReorderPhase('kanban', phase, ids, reset)}
-              onDispatchTask={handleKanbanDispatch}
-              onConfirmAndDispatch={handleKanbanConfirmAndDispatch}
-              onSwitchToList={(nextGroupBy) => {
-                if (nextGroupBy) setListGroupBy(nextGroupBy)
-                setViewMode('list')
-              }}
-            />
-          </div>
-        )}
-
-        {viewMode === 'kanban' && selectedTask && containerWidth >= 1160 && kanbanDetailPinned && (
-          <aside className="board-split-right">
-            <TaskDetailView
-              key={selectedTask.id}
-              boardRevision={snapshot?.revision}
-              task={selectedTask}
-              allTasks={allTasks}
-              locale={locale}
-              workspaces={sortedWorkspaces}
-              recentConversations={snapshot?.recentConversations ?? []}
-              sessionDefaultPermission={sessionDefaultPermission}
-              autoOpenSession={autoOpenSession}
-              defaultTimeZone={snapshot?.timeZone}
-              isCurrentConversation={currentConversationTaskIds.has(selectedTask.id)}
-              variant="inline"
-              showBackButton
-              backLabel={locale === 'zh' ? '返回看板' : 'Back to Kanban'}
-              showKanbanPin
-              kanbanDetailPinned
-              onToggleKanbanPin={() => setKanbanDetailPinned(false)}
-              onSelectTaskId={openTaskDetail}
-              onDeriveFollowUp={handleDeriveFollowUp}
-              onPushUndo={pushUndo}
-              onDirtyChange={setDetailDirty}
-              onClose={closeTaskDetail}
-              onTaskUpdated={fetchSnapshot}
-              onToast={showToast}
-            />
-          </aside>
-        )}
-
         {viewMode === 'list' && (
           <ListView
+            searching={!!search.trim()}
             tasks={filteredTasks}
             allTasks={allTasks}
             workspaces={sortedWorkspaces}
@@ -3071,8 +3061,9 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
             locale={locale}
             now={now}
             groupBy={listGroupBy}
-            isNarrow={containerWidth < 740}
-            selectedTask={selectedTask}
+            isNarrow={singlePane}
+            selectedTask={isDetailVisible ? selectedTask : null}
+            boardRevision={snapshot?.revision}
             currentConversationTaskIds={currentConversationTaskIds}
             sessionDefaultPermission={sessionDefaultPermission}
             autoOpenSession={autoOpenSession}
@@ -3145,44 +3136,6 @@ export function App({ initialSnapshot }: { initialSnapshot?: BoardSnapshot }) {
           }}
         />
       )}
-
-      {selectedTask &&
-        viewMode !== 'list' &&
-        !(viewMode === 'focus' && containerWidth < 820 && (userDrilledIn || detailDirty)) &&
-        !(viewMode === 'kanban' && containerWidth >= 1160 && kanbanDetailPinned) && (
-          <TaskDetailDrawer
-            key={selectedTask.id}
-            boardRevision={snapshot?.revision}
-            task={selectedTask}
-            allTasks={allTasks}
-            locale={locale}
-            workspaces={sortedWorkspaces}
-            recentConversations={snapshot?.recentConversations ?? []}
-            sessionDefaultPermission={sessionDefaultPermission}
-            autoOpenSession={autoOpenSession}
-            defaultTimeZone={snapshot?.timeZone}
-            isCurrentConversation={currentConversationTaskIds.has(selectedTask.id)}
-            onSelectTaskId={openTaskDetail}
-            onDeriveFollowUp={handleDeriveFollowUp}
-            onPushUndo={pushUndo}
-            onDirtyChange={setDetailDirty}
-            backLabel={
-              viewMode === 'kanban'
-                ? locale === 'zh'
-                  ? '返回看板'
-                  : 'Back to Kanban'
-                : locale === 'zh'
-                  ? '返回焦点'
-                  : 'Back to Focus'
-            }
-            showKanbanPin={viewMode === 'kanban' && containerWidth >= 1160}
-            kanbanDetailPinned={kanbanDetailPinned}
-            onToggleKanbanPin={() => setKanbanDetailPinned((v) => !v)}
-            onClose={closeTaskDetail}
-            onTaskUpdated={fetchSnapshot}
-            onToast={showToast}
-          />
-        )}
 
       {dispatchConfirmTask && (
         <div className="modal-backdrop" onClick={() => !dispatchConfirmBusy && setDispatchRequest(null)}>
