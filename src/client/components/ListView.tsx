@@ -2,7 +2,6 @@ import { TaskWorkspace } from './TaskWorkspace.tsx'
 import { useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
-  ChevronDown,
   ChevronRight,
   Circle,
   Clock,
@@ -732,18 +731,16 @@ function ListPane({
 
           {!showArchived && !selectedPlans && groupBy === 'workspace' && emptyWorkspaces.length > 0 && (
             <div className="list-group">
-              <button
-                type="button"
-                className="list-group-header"
-                onClick={() => setShowOtherWorkspaces((v) => !v)}
-              >
-                <span className="row-wrap">
-                  {showOtherWorkspaces ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+              <div className="list-group-header">
+                <button type="button" className="list-group-title-wrap" aria-expanded={showOtherWorkspaces}
+                  onClick={() => setShowOtherWorkspaces(v => !v)}>
+                  <FolderGit2 size={12} />
                   <span>{tr(locale, 'otherWorkspaces')}</span>
-                  <span className="kanban-section-count">{emptyWorkspaces.length}</span>
-                </span>
-              </button>
-              {showOtherWorkspaces && (
+                  <span className="kanban-count-pill tabular-nums">{emptyWorkspaces.length}</span>
+                  <ChevronRight className="group-caret" size={14} />
+                </button>
+              </div>
+              <Fold open={showOtherWorkspaces}>
                 <div className="list-group-items">
                   {emptyWorkspaces.map((ws) => {
                     const folders = collectWorkspaceFolders(ws)
@@ -767,7 +764,7 @@ function ListPane({
                     )
                   })}
                 </div>
-              )}
+              </Fold>
             </div>
           )}
         </div>

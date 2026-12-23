@@ -127,9 +127,9 @@ export function FocusView(props: FocusViewProps) {
         <TaskGroup name="today" today icon={Target} title={tr(locale, 'todayFocus')} items={today} {...todayFold}
           hint={<>
             <span className="group-date">{todayLabel}</span>
-            {todayFold.open && line && <span className="group-clock"><i />{zh ? '现在' : 'Now'} {clock}</span>}
+            {line && <span className="group-clock"><i />{zh ? '现在' : 'Now'} {clock}</span>}
           </>}
-          actions={todayFold.open && resetOrder(today)}>
+          actions={resetOrder(today)}>
           {!today.length ? <div className="collection-hint">{zh
             ? '从任务的「更多」菜单加入今日，安排今天要做的事。'
             : 'Use the More menu on a task to add it to Today.'}</div> : renderTimeline(today, 'today')}
@@ -140,7 +140,7 @@ export function FocusView(props: FocusViewProps) {
           <div className="task-stack">{needsYou.map(t => renderCard(t, 'waiting'))}</div>
         </TaskGroup>}
         {!!attention.length && <TaskGroup name="attention" items={attention} icon={Bell}
-          title={zh ? '提醒与截止' : 'Reminders & deadlines'} {...attentionFold} actions={attentionFold.open && resetOrder(reminders)}>
+          title={zh ? '提醒与截止' : 'Reminders & deadlines'} {...attentionFold} actions={resetOrder(reminders)}>
           {renderTimeline(reminders, 'attention')}
         </TaskGroup>}
         {!!inProgress.length && <TaskGroup name="progress" items={inProgress} icon={Activity}

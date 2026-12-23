@@ -148,9 +148,20 @@
   margin-inline: auto;
 }
 .agenda { padding: 22px 23px 44px; }
-.collection-fold[data-folding] { overflow: hidden; }
+/* Keep the 0fr track in layout even after the rows unmount. That makes the
+   endpoint stable and lets the browser reverse a partial fold in place. */
+.task-group, .list-group { --fold-motion: 210ms cubic-bezier(.32, 0, .24, 1); }
+.collection-fold {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
+  transition: grid-template-rows var(--fold-motion);
+}
+.collection-fold[aria-hidden="true"] { grid-template-rows: minmax(0, 0fr); }
+.collection-fold[aria-hidden="true"], .collection-fold[data-folding] { overflow: clip; }
+.collection-content { min-height: 0; min-width: 0; }
 .task-group { border-block-end: 1px solid var(--task-rule); }
-.task-group:has(> .group-line .group-toggle[aria-expanded=true]) { padding-bottom: 13px; }
+.task-group > .collection-fold > .collection-content { padding-bottom: 13px; }
 .group-line, .group-toggle, .group-clock, .collection-reset { display: flex; align-items: center; }
 .group-line { gap: 6px; }
 .group-line :is(h1,h2) { flex: 1; min-width: 0; padding: 0; margin: 0; }
@@ -187,7 +198,7 @@
   color: var(--warn-ink);
 }
 [data-group="waiting"] > .group-line .group-toggle > svg:first-child { color: var(--warn-ink); }
-.group-caret { flex: none; margin-inline-start: auto; transition: transform .17s ease; }
+.group-caret { flex: none; margin-inline-start: auto; transition: transform var(--fold-motion); }
 [aria-expanded=true] > .group-caret { transform: rotate(90deg); }
 .group-clock { color: var(--primary-ink); gap: 7px; margin-inline-start: auto; white-space: nowrap; }
 .group-clock i {
@@ -200,12 +211,15 @@
 }
 .group-clock + .group-caret { margin-inline-start: 1px; }
 .collection-reset { color: var(--fg-muted); font-size: 12px; gap: 4px; padding: 6px; border-radius: 6px; }
+/* Reserve the same space so folding never moves the caret under the pointer. */
+.focus-scroll .group-line:has(.group-toggle[aria-expanded="false"]) .collection-reset { visibility: hidden; }
 .collection-reset:hover { color: var(--primary-ink); background: var(--primary-soft); }
 .collection-hint { padding: 6px 12px 15px; font-size: 12px; color: var(--fg-muted); line-height: 1.6; }
 .task-storage { padding-inline-start: 13px; }
 .task-storage .group-toggle { min-height: 42px; }
 .task-storage .group-label { font-size: 13px; }
-.task-storage .task-group:last-child { border-bottom: none; padding-bottom: 0; }
+.task-storage .task-group:last-child { border-bottom: none; }
+.task-storage .task-group:last-child > .collection-fold > .collection-content { padding-bottom: 0; }
 .task-stack { position: relative; }
 .task-sortable { position: relative; }
 .task-sortable:is(:focus-within,:hover) { z-index: 1; }
@@ -655,7 +669,7 @@ button.task-project:hover { text-decoration: underline; color: var(--primary-ink
   border: 1px solid var(--task-line);
   border-radius: 11px;
 }
-.flow-grid > .task-group:has(> .group-line .group-toggle[aria-expanded=true]) { padding-bottom: 8px; }
+.flow-grid > .task-group > .collection-fold > .collection-content { padding-bottom: 2px; }
 .flow-grid .group-toggle { padding: 7px 5px; min-height: 42px; gap: 6px; }
 .flow-grid .group-toggle .group-label {
   flex: 0 1 auto;

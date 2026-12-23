@@ -7,38 +7,41 @@ export function reducedMotion() {
   return typeof window === 'undefined' || !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
 }
 
-/** Measure the real height (including wrapped titles). A second click reverses
- * from the current frame. Folded rows immediately leave keyboard navigation. */
+/** The grid owns the entire transition, including its resting height. Keep
+ * rows mounted only until the close finishes. A reversal cancels the previous
+ * cleanup, so an old finish event can never hide a reopened group. */
 export function Fold({ open, id, children }: { open: boolean; id?: string; children: ReactNode }) {
   const [present, setPresent] = useState(open)
   const ref = useRef<HTMLDivElement>(null)
   const previous = useRef(open)
-  const current = useRef<Animation | null>(null)
+
   useLayoutEffect(() => {
     const el = ref.current
     if (!el || previous.current === open) return
     previous.current = open
-    const from = current.current || !open ? el.getBoundingClientRect().height : 0
-    current.current?.cancel()
-    const to = open ? el.getBoundingClientRect().height : 0
-    const finish = () => {
-      delete el.dataset.folding
+    const motion = el.getAnimations?.().find(a =>
+      'transitionProperty' in a && a.transitionProperty === 'grid-template-rows')
+    if (!motion) {
       setPresent(open)
-      current.current = null
+      return
     }
-    if (!el.animate || reducedMotion() || from === to) return finish()
+    if (open) setPresent(true)
     el.dataset.folding = 'true'
-    setPresent(true)
-    const animation = el.animate([
-      { height: from + 'px', opacity: from ? 1 : 0 },
-      { height: to + 'px', opacity: open ? 1 : 0 },
-    ], { duration: open ? 202 : 175, easing: ease })
-    current.current = animation
-    animation.onfinish = () => { if (current.current === animation) finish() }
+    let active = true
+    const finish = () => {
+      if (!active) return
+      delete el.dataset.folding
+      if (!open) setPresent(false)
+    }
+    motion.finished.then(finish, finish)
+    return () => {
+      active = false
+      delete el.dataset.folding
+    }
   }, [open])
-  useLayoutEffect(() => () => current.current?.cancel(), [])
-  return <div className="collection-fold" id={id} ref={ref} hidden={!open && !present} aria-hidden={!open} inert={!open}>
-    {(open || present) && children}
+
+  return <div className="collection-fold" id={id} ref={ref} aria-hidden={!open} inert={!open}>
+    <div className="collection-content">{(open || present) && children}</div>
   </div>
 }
 
