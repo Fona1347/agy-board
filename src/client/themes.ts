@@ -439,24 +439,27 @@ const extraFamilies: ReadonlyArray<readonly [ExtraFamily, string, PaletteSeeds, 
   ['owl', 'Owl', ['#FBFBFB', '#403F53', '#626279', '#4876D6'], ['#011627', '#D6DEEB', '#9EB2C3', '#82AAFF']],
   ['rosepine', 'Rosé Pine', ['#FAF4ED', '#575279', '#797593', '#B4637A'], ['#191724', '#E0DEF4', '#908CAA', '#EBBCBA']],
   ['claude', 'Claude', ['#FAFAF8', '#2A2A28', '#5C5C56', '#C2613A'], ['#1F1F1E', '#C3C1BA', '#B7B5A6', '#D87757']],
-  ['maple', 'Maple', ['#F8FAF6', '#253326', '#526352', '#426B35'], ['#1C201D', '#E0E8DF', '#A6B3A5', '#8DBE74']],
+  ['maple', 'Maple', ['#FBFBFC', '#394554', '#606B7A', '#426B35'], ['#202022', '#D1D8E2', '#A6AFBC', '#8DBE74']],
   ['xcode', 'Xcode', ['#FFFFFF', '#000000', '#505055', '#128CFF'], ['#232222', '#DCDCDC', '#BBBBBB', '#128CFF']],
 ]
 
 // A family can opt into distinct hover, selection and status colors. Keep the
 // board's navigation accent separate from success, urgency and human attention.
 type ThemeDetails = Pick<ThemePreset, 'ok' | 'active' | 'warn' | 'human' | 'danger'> & {
+  canvasTint: number
+  sectionTint: number
+  paperTint: number
   hoverTint: number
   selectionTint: number
 }
 const detailsByPreset: Partial<Record<ThemePresetId, ThemeDetails>> = {
   'maple-light': {
     ok: '#087466', active: '#29639E', warn: '#995108', human: '#71529B', danger: '#B7383E',
-    hoverTint: 0.065, selectionTint: 0.16,
+    canvasTint: 0.025, sectionTint: 0.065, paperTint: 0.004, hoverTint: 0.04, selectionTint: 0.145,
   },
   'maple-dark': {
     ok: '#5BD2BD', active: '#89BDF7', warn: '#F0BC6C', human: '#C4A9F5', danger: '#FF8D8A',
-    hoverTint: 0.085, selectionTint: 0.22,
+    canvasTint: 0.012, sectionTint: 0.06, paperTint: 0.016, hoverTint: 0.055, selectionTint: 0.175,
   },
 }
 
@@ -750,14 +753,15 @@ export function computeThemeTokens(options: {
   const s2HoverRgb = isDark ? mixRgb(s2Rgb, [255, 255, 255], 0.08) : mixRgb(s2Rgb, fgRawRgb, 0.04)
   const railRgb = isDark ? mixRgb(bgRgb, [0, 0, 0], 0.28) : mixRgb(bgRgb, fgRawRgb, 0.05)
 
-  // Preserve the canvas when following the host or using a custom background.
-  // Tint the space between cards and group headers, leaving status hues independent.
+  // Maple uses a neutral canvas and reserves stronger color for interaction.
+  // Start from its background so reducing the tint does not darken the whole board.
   const priBaseRgb = hexToRgb(effPrimary) ?? [229, 152, 70]
+  const surfaceBase = isDark && !details ? s1Rgb : bgRgb
   const canvas = selection === 'agy' || hexToRgb(polCustom?.bg)
     ? bgRgb
-    : mixRgb(isDark ? s1Rgb : bgRgb, priBaseRgb, isDark ? 0.075 : 0.055)
-  const section = mixRgb(isDark ? s1Rgb : bgRgb, priBaseRgb, isDark ? 0.15 : 0.105)
-  const paper = mixRgb(s2Rgb, priBaseRgb, isDark ? 0.04 : 0.012)
+    : mixRgb(surfaceBase, priBaseRgb, details?.canvasTint ?? (isDark ? 0.075 : 0.055))
+  const section = mixRgb(surfaceBase, priBaseRgb, details?.sectionTint ?? (isDark ? 0.15 : 0.105))
+  const paper = mixRgb(s2Rgb, priBaseRgb, details?.paperTint ?? (isDark ? 0.04 : 0.012))
   const hover = mixRgb(s2Rgb, priBaseRgb, details?.hoverTint ?? (isDark ? 0.11 : 0.065))
   const selected = details ? mixRgb(s2Rgb, priBaseRgb, details.selectionTint) : undefined
   const priSoftRgb = mixRgb(s2Rgb, priBaseRgb, isDark ? 0.18 : 0.12)

@@ -264,6 +264,30 @@ describe('Paired board themes and contrast guard', () => {
     }
   })
 
+  it('keeps Maple backgrounds neutral and separates cards from the canvas in both modes', () => {
+    const hostPalette = resolveHostPalette({})
+    for (const selection of ['maple-dark', 'maple-light'] as const) {
+      for (const contrast of ['default', 'strong'] as const) {
+        const { cssVars } = computeThemeTokens({ selection, hostPalette, contrast })
+        const color = (key: string) => hexToRgb(cssVars['--' + key])!
+        for (const key of ['s0', 's2', 'board-canvas', 'board-paper', 'board-section']) {
+          const rgb = color(key)
+          // Avoid cumulative green tints on large surfaces. Group headings can carry a little more color.
+          const spread = Math.max(...rgb) - Math.min(...rgb)
+          expect(spread, selection + ' ' + key).toBeLessThanOrEqual(key === 'board-section' ? 4 : 2)
+        }
+        const paper = color('board-paper')
+        const separation = contrastRatio(paper, color('board-canvas'))
+        expect(separation).toBeGreaterThan(selection === 'maple-dark' ? 1.12 : 1.04)
+        expect(contrastRatio(color('fg'), paper)).toBeGreaterThan(8)
+        for (const key of ['fg', 'fg-muted', 'fg-subtle']) {
+          const [red, green, blue] = color(key)
+          expect(green).toBeLessThanOrEqual(Math.max(red, blue))
+        }
+      }
+    }
+  })
+
   it('keeps secondary and status text legible on tinted surfaces and selected cards', () => {
     const hostPalette = resolveHostPalette({})
     const surfaces = ['--board-canvas', '--board-section', '--board-paper', '--board-hover', '--primary-soft']
