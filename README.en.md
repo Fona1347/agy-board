@@ -73,7 +73,7 @@ Agy Board bundles workspace rules (`rules/AGENTS.md`) and a built-in skill (`ski
 
 ## Four ways to get started
 
-These examples use `v0.3.0` in this checkout. The public release may be older. For a five-second preview, open **Filters & Settings → Demo Sandbox**. You can reset the sample tasks at any time. Dispatches are simulated.
+These examples use `v0.3.0`. For a five-second preview, open **Filters & Settings → Demo Sandbox**. You can reset the sample tasks at any time. Dispatches are simulated.
 
 ### 1. Turn an idea into a plan you can check
 
@@ -322,7 +322,7 @@ Additional UX inspiration comes from Linear, Things 3, Raycast, and Claude Cowor
 
 ## Changelog
 
-### `v0.3.0` (unreleased)
+### `v0.3.0` (2026-12-28)
 
 - **Organize cards** across Today, reminders, unscheduled tasks, scheduled items and Later. All three views and the archive support cross-group selection. Focus and Kanban keep independent orders. Wide layouts show full details beside the task list.
 - **Clean up finished chats** with a checked count, clear failure reasons and preserved history. Archived, missing and still-needed conversations are skipped.
