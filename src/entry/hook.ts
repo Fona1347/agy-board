@@ -7,11 +7,13 @@ import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { pathComparisonKey } from '../core/index.ts'
 import { BoardDatabase, BoardService, resolveHostPaths, type HostPathOverrides } from '../host/index.ts'
+import { planStop } from '../host/goal-runner.ts'
 import { installEpipeGuard } from './server-core.ts'
 
 export function processHookInput(
   rawInput: string,
   pathOverrides?: HostPathOverrides,
+  emitDecision?: (decision: Record<string, unknown>) => void,
 ): Record<string, unknown> {
   const trimmed = rawInput.trim()
   if (!trimmed) return { decision: 'allow' }
@@ -25,16 +27,28 @@ export function processHookInput(
   }
 
   let db: BoardDatabase | undefined
+  let response: Record<string, unknown> = { decision: 'allow' }
   try {
     const paths = resolveHostPaths(pathOverrides)
     if (paths.dbPath !== ':memory:' && !existsSync(paths.dbPath)) {
       return { decision: 'allow' }
     }
-    db = new BoardDatabase(paths.dbPath, { recoverOrphans: false })
-    const service = new BoardService(db, paths)
-    return service.handleHookEvent(payload)
+    if (payload.hookEventName !== 'Stop') {
+      db = new BoardDatabase(paths.dbPath, { recoverOrphans: false })
+      return new BoardService(db, paths).handleHookEvent(payload)
+    }
+    const plan = BoardDatabase.readForStop(paths.dbPath, (reader) => planStop(reader, payload, Date.now()))
+    if (plan) response = plan.decision
+    emitDecision?.(response)
+    if (plan && (plan.run || plan.withdrawnId || plan.auxiliary?.length)) {
+      db = new BoardDatabase(paths.dbPath, { hookOnly: true })
+      const service = new BoardService(db, paths)
+      service.applyStop(plan)
+      service.flushHookEffects()
+    }
+    return response
   } catch {
-    return { decision: 'allow' }
+    return response
   } finally {
     try {
       db?.close()
@@ -55,8 +69,13 @@ async function readAllStdin(): Promise<string> {
 async function main(): Promise<void> {
   installEpipeGuard()
   const input = await readAllStdin()
-  const output = processHookInput(input)
-  process.stdout.write(`${JSON.stringify(output)}\n`)
+  let sent = false
+  const send = (result: Record<string, unknown>) => {
+    if (sent) return
+    sent = true
+    process.stdout.write(`${JSON.stringify(result)}\n`)
+  }
+  send(processHookInput(input, undefined, send))
 }
 
 function isMainHook(): boolean {

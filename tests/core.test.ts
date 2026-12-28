@@ -1,3 +1,4 @@
+import { sampleFileUri, samplePath } from './fixture-paths.ts'
 import { describe, expect, it } from 'vitest'
 import {
   FREEZE_FIELD_BYTE_LIMIT,
@@ -333,8 +334,8 @@ describe('core/workspace & session-reuse', () => {
     {
       id: 'proj-1',
       name: 'Projects',
-      rootPath: 'E:\\workspace\\Projects',
-      folderPaths: ['E:\\workspace\\Projects', 'E:\\workspace\\Tools'],
+      rootPath: samplePath('workspace/Projects'),
+      folderPaths: [samplePath('workspace/Projects'), samplePath('workspace/Tools')],
       antigravityProjectId: 'proj-1',
       source: 'antigravity',
       createdAt: 1,
@@ -342,8 +343,8 @@ describe('core/workspace & session-reuse', () => {
     {
       id: 'ws-board',
       name: 'agy-board',
-      rootPath: 'E:\\workspace\\Projects\\agy-board',
-      folderPaths: ['E:\\workspace\\Projects\\agy-board'],
+      rootPath: samplePath('workspace/Projects/agy-board'),
+      folderPaths: [samplePath('workspace/Projects/agy-board')],
       antigravityProjectId: 'proj-1',
       source: 'custom',
       createdAt: 2,
@@ -351,10 +352,10 @@ describe('core/workspace & session-reuse', () => {
   ]
 
   it('normalizes Windows file URIs and matches longest-prefix project', () => {
-    expect(fileUriToPath('file:///e%3A/workspace/notes_vault')).toBe('E:\\workspace\\notes_vault')
-    expect(normalizeFsPath('e:/workspace/Projects/')).toBe('E:\\workspace\\Projects')
-    expect(matchWorkspaceForPath('E:\\workspace\\Projects\\agy-board\\src', workspaces)?.id).toBe('ws-board')
-    expect(matchProjectIdForWorkspace(undefined, 'E:\\workspace\\Tools\\sub', workspaces)).toBe('proj-1')
+    expect(fileUriToPath(sampleFileUri('workspace/notes_vault', true))).toBe(samplePath('workspace/notes_vault'))
+    expect(normalizeFsPath(samplePath('workspace/Projects').replaceAll('\\', '/').replace(/^./, (d) => d.toLowerCase()) + '/')).toBe(samplePath('workspace/Projects'))
+    expect(matchWorkspaceForPath(samplePath('workspace/Projects/agy-board/src'), workspaces)?.id).toBe('ws-board')
+    expect(matchProjectIdForWorkspace(undefined, samplePath('workspace/Tools/sub'), workspaces)).toBe('proj-1')
   })
 
   it('fails closed on session reuse when idle roster is unknown', () => {
@@ -407,7 +408,7 @@ describe('core/workspace & session-reuse', () => {
       subPhase: 'blocked',
       status: 'in_progress',
       priority: 'high',
-      workspacePath: 'E:\\workspace\\Projects\\alpha',
+      workspacePath: samplePath('workspace/Projects/alpha'),
       blockedReason: 'Waiting for rate-limit threshold decision',
       nextAction: 'Verify jitter bounds',
       sortOrder: 0,
@@ -578,7 +579,7 @@ describe('core/workspace & session-reuse', () => {
       conversations: [],
       executions: [],
       useWorktree: true,
-      worktreePath: 'E:\\repo\\.worktrees\\agy-board-t-wt-1',
+      worktreePath: samplePath('repo/.worktrees/agy-board-t-wt-1'),
       worktreeBranch: 'agy-board/t-wt-1',
     }
     const subgoal: SubgoalRecord = {
@@ -597,13 +598,13 @@ describe('core/workspace & session-reuse', () => {
 
     const withBranch = buildReworkPrompt(baseTask, '  Handle HTTP 429 Retry-After header.  ', subgoal)
     expect(withBranch).toContain('[Rework Request for Task t-wt-1: Isolated Bugfix]')
-    expect(withBranch).toContain('Worktree: E:\\repo\\.worktrees\\agy-board-t-wt-1 (branch: agy-board/t-wt-1)')
+    expect(withBranch).toContain('Worktree: ' + samplePath('repo/.worktrees/agy-board-t-wt-1') + ' (branch: agy-board/t-wt-1)')
     expect(withBranch).toContain('Subgoal (sg-9): Fix edge case')
     expect(withBranch).toContain('Handle HTTP 429 Retry-After header.')
     expect(withBranch).toContain('Registered references:\n- [file] src/retry.ts')
 
     const withoutBranch = buildReworkPrompt({ ...baseTask, worktreeBranch: undefined, refs: [] }, 'Retry clean')
-    expect(withoutBranch).toContain('Worktree: E:\\repo\\.worktrees\\agy-board-t-wt-1')
+    expect(withoutBranch).toContain('Worktree: ' + samplePath('repo/.worktrees/agy-board-t-wt-1'))
     expect(withoutBranch).not.toContain('(branch:')
     expect(withoutBranch).not.toContain('Registered references:')
 

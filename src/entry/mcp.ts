@@ -7,16 +7,26 @@ import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
+import type { RequestMeta } from '@modelcontextprotocol/sdk/types.js'
 import { z } from 'zod'
 import {
   TASK_PERMISSIONS,
+  GATE_MODES,
+  RUNNER_MODES,
+  activeRoundKind,
+  latestReviewState,
+  hasOpenExecution,
+  nextExecutableStep, blockedByStaleInputs,
+  nextStepInstruction,
   TASK_PHASES,
   TASK_PRIORITIES,
   isPathEqualOrInside,
   matchProjectIdForWorkspace,
   pathComparisonKey,
   requiresPermissionConfirmation,
-  unblockedSubgoals,
+  availableSteps,
+  selectedSteps,
+  stepOwner,
   type TaskPhase,
   type TaskPriority,
   type TaskRecord,
@@ -26,10 +36,15 @@ import {
 import {
   BoardDatabase,
   BoardService,
+  SAFE_CONVERSATION_ID_RE,
   resolveConversationLineage,
   resolveHostPaths,
   type HostPathOverrides,
 } from '../host/index.ts'
+import { checkDisplayedApproval, checkDisplayedPlan } from '../host/displayed-plan.ts'
+import { checkExecutionScope } from '../host/isolation.ts'
+import { parsePlanSubmission, planToolInput, rejectedSubmission } from './plan-submission.ts'
+import { assertAssignment, checkReadOnlySession, checkTaskAssignment, restrictedSession } from '../host/session-policy.ts'
 import { installEpipeGuard, releasePluginCwdLock } from './server-core.ts'
 import { renderMcpAppCardHtml } from '../mcp-app/render-card.ts'
 
@@ -52,9 +67,47 @@ function textResult(
   }
 }
 
+const gateFields = {
+  gateMode: z.enum(GATE_MODES).optional(),
+  verifyCmd: z.string().max(4096).describe('One command for human review. Changing it locks execution until approved again.').optional(),
+  expectedRefs: z.array(z.string().min(1)).max(64).describe('Nonempty deliverable files relative to the execution directory.').optional(),
+}
+const plannedSubgoal = z.object({
+  ...gateFields,
+  id: z.string().optional(),
+  title: z.string().min(1),
+  detail: z.string().optional(),
+  kind: z.enum(['acceptance', 'implementation', 'review', 'custom']).optional(),
+  required: z.boolean().optional(),
+  dependencies: z.array(z.string()).optional(),
+  assignee: z.enum(['agent', 'human']).optional(),
+  reminderTime: z.string().optional(),
+  remindCycle: z.enum(['once', 'daily', 'weekdays', 'weekly']).optional(),
+  timeSlot: z.string().optional(),
+  stepNote: z.string().optional(),
+  stepPrompt: z.string().optional(),
+  handoffTrigger: z.enum(['manual', 'auto', 'scheduled']).optional(),
+  sandboxDir: z.string().optional(),
+})
+
 function errResult(err: unknown): { isError: true; content: Array<{ type: 'text'; text: string }> } {
   const message = err instanceof Error ? err.message : String(err)
   return { isError: true, content: [{ type: 'text', text: JSON.stringify({ ok: false, error: message }) }] }
+}
+
+const responsibility = {
+  confirm: 'Human confirmation only (no AI execution for this step)',
+  agent: 'AI execution',
+  human: 'Human execution',
+} as const
+
+// Presentation only. Preserve the stored assignment, plan receipt and verification rules.
+function describeTask(task: TaskRecord) {
+  const subgoals = task.subgoals.map(step => ({
+    ...step,
+    responsibility: responsibility[stepOwner(step, task.taskKind)],
+  }))
+  return { ...task, subgoals }
 }
 
 function summarizeTask(task: TaskRecord): Record<string, unknown> {
@@ -64,7 +117,12 @@ function summarizeTask(task: TaskRecord): Record<string, unknown> {
     phase: task.phase,
     subPhase: task.subPhase,
     status: task.status,
+    planReceipt: task.planReceipt,
     priority: task.priority,
+    taskKind: task.taskKind ?? 'agent',
+    humanSubKind: task.humanSubKind,
+    timeSlot: task.timeSlot,
+    trackName: task.trackName,
     workspaceId: task.workspaceId,
     workspacePath: task.workspacePath,
     workspaceLabel: task.workspaceLabel,
@@ -72,6 +130,8 @@ function summarizeTask(task: TaskRecord): Record<string, unknown> {
     nextAction: task.nextAction,
     dueAt: task.dueAt,
     writeGate: task.writeGate,
+    runnerMode: task.runnerMode,
+    runScope: task.runScope,
     mode: task.mode,
     model: task.model,
     reasoningEffort: task.reasoningEffort,
@@ -96,8 +156,7 @@ function summarizeTask(task: TaskRecord): Record<string, unknown> {
   }
 }
 
-function getLockedTaskForCallerConversation(service: BoardService, targetTaskId?: string): TaskRecord | undefined {
-  const convId = process.env.ANTIGRAVITY_CONVERSATION_ID?.trim()
+function getLockedTaskForCallerConversation(service: BoardService, convId: string | undefined, targetTaskId: string): TaskRecord | undefined {
   if (!convId) return undefined
   const candidates = [convId]
   const lineage = resolveConversationLineage(service.paths, convId)
@@ -138,11 +197,103 @@ const PRIORITY_RANK: Record<TaskPriority, number> = {
   low: 3,
 }
 
-export function createBoardMcpServer(service: BoardService): McpServer {
+const REDUNDANT_TITLE_PREFIX_RE = /^(?:[\[【](?:reminder|todo|提醒|待办)[\]】]\s*[:：\-–—]?\s*)+/i
+
+interface TitlePrefixCleanResult {
+  cleanedTitle: string
+  strippedPrefix?: string
+  onlyPrefixRemained?: boolean
+}
+
+/** Strip redundant [Reminder]/[TODO]/[提醒]/[待办] prefixes while preserving a non-empty fallback. */
+function stripRedundantTitlePrefix(rawTitle: string): TitlePrefixCleanResult {
+  const trimmed = rawTitle.trim()
+  const match = REDUNDANT_TITLE_PREFIX_RE.exec(trimmed)
+  if (!match) return { cleanedTitle: trimmed }
+  const stripped = trimmed.slice(match[0].length).trim()
+  if (!stripped) return { cleanedTitle: trimmed, onlyPrefixRemained: true }
+  return { cleanedTitle: stripped, strippedPrefix: match[0].trim() }
+}
+
+/** Build title prefix warnings shared across board_create and board_update. */
+function collectTitlePrefixWarnings(title: string, cleanResult?: TitlePrefixCleanResult): string[] {
+  if (!cleanResult) return []
+  if (cleanResult.onlyPrefixRemained) {
+    return [
+      `title "${title}" contains only a redundant prefix without substantive subject/action: call board_update immediately to replace it with Object/Project + Purpose/Action.`,
+    ]
+  }
+  if (cleanResult.strippedPrefix) {
+    return [
+      `Stripped redundant title prefix "${cleanResult.strippedPrefix}". Use taskKind/humanSubKind/tags instead of manual [Reminder]/[TODO]/[提醒]/[待办] prefixes.`,
+    ]
+  }
+  return []
+}
+
+/** Build non-blocking cold-start quality warnings for MCP-created tasks. */
+function collectCreateQualityWarnings(task: TaskRecord, titleResult: TitlePrefixCleanResult): string[] {
+  const warnings = collectTitlePrefixWarnings(task.title, titleResult)
+  const effectiveDescLen = task.description.replace(/\s+/g, '').length
+  if (effectiveDescLen === 0) {
+    warnings.push(
+      'description is empty: call board_update immediately to add 1–3 sentences (<=200 chars) covering Why (context) -> What (action) -> Done/Next.',
+    )
+  } else if (effectiveDescLen < 20) {
+    warnings.push(
+      `description is too brief (${effectiveDescLen} < 20 chars): call board_update immediately to complete Why (context) -> What (action) -> Done/Next so the card is self-explanatory on cold start.`,
+    )
+  }
+  if ((task.taskKind ?? 'agent') === 'human' && !task.nextAction?.trim()) {
+    warnings.push(
+      'nextAction is missing on this human task: call board_update immediately to add a 1-sentence immediate action summary so the card cover is readable.',
+    )
+  }
+  return warnings
+}
+
+export function createBoardMcpServer(
+  service: BoardService, callerId: () => string | undefined = () => process.env.ANTIGRAVITY_CONVERSATION_ID?.trim(),
+): McpServer {
+  // A single stdio server can serve several conversations. Use host request metadata,
+  // never model-supplied arguments or a root ID, and keep legacy hosts working.
+  function requestCaller(meta: RequestMeta | undefined) {
+    const key = 'antigravity.google/conversation_id'
+    if (!meta || !Object.hasOwn(meta, key)) return callerId()
+    const id = meta[key]
+    if (typeof id !== 'string' || !SAFE_CONVERSATION_ID_RE.test(id)) {
+      throw new Error('invalid-conversation: Invalid Antigravity conversation ID.')
+    }
+    return id
+  }
+  function authorize(tool: string, args: Record<string, unknown>, meta: RequestMeta | undefined) {
+    const caller = requestCaller(meta)
+    const lineage = caller ? resolveConversationLineage(service.paths, caller) : undefined
+    const ids = new Set([caller, lineage?.parentConversationId, ...(lineage?.ancestors ?? []), lineage?.rootConversationId]
+      .filter((id): id is string => Boolean(id)))
+    for (const id of ids) {
+      checkExecutionScope(service.db, id, tool, args)
+      checkReadOnlySession(restrictedSession(service.db, id), caller, tool, args)
+    }
+    return { caller, assignment: checkTaskAssignment(service.db, ids, tool, args) }
+  }
+  function approveCard(taskId: string, approvalDigest: string | null, planReceipt: string | null) {
+    const task = service.getTask(taskId)
+    if (!task) throw new Error(`No task with id '${taskId}'.`)
+    checkDisplayedApproval(task, approvalDigest)
+    checkDisplayedPlan(task, planReceipt)
+    if (task.phase === 'todo' && task.subPhase === 'draft') {
+      return service.transitionPhase(taskId, 'todo', {
+        source: 'ui', subPhase: 'ready', approvalDigest, planReceipt, confirmAccess: true,
+      })
+    }
+    throw new Error('draft-required: Review the current task. Only a draft can be approved here.')
+  }
+
   const server = new McpServer(
     {
       name: 'agy-board',
-      version: '0.1.0',
+      version: '0.3.0',
     },
     {
       capabilities: {
@@ -185,7 +336,7 @@ export function createBoardMcpServer(service: BoardService): McpServer {
     {
       title: 'List Agy Board Tasks',
       description:
-        'List tasks on Agy Board filtered by workspace (normalized path or antigravityProjectId), phase (needs_you, active, on_hold, todo, closed), tag, priority, or free-text query.',
+        'Search Agy Board silently by workspace (normalized path or antigravityProjectId), phase, tag, priority or text. Use this to find IDs, including before edits. For inline display, show only the requested task with board_get or selected IDs with board_card.',
       inputSchema: {
         phase: z.enum(TASK_PHASES).optional(),
         workspacePath: z.string().optional(),
@@ -196,7 +347,7 @@ export function createBoardMcpServer(service: BoardService): McpServer {
         includeArchived: z.boolean().optional(),
         limit: z.number().int().min(1).max(200).optional(),
       },
-      _meta: { ui: { resourceUri: MCP_APP_CARD_URI } },
+      // Search results are for the model. A single turn can involve several searches.
     },
     async (args) => {
       try {
@@ -264,6 +415,7 @@ export function createBoardMcpServer(service: BoardService): McpServer {
             ok: true,
             revision: snap.revision,
             counts: snap.counts,
+            availableTags: service.getAllowedAgentTags(),
             total: matched.length,
             tasks: matched.slice(0, limit).map(summarizeTask),
           },
@@ -280,7 +432,7 @@ export function createBoardMcpServer(service: BoardService): McpServer {
     {
       title: 'Get Agy Board Task',
       description:
-        'Get full task details including human-exclusive userNotes (read-only for agents; treat as highest-priority override), concise description brief, full execution contract prompt, freeze snapshot, subgoals, TaskSpace refs, comments, linked conversations, executions (with per-round contractSnapshot), and recent events.',
+        'Show one interactive card for the selected task. Do not repeat it with board_card. Use each subgoal’s responsibility to explain who acts, including human checkpoints. Get full task details including human-exclusive userNotes (read-only for agents; treat as highest-priority override), concise description brief, full execution contract prompt, freeze snapshot, subgoals, TaskSpace refs, comments, linked conversations, executions (with per-round contractSnapshot), and recent events.',
       inputSchema: {
         taskId: z.string().min(1),
       },
@@ -290,7 +442,7 @@ export function createBoardMcpServer(service: BoardService): McpServer {
       try {
         const task = service.getTask(taskId)
         if (!task) return errResult(new Error(`No task with id '${taskId}'.`))
-        return textResult({ ok: true, task, events: service.listTaskEvents(taskId, 30) }, true)
+        return textResult({ ok: true, task: describeTask(task), events: service.listTaskEvents(taskId, 30) }, true)
       } catch (err) {
         return errResult(err)
       }
@@ -302,19 +454,33 @@ export function createBoardMcpServer(service: BoardService): McpServer {
     {
       title: 'Agy Board Status Card',
       description:
-        'Render an inline Agy Board status card for a specific taskId or current active/needs_you tasks. Set focusInBoard=true with taskId to request the right-hand Agy Board sidebar to focus and open that task drawer.',
+        'Display only the requested taskId or taskIds in chat. Use board_list for lookups. Use each subgoal’s responsibility to explain who acts, including human checkpoints. Set focusInBoard only to open one task in the sidebar. Use overview or workspacePath ONLY if the user explicitly asks to see a board or workspace overview.',
       inputSchema: {
-        taskId: z.string().optional(),
-        workspacePath: z.string().optional(),
+        taskId: z.string().trim().min(1).optional(),
+        taskIds: z.array(z.string().trim().min(1)).min(1).max(12).optional(),
+        overview: z.boolean().optional(),
+        workspacePath: z.string().trim().min(1).optional(),
         focusInBoard: z.boolean().optional(),
       },
       _meta: { ui: { resourceUri: MCP_APP_CARD_URI } },
     },
-    async ({ taskId, workspacePath, focusInBoard }) => {
+    async ({ taskId, taskIds, workspacePath, overview, focusInBoard }) => {
       try {
-        if (taskId) {
-          const task = service.getTask(taskId)
-          if (!task) return errResult(new Error(`No task with id '${taskId}'.`))
+        if (taskId && taskIds) throw new Error('Use either taskId or taskIds.')
+        const ids = taskId ? [taskId] : [...new Set(taskIds)]
+        if (focusInBoard && ids.length !== 1) throw new Error('Focus requires one task ID.')
+        if (ids.length) {
+          if (overview) throw new Error('Choose selected tasks or an overview.')
+          // Preserve the requested order. A missing ID must never fall back to a board-wide list.
+          const selected = ids.map((id) => {
+            const task = service.getTask(id)
+            if (!task) throw new Error(`No task with id '${id}'.`)
+            return task
+          })
+          if (selected.length > 1) {
+            return textResult({ ok: true, scope: 'selection', total: selected.length, tasks: selected.map(summarizeTask) }, true)
+          }
+          const task = describeTask(selected[0])
           const focusRequest = focusInBoard ? service.requestFocusTask(task.id) : undefined
           return textResult(
             {
@@ -327,6 +493,7 @@ export function createBoardMcpServer(service: BoardService): McpServer {
             true,
           )
         }
+        if (!overview && !workspacePath) throw new Error('Specify taskId or taskIds. Only use overview=true for an explicit board overview.')
         const snap = service.getSnapshot({ includeArchived: false })
         const filterProjId = workspacePath
           ? matchProjectIdForWorkspace(undefined, workspacePath, snap.workspaces)
@@ -350,7 +517,7 @@ export function createBoardMcpServer(service: BoardService): McpServer {
           {
             ok: true,
             revision: snap.revision,
-            counts: snap.counts,
+            scope: workspacePath ? 'workspace' : 'overview',
             total: relevant.length,
             tasks: relevant.slice(0, 12).map(summarizeTask),
           },
@@ -395,12 +562,15 @@ export function createBoardMcpServer(service: BoardService): McpServer {
     {
       title: 'Create Agy Board Task',
       description:
-        'Stage a new task on Agy Board. Agent-created cards default to todo/draft and wait for human approval; pass phase/subPhase to override. Put ONLY a 1–3 sentence human-readable brief (<=150 chars) in `description`; put the full execution contract/plan in `prompt` and `subgoals`. Human-exclusive `userNotes` cannot be set via MCP. Include refs and origin provenance (discoveredFromTaskId/originSummary) so the human can review before dispatch.',
+        'Stage a new task on Agy Board. Agent-created cards wait for human approval in todo/draft or backlog. Enforce cold-start 3-second clarity: `title` (target ~15, <=25 chars) MUST carry Object/Project + Purpose/Action and MUST NOT manually prefix [Reminder] or [TODO] (use taskKind/humanSubKind/tags instead); `description` MUST be a 1–3 sentence human-readable brief (<=200 chars, target 180–200) explicitly covering Why (context) -> What (action) -> Done/Next (never offload core context solely to originSummary or prompt); fill `nextAction` (1-sentence immediate action, especially for human/reminder cards); explicitly pass `taskKind` (agent/human/relay) and `humanSubKind` (schedule/reminder). Put the full execution contract/plan in `prompt` and `subgoals`. Human-exclusive `userNotes` cannot be set via MCP. Keep `tags` minimal (0–1 tag from curated presets: idea, research, dev, reminder, ops, docs — or an existing active board tag); AI cannot auto-create new tags.',
       inputSchema: {
-        title: z.string().min(1),
+        title: z
+          .string()
+          .min(1)
+          .describe('Scannable title carrying Object/Project + Purpose/Action (target ~15, <=25 chars). Do NOT prefix [Reminder] or [TODO].'),
         description: z
           .string()
-          .describe('Concise 1–3 sentence human-readable brief summary (<=150 chars). Do NOT dump multi-paragraph plans here; put full plans in `prompt` and `subgoals`.')
+          .describe('Concise 1–3 sentence human-readable brief (<=200 chars, target 180–200) covering Why (context) -> What (core action) -> Done/Next. Do NOT dump multi-paragraph plans here or hide core context only in originSummary/prompt.')
           .optional(),
         prompt: z
           .string()
@@ -408,7 +578,20 @@ export function createBoardMcpServer(service: BoardService): McpServer {
           .optional(),
         phase: z.enum(TASK_PHASES).optional(),
         subPhase: z.enum(['draft', 'ready', 'backlog']).optional(),
+        runnerMode: z.enum(RUNNER_MODES).optional(),
+        defaultGateMode: z.enum(GATE_MODES).optional(),
+        maxSubgoalAttempts: z.number().int().min(1).max(3).optional(),
         priority: z.enum(TASK_PRIORITIES).optional(),
+        taskKind: z
+          .enum(['agent', 'human', 'relay'])
+          .describe("Execution ownership: 'agent' (default AI task), 'human' (personal todo/schedule/reminder), or 'relay' (AI+human baton handoff). Auto-inferred as 'human' when reminderAt or schedule.action='remind' is set.")
+          .optional(),
+        humanSubKind: z
+          .enum(['schedule', 'reminder'])
+          .describe("Sub-kind when taskKind='human': 'reminder' or 'schedule'. Defaults to 'reminder' when reminderAt or schedule.action='remind' is provided.")
+          .optional(),
+        timeSlot: z.string().optional(),
+        trackName: z.string().optional(),
         createdBy: z.enum(['user', 'ai']).optional(),
         discoveredFromTaskId: z.string().optional(),
         originSummary: z.string().optional(),
@@ -416,7 +599,10 @@ export function createBoardMcpServer(service: BoardService): McpServer {
         parentConversationId: z.string().optional(),
         workspaceId: z.string().optional(),
         workspacePath: z.string().optional(),
-        nextAction: z.string().optional(),
+        nextAction: z
+          .string()
+          .describe('1-sentence immediate action summary displayed directly on the card cover (strongly recommended at creation, especially for human/reminder cards).')
+          .optional(),
         dueAt: z.number().int().optional(),
         mode: z.string().optional(),
         model: z.string().optional(),
@@ -447,14 +633,7 @@ export function createBoardMcpServer(service: BoardService): McpServer {
           .optional(),
         subgoals: z
           .array(
-            z.object({
-              id: z.string().optional(),
-              title: z.string().min(1),
-              detail: z.string().optional(),
-              kind: z.enum(['acceptance', 'implementation', 'review', 'custom']).optional(),
-              required: z.boolean().optional(),
-              dependencies: z.array(z.string()).optional(),
-            }),
+            plannedSubgoal,
           )
           .optional(),
         refs: z
@@ -486,12 +665,29 @@ export function createBoardMcpServer(service: BoardService): McpServer {
       },
       _meta: { ui: { resourceUri: MCP_APP_CARD_URI } },
     },
-    async (args) => {
+    async (args, extra) => {
       try {
-        const task = service.createTask(args, 'mcp')
+        const { caller } = authorize('board_create', {}, extra._meta)
+        const tagPolicy = args.tags && args.tags.length > 0 ? service.resolveAgentTagPolicy(args.tags) : undefined
+        const titleResult = stripRedundantTitlePrefix(args.title)
+        const task = service.createTask({
+          ...args, title: titleResult.cleanedTitle, originConversationId: args.originConversationId?.trim() || caller,
+        }, 'mcp')
+        const warnings = collectCreateQualityWarnings(task, titleResult)
+        const warningsNotice = warnings.length > 0 ? { warnings } : {}
+        const tagNotice =
+          tagPolicy && tagPolicy.recommended.length > 0
+            ? {
+                recommendedTags: tagPolicy.recommended,
+                allowedTags: tagPolicy.allowedTags,
+                tagPolicyNote:
+                  'AI cannot auto-create new tags. Unapproved tags were omitted; suggest them to the user in chat or reuse an existing/curated tag.',
+              }
+            : {}
+        const fullTask = describeTask(task)
         return textResult(
-          { ok: true, task: summarizeTask(task), fullTask: task },
-          { ok: true, task, fullTask: task },
+          { ok: true, task: summarizeTask(task), fullTask, ...tagNotice, ...warningsNotice },
+          { ok: true, task: fullTask, fullTask, ...tagNotice, ...warningsNotice },
         )
       } catch (err) {
         return errResult(err)
@@ -501,24 +697,43 @@ export function createBoardMcpServer(service: BoardService): McpServer {
 
   server.tool(
     'board_update',
-    'Update task metadata, concise `description` brief (1–3 sentences, <=150 chars), execution contract `prompt`, workspace binding, dueAt, handover, mode, model, reasoningEffort, nextAction, priority, writeGate, tags, or freeze snapshot. Human-exclusive `userNotes` is protected and CANNOT be modified via MCP (use `board_comment_add` to append agent progress). Note: changing permission re-arms human confirmation in UI.',
+    'Update task metadata, concise `description` brief (1–3 sentences, <=200 chars, covering Why -> What -> Done/Next), execution contract `prompt`, workspace binding, dueAt, handover, mode, model, reasoningEffort, nextAction, priority, writeGate, tags (curated/existing only; AI cannot auto-create new tags), or freeze snapshot. Human-exclusive `userNotes` is protected and CANNOT be modified via MCP (use `board_comment_add` to append agent progress). Changing an approved AI plan or its execution settings returns it to draft and retires outstanding assignments. Use comments for progress. Permission changes require human confirmation.',
     {
       taskId: z.string().min(1),
-      title: z.string().optional(),
+      title: z
+        .string()
+        .describe('Scannable title carrying Object/Project + Purpose/Action (target ~15, <=25 chars). Do NOT prefix [Reminder] or [TODO].')
+        .optional(),
       description: z
         .string()
-        .describe('Concise 1–3 sentence human-readable brief summary (<=150 chars); keep full plans in `prompt`.')
+        .describe('Concise 1–3 sentence human-readable brief summary (<=200 chars) covering Why -> What -> Done/Next; keep full plans in `prompt`.')
         .optional(),
       prompt: z
         .string()
         .describe('Full Agent Execution Contract / implementation plan (Markdown supported).')
         .optional(),
       priority: z.enum(TASK_PRIORITIES).optional(),
+      taskKind: z
+        .enum(['agent', 'human', 'relay'])
+        .describe("Execution ownership: 'agent' (AI task), 'human' (personal todo/schedule/reminder), or 'relay' (AI+human baton handoff).")
+        .optional(),
+      humanSubKind: z
+        .enum(['schedule', 'reminder'])
+        .nullable()
+        .describe("Sub-kind when taskKind='human': 'reminder' or 'schedule' (null to clear).")
+        .optional(),
+      timeSlot: z.string().nullable().optional(),
+      trackName: z.string().nullable().optional(),
       workspaceId: z.string().nullable().optional(),
       workspacePath: z.string().nullable().optional(),
       blockedReason: z.string().nullable().optional(),
-      nextAction: z.string().nullable().optional(),
+      nextAction: z
+        .string()
+        .nullable()
+        .describe('1-sentence immediate action summary displayed directly on the card cover (null to clear).')
+        .optional(),
       dueAt: z.number().int().nullable().optional(),
+      runnerMode: z.enum(RUNNER_MODES).optional(),
       mode: z.string().nullable().optional(),
       model: z.string().nullable().optional(),
       reasoningEffort: z.string().nullable().optional(),
@@ -538,11 +753,15 @@ export function createBoardMcpServer(service: BoardService): McpServer {
           z.object({ goal: z.string(), progress: z.string(), next: z.string() }),
         ])
         .optional(),
+      textReceipts: z.object({
+        title: z.string(), description: z.string(), prompt: z.string(), nextAction: z.string(),
+      }).partial().optional().describe('For inline edits, pass the matching field versions from the displayed card.'),
     },
-    async ({ taskId, ...patch }) => {
+    async ({ taskId, textReceipts, ...patch }, extra) => {
       try {
+        const { caller, assignment } = authorize('board_update', { taskId, ...patch }, extra._meta)
         if (patch.writeGate === 'unlocked') {
-          const lockedTask = getLockedTaskForCallerConversation(service, taskId)
+          const lockedTask = getLockedTaskForCallerConversation(service, caller, taskId)
           if (lockedTask) {
             return errResult(
               new Error(
@@ -551,8 +770,29 @@ export function createBoardMcpServer(service: BoardService): McpServer {
             )
           }
         }
-        const task = service.updateTask(taskId, patch, 'mcp')
-        return textResult({ ok: true, task: summarizeTask(task) }, { ok: true, task })
+        const tagPolicy =
+          Array.isArray(patch.tags) && patch.tags.length > 0 ? service.resolveAgentTagPolicy(patch.tags) : undefined
+        const titleClean =
+          typeof patch.title === 'string' && patch.title.trim()
+            ? stripRedundantTitlePrefix(patch.title)
+            : undefined
+        const normalizedPatch = titleClean ? { ...patch, title: titleClean.cleanedTitle } : patch
+        const task = service.updateTask(taskId, normalizedPatch, 'mcp', assignment, textReceipts)
+        const warnings = collectTitlePrefixWarnings(task.title, titleClean)
+        const warningsNotice = warnings.length > 0 ? { warnings } : {}
+        const tagNotice =
+          tagPolicy && tagPolicy.recommended.length > 0
+            ? {
+                recommendedTags: tagPolicy.recommended,
+                allowedTags: tagPolicy.allowedTags,
+                tagPolicyNote:
+                  'AI cannot auto-create new tags. Unapproved tags were omitted; suggest them to the user in chat or reuse an existing/curated tag.',
+              }
+            : {}
+        return textResult(
+          { ok: true, task: summarizeTask(task), approvalRequired: task.approvedAt === undefined, ...tagNotice, ...warningsNotice },
+          { ok: true, task, approvalRequired: task.approvedAt === undefined, ...tagNotice, ...warningsNotice },
+        )
       } catch (err) {
         return errResult(err)
       }
@@ -561,10 +801,11 @@ export function createBoardMcpServer(service: BoardService): McpServer {
 
   server.tool(
     'board_transition',
-    'Transition a task across phases (needs_you, active, on_hold, todo, closed) or archive/restore it. Enforces required subgoals completion before closing unless force=true.',
+    'Transition a task across phases (needs_you, active, on_hold, todo, closed) or archive/restore it. Complete required subgoals before closing. Overrides require a human.',
     {
       taskId: z.string().min(1),
       action: z.enum(['phase', 'archive', 'restore']).default('phase'),
+      planReceipt: z.string().optional(),
       phase: z.enum(TASK_PHASES).optional(),
       subPhase: z
         .enum([
@@ -573,6 +814,7 @@ export function createBoardMcpServer(service: BoardService): McpServer {
           'needs_input',
           'permission_pending',
           'reminder_due',
+          'human_turn',
           'running',
           'working',
           'paused',
@@ -586,12 +828,19 @@ export function createBoardMcpServer(service: BoardService): McpServer {
         .optional(),
       blockedReason: z.string().nullable().optional(),
       nextAction: z.string().nullable().optional(),
+      summary: z
+        .string()
+        .describe(
+          'Optional concise 1-sentence factual receipt (target <=40 Chinese chars, max 240 chars): what was done + verification status + unverified risks. Recorded when moving an active task into needs_you (review/needs_input).',
+        )
+        .optional(),
       force: z.boolean().optional(),
     },
-    async (args) => {
+    async (args, extra) => {
       try {
+        const { caller, assignment } = authorize('board_transition', args, extra._meta)
         if (args.action === 'archive' || (args.action === 'phase' && args.phase === 'closed')) {
-          const lockedTask = getLockedTaskForCallerConversation(service, args.taskId)
+          const lockedTask = getLockedTaskForCallerConversation(service, caller, args.taskId)
           if (lockedTask) {
             return errResult(
               new Error(
@@ -601,33 +850,33 @@ export function createBoardMcpServer(service: BoardService): McpServer {
           }
         }
         if (args.action === 'archive') {
-          return textResult({ ok: true, task: summarizeTask(service.archiveTask(args.taskId, 'mcp')) })
+          return textResult({ ok: true, task: summarizeTask(service.archiveTask(args.taskId, 'mcp', args.planReceipt)) })
         }
         if (args.action === 'restore') {
-          return textResult({ ok: true, task: summarizeTask(service.restoreTask(args.taskId, 'mcp')) })
+          return textResult({ ok: true, task: summarizeTask(service.restoreTask(args.taskId, 'mcp', args.planReceipt)) })
         }
         if (!args.phase) return errResult(new Error('phase is required when action=phase.'))
         const current = service.getTask(args.taskId)
         if (
           current?.phase === 'todo' &&
           current.subPhase === 'draft' &&
-          (args.subPhase === 'ready' ||
-            args.subPhase === 'backlog' ||
-            (args.phase === 'todo' && args.subPhase === undefined))
+          !(args.phase === 'todo' && args.subPhase === 'draft')
         ) {
           return errResult(
             new Error(
-              'Draft approval is a human gate. Ask the user to click "审校通过 → Ready" in the Agy Board UI instead of approving an AI draft over MCP.',
+              'Draft approval is a human gate. Ask the user to approve the draft inside the inline MCP card or Agy Board UI instead of transitioning an AI draft over MCP.',
             ),
           )
         }
         const task = service.transitionPhase(args.taskId, args.phase as TaskPhase, {
+          planReceipt: args.planReceipt,
           subPhase: args.subPhase as TaskSubPhase | undefined,
           blockedReason: args.blockedReason,
           nextAction: args.nextAction,
+          summary: args.summary,
           force: args.force,
           source: 'mcp',
-        })
+        }, assignment)
         return textResult({ ok: true, task: summarizeTask(task) }, { ok: true, task })
       } catch (err) {
         return errResult(err)
@@ -637,7 +886,7 @@ export function createBoardMcpServer(service: BoardService): McpServer {
 
   server.tool(
     'board_plan_breakdown',
-    'Break down a task (existing taskId or new title+workspace) into structured lightweight subgoals with dependency checks and planRevision tracking.',
+    'Break down a task (existing taskId or new title+workspace) into structured lightweight subgoals with dependency checks and planRevision tracking. Extending an approved AI plan requires another human review.',
     {
       taskId: z.string().optional(),
       title: z.string().optional(),
@@ -647,146 +896,19 @@ export function createBoardMcpServer(service: BoardService): McpServer {
       replace: z.boolean().optional(),
       subgoals: z
         .array(
-          z.object({
-            id: z.string().optional(),
-            title: z.string().min(1),
-            detail: z.string().optional(),
-            kind: z.enum(['acceptance', 'implementation', 'review', 'custom']).optional(),
-            required: z.boolean().optional(),
-            dependencies: z.array(z.string()).optional(),
-          }),
+          plannedSubgoal,
         )
         .min(1),
     },
-    async (args) => {
+    async (args, extra) => {
       try {
-        const task = service.planBreakdown(args, 'mcp')
-        return textResult({ ok: true, taskId: task.id, planRevision: task.planRevision, subgoals: task.subgoals, rollup: task.subgoalRollup })
-      } catch (err) {
-        return errResult(err)
-      }
-    },
-  )
-
-  server.tool(
-    'plan_to_board',
-    'Materialize a structured plan onto Agy Board (create or update task with priority, dueAt, tags, refs, freeze snapshot, and subgoal breakdown).',
-    {
-      taskId: z.string().optional(),
-      title: z.string().optional(),
-      description: z.string().optional(),
-      workspaceId: z.string().optional(),
-      workspacePath: z.string().optional(),
-      priority: z.enum(TASK_PRIORITIES).optional(),
-      dueAt: z.number().int().optional(),
-      replace: z.boolean().optional(),
-      tags: z
-        .array(
-          z.union([
-            z.string().min(1),
-            z.object({
-              name: z.string().min(1),
-              promptPrefix: z.string().optional(),
-            }),
-          ]),
-        )
-        .optional(),
-      refs: z
-        .array(
-          z.object({
-            kind: z.enum(['file', 'url', 'artifact', 'command', 'doc']).default('file'),
-            target: z.string().min(1),
-            label: z.string().optional(),
-          }),
-        )
-        .optional(),
-      freeze: z
-        .union([
-          z.string(),
-          z.object({
-            goal: z.string(),
-            progress: z.string(),
-            next: z.string(),
-          }),
-        ])
-        .optional(),
-      subgoals: z
-        .array(
-          z.object({
-            id: z.string().optional(),
-            title: z.string().min(1),
-            detail: z.string().optional(),
-            kind: z.enum(['acceptance', 'implementation', 'review', 'custom']).optional(),
-            required: z.boolean().optional(),
-            dependencies: z.array(z.string()).optional(),
-          }),
-        )
-        .default([]),
-    },
-    async (args) => {
-      try {
-        let task: TaskRecord
-        if (!args.taskId) {
-          if (!args.title?.trim()) {
-            return errResult(new Error('Provide either taskId or title for plan_to_board.'))
-          }
-          task = service.createTask(
-            {
-              title: args.title.trim(),
-              description: args.description,
-              workspaceId: args.workspaceId,
-              workspacePath: args.workspacePath,
-              priority: args.priority,
-              dueAt: args.dueAt,
-              tags: args.tags,
-              refs: args.refs,
-              freeze: args.freeze,
-            },
-            'mcp',
-          )
-        } else {
-          task = service.getTask(args.taskId)!
-          if (!task) return errResult(new Error(`No task with id '${args.taskId}'.`))
-          const patch: Parameters<BoardService['updateTask']>[1] = {}
-          if (args.title !== undefined && args.title.trim() && args.title.trim() !== task.title) {
-            patch.title = args.title.trim()
-          }
-          if (args.description !== undefined && args.description.trim() !== task.description) {
-            patch.description = args.description
-          }
-          if (args.workspaceId !== undefined) patch.workspaceId = args.workspaceId
-          if (args.workspacePath !== undefined) patch.workspacePath = args.workspacePath
-          if (args.priority !== undefined) patch.priority = args.priority
-          if (args.dueAt !== undefined) patch.dueAt = args.dueAt
-          if (args.tags !== undefined) patch.tags = args.tags
-          if (args.freeze !== undefined) patch.freeze = args.freeze
-          if (Object.keys(patch).length > 0) {
-            task = service.updateTask(task.id, patch, 'mcp')
-          }
-          for (const ref of args.refs ?? []) {
-            service.addTaskRef(task.id, { kind: ref.kind as TaskRefKind, target: ref.target, label: ref.label }, 'mcp')
-          }
-          task = service.getTask(task.id)!
-        }
-
-        if (args.subgoals.length > 0) {
-          task = service.planBreakdown(
-            {
-              taskId: task.id,
-              replace: args.replace,
-              subgoals: args.subgoals,
-            },
-            'mcp',
-          )
-        }
-
+        const { assignment } = authorize('board_plan_breakdown', args, extra._meta)
+        const task = service.planBreakdown(args, 'mcp', () => {
+          if (args.taskId) assertAssignment(service.db, args.taskId, assignment)
+        })
         return textResult({
-          ok: true,
-          taskId: task.id,
-          planRevision: task.planRevision,
-          task: summarizeTask(task),
-          subgoals: task.subgoals,
-          rollup: task.subgoalRollup,
+          ok: true, taskId: task.id, subPhase: task.subPhase, approvalRequired: task.approvedAt === undefined,
+          planRevision: task.planRevision, subgoals: describeTask(task).subgoals, rollup: task.subgoalRollup,
         })
       } catch (err) {
         return errResult(err)
@@ -794,11 +916,59 @@ export function createBoardMcpServer(service: BoardService): McpServer {
     },
   )
 
+  server.registerTool(
+    'plan_to_board',
+    {
+      description: 'Publish one draft. Assigned planner: send just subgoals on the original idea. For a new card also supply title, description, nextAction and workspace.',
+      inputSchema: planToolInput,
+    },
+    async (input, extra) => {
+      let caller: string | undefined
+      try {
+        caller = authorize('plan_to_board', input, extra._meta).caller
+        const args = parsePlanSubmission(input, restrictedSession(service.db, caller)?.role === 'planner')
+        const tagPolicy = args.tags && args.tags.length > 0 ? service.resolveAgentTagPolicy(args.tags) : undefined
+        const task = service.publishPlan(args, caller)
+        const tagNotice =
+          tagPolicy && tagPolicy.recommended.length > 0
+            ? {
+                recommendedTags: tagPolicy.recommended,
+                allowedTags: tagPolicy.allowedTags,
+                tagPolicyNote:
+                  'AI cannot auto-create new tags. Unapproved tags were omitted; suggest them to the user in chat or reuse an existing/curated tag.',
+              }
+            : {}
+        return textResult({
+          ok: true,
+          taskId: task.id,
+          planRevision: task.planRevision,
+          task: summarizeTask(task),
+          subgoals: describeTask(task).subgoals,
+          rollup: task.subgoalRollup,
+          ...tagNotice,
+        })
+      } catch (err) {
+        const { error, failure } = rejectedSubmission(input, err)
+        const budget = caller && service.recordPlannerFailure(caller, failure)
+        if (!budget) return errResult(error)
+        const stop = Boolean(budget.stopReason)
+        const instruction = stop
+          ? 'STOP. This planning session is closed. Make no further tool calls. Report the failure and leave the original card for the owner.'
+          : 'Correct the indicated fields and submit the complete steps once. Never repeat a rejected submission.'
+        // A closed assignment is a final result, not another repair prompt for the host.
+        const reply = textResult({ ok: false, stop, instruction, error, ...budget }, true)
+        return stop ? reply : { ...reply, isError: true }
+      }
+    },
+  )
+
   server.tool(
     'board_subgoal_update',
-    'Create, update, complete, or skip a lightweight subgoal on a task. Completing all required subgoals automatically rolls an active task into needs_you/review.',
+    'Create, update, complete, or skip a lightweight subgoal on a task. Submit progress separately from instruction edits. Changing an approved AI step requires human review. Completing all required subgoals automatically rolls an active task into needs_you/review.',
     {
       taskId: z.string().min(1),
+      ...gateFields,
+      planReceipt: z.string().optional(),
       subgoalId: z.string().optional(),
       title: z.string().optional(),
       detail: z.string().optional(),
@@ -807,9 +977,24 @@ export function createBoardMcpServer(service: BoardService): McpServer {
       status: z.enum(['open', 'in_progress', 'done', 'skipped']).optional(),
       sortOrder: z.number().int().optional(),
       dependencies: z.array(z.string()).optional(),
+      assignee: z.enum(['agent', 'human']).optional(),
+      reminderTime: z.string().nullable().optional(),
+      remindCycle: z.enum(['once', 'daily', 'weekdays', 'weekly']).nullable().optional(),
+      timeSlot: z.string().nullable().optional(),
+      stepNote: z.string().nullable().optional(),
+      stepPrompt: z.string().nullable().optional(),
+      handoffTrigger: z.enum(['manual', 'auto', 'scheduled']).nullable().optional(),
+      sandboxDir: z.string().nullable().optional(),
+      summary: z
+        .string()
+        .describe(
+          'Optional concise 1-sentence factual receipt (target <=40 Chinese chars, max 240 chars): what was done + verification status + unverified risks. Saved when completing the final required subgoal.',
+        )
+        .optional(),
     },
-    async (args) => {
+    async (args, extra) => {
       try {
+        const { assignment } = authorize('board_subgoal_update', args, extra._meta)
         if (!args.subgoalId) {
           if (!args.title) return errResult(new Error('title is required when creating a subgoal without subgoalId.'))
           const task = service.addSubgoal(
@@ -820,15 +1005,28 @@ export function createBoardMcpServer(service: BoardService): McpServer {
               kind: args.kind,
               required: args.required,
               dependencies: args.dependencies,
+              assignee: args.assignee,
+              reminderTime: args.reminderTime ?? undefined,
+              remindCycle: args.remindCycle ?? undefined,
+              timeSlot: args.timeSlot ?? undefined,
+              stepNote: args.stepNote ?? undefined,
+              stepPrompt: args.stepPrompt ?? undefined,
+              handoffTrigger: args.handoffTrigger ?? undefined,
+              sandboxDir: args.sandboxDir ?? undefined,
+              gateMode: args.gateMode,
+              verifyCmd: args.verifyCmd,
+              expectedRefs: args.expectedRefs,
             },
-            'mcp',
+            'mcp', assignment,
           )
-          return textResult(
-            { ok: true, subgoals: task.subgoals, rollup: task.subgoalRollup, phase: task.phase },
-            { ok: true, task, subgoals: task.subgoals, rollup: task.subgoalRollup, phase: task.phase },
-          )
+          const fullTask = describeTask(task)
+          const result = {
+            ok: true, subgoals: fullTask.subgoals, rollup: task.subgoalRollup, phase: task.phase,
+            subPhase: task.subPhase, approvalRequired: task.approvedAt === undefined,
+          }
+          return textResult(result, { ...result, task: fullTask })
         }
-        const task = service.updateSubgoal(
+        const { task } = await service.updateSubgoalAndHandoff(
           args.taskId,
           args.subgoalId,
           {
@@ -839,13 +1037,75 @@ export function createBoardMcpServer(service: BoardService): McpServer {
             status: args.status,
             sortOrder: args.sortOrder,
             dependencies: args.dependencies,
+            assignee: args.assignee,
+            reminderTime: args.reminderTime,
+            remindCycle: args.remindCycle,
+            timeSlot: args.timeSlot,
+            stepNote: args.stepNote,
+            stepPrompt: args.stepPrompt,
+            handoffTrigger: args.handoffTrigger,
+            sandboxDir: args.sandboxDir,
+            gateMode: args.gateMode,
+            verifyCmd: args.verifyCmd,
+            expectedRefs: args.expectedRefs,
+            summary: args.summary,
           },
-          'mcp',
+          'mcp', assignment, args.planReceipt,
         )
-        return textResult(
-          { ok: true, phase: task.phase, subPhase: task.subPhase, rollup: task.subgoalRollup, subgoals: task.subgoals },
-          { ok: true, task, phase: task.phase, subPhase: task.subPhase, rollup: task.subgoalRollup, subgoals: task.subgoals },
-        )
+        const completed = args.status === 'done' || args.status === 'skipped'
+        const active = task.executions.find((e) => !e.endedAt)
+        const instruction = completed && task.runnerMode !== 'parallel' ? nextStepInstruction(task, active?.subgoalId) : undefined
+        const fullTask = describeTask(task)
+        const result = {
+          ok: true, phase: task.phase, subPhase: task.subPhase, rollup: task.subgoalRollup, subgoals: selectedSteps(fullTask),
+          approvalRequired: task.approvedAt === undefined,
+          ...(instruction ? { nextStep: nextExecutableStep(fullTask), instruction } : {}),
+          ...(completed && !instruction ? { stop: true } : {}),
+        }
+        return textResult(result, { ...result, task: fullTask })
+      } catch (err) {
+        return errResult(err)
+      }
+    },
+  )
+
+  server.tool(
+    'board_review_image',
+    'View one submitted PNG for your assigned, pending figure review. Use its zero-based index from the review prompt.',
+    { taskId: z.string().min(1), subgoalId: z.string().min(1), index: z.number().int().min(0).max(63) },
+    async (args, extra) => {
+      try {
+        const { caller } = authorize('board_review_image', args, extra._meta)
+        const { data, ...info } = service.fetchReviewImage(args.taskId, args.subgoalId, args.index, caller ?? '')
+        return { content: [
+          { type: 'text' as const, text: JSON.stringify({ ok: true, index: args.index, ...info }) },
+          { type: 'image' as const, data: data.toString('base64'), mimeType: 'image/png' },
+        ] }
+      } catch (err) { return errResult(err) }
+    },
+  )
+
+  server.tool(
+    'board_subgoal_verdict',
+    'Only the independent reviewer assigned to this step may submit one verdict. Include actionable issues on rejection.',
+    {
+      taskId: z.string().min(1), subgoalId: z.string().min(1), pass: z.boolean(),
+      summary: z.string().max(600).optional(), issues: z.array(z.string().min(1).max(600)).max(16).optional(),
+      visualChecks: z.array(z.object({
+        index: z.number().int().min(0).max(63), occlusion: z.string().max(400), typeSize: z.string().max(400),
+        units: z.string().max(400), legend: z.string().max(400), consistency: z.string().max(400),
+      })).max(64).optional(),
+      resolutions: z.array(z.object({
+        id: z.string().max(48), resolved: z.boolean(), evidence: z.string().max(400),
+      })).max(256).optional(),
+    },
+    async (args, extra) => {
+      try {
+        const { caller } = authorize('board_subgoal_verdict', args, extra._meta)
+        const task = await service.submitSubgoalVerdict(args.taskId, args.subgoalId, args, caller ?? '')
+        const fullTask = describeTask(task)
+        const step = fullTask.subgoals.find((s) => s.id === args.subgoalId)
+        return textResult({ ok: true, phase: task.phase, subPhase: task.subPhase, step, stop: true }, { ok: true, task: fullTask })
       } catch (err) {
         return errResult(err)
       }
@@ -860,8 +1120,9 @@ export function createBoardMcpServer(service: BoardService): McpServer {
       bodyMd: z.string().min(1),
       author: z.string().optional(),
     },
-    async (args) => {
+    async (args, extra) => {
       try {
+        authorize('board_comment_add', args, extra._meta)
         const res = service.addTaskComment(args.taskId, { author: args.author ?? 'agent', bodyMd: args.bodyMd }, 'mcp')
         return textResult({ ok: true, comment: res.comment, totalComments: res.task.comments?.length ?? 0 })
       } catch (err) {
@@ -881,18 +1142,19 @@ export function createBoardMcpServer(service: BoardService): McpServer {
       subgoalId: z.string().optional(),
       round: z.number().int().optional(),
     },
-    async (args) => {
+    async (args, extra) => {
       try {
+        const { assignment } = authorize('board_ref_add', args, extra._meta)
         const res = service.addTaskRef(
           args.taskId,
           {
             kind: args.kind as TaskRefKind,
             target: args.target,
             label: args.label,
-            subgoalId: args.subgoalId,
+            subgoalId: args.subgoalId ?? assignment?.subgoalId,
             round: args.round,
           },
-          'mcp',
+          'mcp', assignment,
         )
         return textResult({ ok: true, ref: res.ref, totalRefs: res.task.refs.length })
       } catch (err) {
@@ -915,10 +1177,13 @@ export function createBoardMcpServer(service: BoardService): McpServer {
       profile: z.string().optional(),
       reasoningEffort: z.string().optional(),
       useWorktree: z.boolean().optional(),
+      planReceipt: z.string().optional(),
     },
-    async (args) => {
+    async (args, extra) => {
       try {
+        authorize('board_dispatch', args, extra._meta)
         const res = await service.dispatchTask(args.taskId, {
+          planReceipt: args.planReceipt,
           subgoalId: args.subgoalId,
           mode: args.mode,
           conversationId: args.conversationId,
@@ -983,8 +1248,9 @@ export function createBoardMcpServer(service: BoardService): McpServer {
         .nullable()
         .optional(),
     },
-    async (args) => {
+    async (args, extra) => {
       try {
+        authorize('board_schedule', args, extra._meta)
         let task: TaskRecord | undefined
         if (args.reminderAt !== undefined) {
           task = service.setTaskReminder(args.taskId, args.reminderAt, 'mcp')
@@ -1025,7 +1291,12 @@ export function createBoardMcpServer(service: BoardService): McpServer {
 
         const candidates = snap.tasks.filter((t) => {
           if (t.archivedAt !== undefined || !allowedPhases.has(t.phase)) return false
-          if (t.subPhase === 'permission_pending') return false
+          if (t.runScope || blockedByStaleInputs(t) || t.approvedAt === undefined || t.taskKind === 'human' || hasOpenExecution(t) ||
+              t.userMarks?.laterAt !== undefined || t.userMarks?.ignoredAt !== undefined || (t.userMarks?.snoozedUntil ?? 0) > Date.now() ||
+              (t.phase === 'todo' && t.subPhase !== 'ready') ||
+              ['permission_pending', 'blocked', 'human_turn', 'review', 'reminder_due'].includes(t.subPhase)) return false
+          const next = nextExecutableStep(t)
+          if (next?.assignee === 'human' || next?.gateMode === 'manual' || (!next && t.subgoalRollup.requiredRemaining > 0)) return false
           if (requiresPermissionConfirmation(t, snap.sessionDefaultPermission)) return false
           if (args.workspaceId && t.workspaceId !== args.workspaceId) return false
           if (args.workspacePath) {
@@ -1067,9 +1338,173 @@ export function createBoardMcpServer(service: BoardService): McpServer {
         return textResult({
           ok: true,
           task: summarizeTask(best),
-          nextSubgoals: unblockedSubgoals(best.subgoals),
+          nextSubgoals: availableSteps(describeTask(best)),
           candidatesCount: candidates.length,
         })
+      } catch (err) {
+        return errResult(err)
+      }
+    },
+  )
+
+  // App-only human-gate tools (visibility: ["app"] — callable ONLY by embedded MCP App card UI, hidden from AI model)
+  server.registerTool(
+    'board_app_approve_draft',
+    {
+      title: 'Approve AI Draft (Card UI Only)',
+      description: 'Human-triggered action inside MCP App card to approve a todo/draft task to todo/ready.',
+      inputSchema: {
+        taskId: z.string().min(1),
+        approvalDigest: z.string().optional(),
+        planReceipt: z.string().optional(),
+      },
+      _meta: { ui: { resourceUri: MCP_APP_CARD_URI, visibility: ['app'] } },
+    },
+    async ({ taskId, approvalDigest, planReceipt }, extra) => {
+      try {
+        authorize('board_app_approve_draft', { taskId }, extra._meta)
+        const task = approveCard(taskId, approvalDigest ?? null, planReceipt ?? null)
+        return textResult({ ok: true, task: summarizeTask(task) }, { ok: true, task })
+      } catch (err) {
+        return errResult(err)
+      }
+    },
+  )
+
+  server.registerTool(
+    'board_app_approve_and_dispatch',
+    {
+      title: 'Approve Draft & Dispatch (Card UI Only)',
+      description:
+        'Human-triggered action inside MCP App card to confirm permission if needed, approve an AI draft (if pending), and launch an execution session.',
+      inputSchema: {
+        taskId: z.string().min(1),
+        approvalDigest: z.string().optional(),
+        planReceipt: z.string().optional(),
+        mode: z.enum(['auto', 'new', 'resume', 'rework']).default('auto'),
+      },
+      _meta: { ui: { resourceUri: MCP_APP_CARD_URI, visibility: ['app'] } },
+    },
+    async (args, extra) => {
+      try {
+        authorize('board_app_approve_and_dispatch', args, extra._meta)
+        const approved = approveCard(args.taskId, args.approvalDigest ?? null, args.planReceipt ?? null)
+        const res = await service.dispatchTask(args.taskId, { mode: args.mode, source: 'ui', planReceipt: approved.planReceipt ?? null })
+        return textResult(
+          {
+            ok: true,
+            action: res.action,
+            executionId: res.executionId,
+            conversationId: res.conversationId,
+            phase: res.task.phase,
+            task: summarizeTask(res.task),
+          },
+          {
+            ok: true,
+            task: res.task,
+            action: res.action,
+            executionId: res.executionId,
+            conversationId: res.conversationId,
+            phase: res.task.phase,
+          },
+        )
+      } catch (err) {
+        return errResult(err)
+      }
+    },
+  )
+
+  server.registerTool(
+    'board_app_accept_round',
+    {
+      title: 'Accept Current Round (Card UI Only)',
+      description: 'Complete the displayed round without ending the recurring schedule.',
+      inputSchema: { taskId: z.string().min(1), planReceipt: z.string().min(1), scheduleReceipt: z.string().min(1) },
+      _meta: { ui: { resourceUri: MCP_APP_CARD_URI, visibility: ['app'] } },
+    },
+    async (args, extra) => {
+      try {
+        authorize('board_app_accept_round', args, extra._meta)
+        const current = service.getTask(args.taskId)
+        if (!current) throw new Error('The task no longer exists.')
+        checkDisplayedPlan(current, args.planReceipt)
+        if (!activeRoundKind(current) || latestReviewState(current)?.needsInspection) {
+          throw new Error('Review the current round in Agy Board before accepting.')
+        }
+        const task = service.completeScheduleCycle(args.taskId, { planReceipt: args.planReceipt }, 'ui', args.scheduleReceipt)
+        return textResult({ ok: true, task: summarizeTask(task) }, { ok: true, task })
+      } catch (err) {
+        return errResult(err)
+      }
+    },
+  )
+
+  server.registerTool(
+    'board_app_human_step',
+    {
+      title: 'Confirm Human Step (Card UI Only)',
+      description: 'Record the current human handoff without granting the model permission to perform human work.',
+      inputSchema: { taskId: z.string().min(1), subgoalId: z.string().min(1), status: z.enum(['open', 'done']), planReceipt: z.string().optional() },
+      _meta: { ui: { resourceUri: MCP_APP_CARD_URI, visibility: ['app'] } },
+    },
+    async (args, extra) => {
+      try {
+        authorize('board_app_human_step', args, extra._meta)
+        const task = service.getTask(args.taskId)
+        const step = task?.subgoals.find((s) => s.id === args.subgoalId)
+        if (!step || task?.approvedAt === undefined || (step.assignee !== 'human' && step.gateMode !== 'manual')) {
+          throw new Error('Select a human step on an approved task.')
+        }
+        const result = await service.updateSubgoalAndHandoff(
+          args.taskId, args.subgoalId, { status: args.status }, 'ui', undefined, args.planReceipt ?? null,
+        )
+        return textResult({ ok: true, task: summarizeTask(result.task) }, { ok: true, task: result.task })
+      } catch (err) {
+        return errResult(err)
+      }
+    },
+  )
+
+  server.registerTool(
+    'board_app_confirm_permission',
+    {
+      title: 'Confirm Elevated Permission (Card UI Only)',
+      description: 'Human-triggered action inside MCP App card to confirm elevated execution permission.',
+      inputSchema: {
+        taskId: z.string().min(1),
+        approvalDigest: z.string().optional(),
+        planReceipt: z.string().optional(),
+      },
+      _meta: { ui: { resourceUri: MCP_APP_CARD_URI, visibility: ['app'] } },
+    },
+    async ({ taskId, approvalDigest, planReceipt }, extra) => {
+      try {
+        authorize('board_app_confirm_permission', { taskId }, extra._meta)
+        const task = service.confirmPermission(taskId, approvalDigest ?? null, planReceipt ?? null)
+        return textResult({ ok: true, task: summarizeTask(task) }, { ok: true, task })
+      } catch (err) {
+        return errResult(err)
+      }
+    },
+  )
+
+  server.registerTool(
+    'board_app_save_user_notes',
+    {
+      title: 'Save Human Notes (Card UI Only)',
+      description: 'Human-triggered inline edit inside MCP App card to update protected userNotes.',
+      inputSchema: {
+        taskId: z.string().min(1),
+        userNotes: z.string().max(10000),
+        noteReceipt: z.string().optional(),
+      },
+      _meta: { ui: { resourceUri: MCP_APP_CARD_URI, visibility: ['app'] } },
+    },
+    async ({ taskId, userNotes, noteReceipt }, extra) => {
+      try {
+        authorize('board_app_save_user_notes', { taskId }, extra._meta)
+        const task = service.updateTask(taskId, { userNotes }, 'ui', undefined, { userNotes: noteReceipt })
+        return textResult({ ok: true, task: summarizeTask(task) }, { ok: true, task })
       } catch (err) {
         return errResult(err)
       }

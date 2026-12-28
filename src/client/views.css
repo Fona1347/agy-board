@@ -1,10 +1,5 @@
-/* =========================================================
-   3-VIEW DIFFERENTIATED UX STYLES (Focus / Kanban / List)
-   Uses host-following --agy-* tokens; zero border-left bars;
-   360px Aux Pane safe with zero horizontal overflow.
-   ========================================================= */
-
-/* --- Focus View: Pin, Snooze Menu, Quiet Pool --- */
+/* View-specific actions and detail controls. The shared layout, time rail
+   and responsive cards live in collections.css. */
 .focus-pin-btn {
   display: inline-flex;
   align-items: center;
@@ -21,8 +16,6 @@
   transition: opacity 0.12s ease, color 0.12s ease, background 0.12s ease;
 }
 
-.focus-row-card:hover .focus-pin-btn,
-.focus-row-plain:hover .focus-pin-btn,
 .list-row:hover .focus-pin-btn,
 .focus-pin-btn.is-pinned,
 .focus-pin-btn:focus-visible {
@@ -35,130 +28,40 @@
 }
 
 .focus-pin-btn.is-pinned {
-  color: var(--agy-amber);
+  color: var(--primary-ink);
 }
 
-.snooze-menu-wrap {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-}
-
-.focus-snooze-trigger {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  white-space: nowrap;
-}
-
-.focus-snooze-trigger.is-open {
-  opacity: 1;
-  background: color-mix(in srgb, var(--agy-fg) 8%, transparent);
-  color: var(--agy-fg);
-}
-
-.snooze-menu {
-  position: absolute;
-  top: calc(100% + 4px);
-  right: 0;
-  z-index: 40;
-  min-width: 142px;
-  padding: 4px;
-  border-radius: 9px;
-  border: 1px solid var(--agy-border-strong);
-  background: var(--agy-card-elevated);
-  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.28);
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.snooze-menu-item {
+.quiet-pool-action-btn {
+  height: 24px;
+  padding: 0 8px;
   border: none;
+  border-radius: var(--r-sm, 6px);
   background: transparent;
-  color: var(--agy-fg);
-  text-align: left;
-  font-size: 12px;
-  padding: 5px 8px;
-  border-radius: 6px;
-  cursor: pointer;
-  white-space: nowrap;
-}
-
-.snooze-menu-item:hover {
-  background: var(--agy-card-hover);
-}
-
-.snooze-menu-item.is-danger {
-  color: var(--agy-danger-fg);
-}
-
-.snooze-menu-sep {
-  height: 1px;
-  background: var(--agy-border);
-  margin: 2px 4px;
-}
-
-.quiet-pool-box {
-  border: 1px solid var(--agy-border);
-  border-radius: 10px;
-  background: color-mix(in srgb, var(--agy-card) 58%, transparent);
-  padding: 10px 14px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.quiet-pool-body {
-  display: flex;
-  flex-direction: column;
+  color: var(--fg-muted, var(--agy-muted-fg));
+  font-size: 11.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   gap: 4px;
-}
-
-.quiet-pool-empty-hint {
-  font-size: 12px;
-  color: var(--agy-muted-fg);
-  padding: 2px 0 6px;
-}
-
-.quiet-pool-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 5px 6px;
-  border-radius: 7px;
-  cursor: pointer;
-  min-width: 0;
-  transition: background 0.12s ease;
-}
-
-.quiet-pool-row:hover {
-  background: color-mix(in srgb, var(--agy-fg) 6%, transparent);
-}
-
-.quiet-pool-row-main {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  flex: 1;
-  min-width: 0;
-  flex-wrap: wrap;
-}
-
-.quiet-pool-row-title {
-  font-size: 12.5px;
-  color: var(--agy-fg);
-  overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 100%;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 120ms ease, color 120ms ease;
 }
 
-/* --- Kanban View: Launch Strip, Live Telemetry, Hidden Summary --- */
-.kanban-concurrency-pill {
-  font-size: 11px;
-  letter-spacing: 0.01em;
+.quiet-pool-action-btn:hover {
+  background: var(--s1, var(--agy-muted));
+  color: var(--fg, var(--agy-fg));
+}
+
+.quiet-pool-action-btn.is-approve {
+  color: var(--ok-ink, var(--agy-ok-fg));
+}
+
+.quiet-pool-action-btn.is-approve:hover {
+  background: var(--ok-bg, var(--agy-ok-bg));
+  color: var(--ok-ink, var(--agy-ok-fg));
 }
 
 .kanban-launch-strip {
@@ -166,9 +69,9 @@
   flex-direction: column;
   gap: 8px;
   padding: 10px 12px;
-  border-radius: 10px;
-  border: 1px solid var(--agy-active-border);
-  background: var(--agy-tint-active-bg);
+  border-radius: var(--r-md, 10px);
+  border: none;
+  background: var(--s1, var(--agy-recessed-bg));
 }
 
 .kanban-launch-strip-title {
@@ -185,52 +88,57 @@
   gap: 6px;
 }
 
-.kanban-hidden-summary {
+.receipt-tag {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 0 5px;
+  border-radius: 4px;
+  border: none;
+  background: var(--s1, color-mix(in srgb, var(--agy-fg) 5%, transparent));
+  color: var(--fg-muted, var(--agy-muted-fg));
+  line-height: 1.45;
+  white-space: nowrap;
+}
+
+.receipt-err-text {
+  color: var(--agy-danger-fg);
+}
+
+.detail-receipt-card {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 10px;
-  border-radius: 8px;
-  background: var(--agy-recessed-bg);
-  font-size: 11.5px;
-  color: var(--agy-muted-fg);
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 13px;
+  border-radius: var(--r-md, 10px);
+  border: none;
+  background: var(--s1, var(--agy-recessed-bg));
 }
 
-.kanban-older-link {
-  color: var(--agy-muted-fg);
+.detail-receipt-body {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--agy-fg);
+  word-break: break-word;
 }
 
-.kanban-older-link:hover {
-  color: var(--agy-primary-text);
-}
-
-.card-elapsed-pill {
-  font-size: 10.5px;
-  padding: 1px 6px;
-}
-
-.card-next-subgoal {
-  font-size: 11px;
-  color: var(--card-muted-fg, var(--agy-muted-fg));
-}
-
-.card-worktree-badge {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 10.5px;
-  max-width: 150px;
+.detail-receipt-body.is-compact {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
   overflow: hidden;
-  text-overflow: ellipsis;
 }
 
-.card-active-jump-btn {
-  padding: 1px 6px;
+.detail-reviewer-note {
   font-size: 11.5px;
-  line-height: 1.2;
+  line-height: 1.45;
+  color: var(--agy-muted-fg);
+  padding-top: 6px;
+  border-top: 1px dashed var(--agy-border);
+  word-break: break-word;
 }
 
-/* --- List View: 4-Axis Toolbar, Sort, Multi-Select & Batch Bar --- */
+/* List toolbar and status actions */
 .list-master-pane {
   position: relative;
   outline: none;
@@ -250,10 +158,10 @@
 }
 
 .list-sort-select {
-  background: var(--agy-card);
-  color: var(--agy-fg);
-  border: 1px solid var(--agy-border);
-  border-radius: 6px;
+  background: var(--s1, var(--agy-card));
+  color: var(--fg, var(--agy-fg));
+  border: none;
+  border-radius: var(--r-sm, 6px);
   padding: 2px 6px;
   font-size: 11px;
   cursor: pointer;
@@ -271,46 +179,24 @@
 }
 
 .list-groups-scroll {
+  /* The workspace picker can disappear while selecting. Keep the text measure stable. */
+  scrollbar-gutter: stable;
   flex: 1 1 0%;
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
-}
-
-.list-row-check {
-  opacity: 0;
-  width: 14px;
-  height: 14px;
-  margin: 2px 0 0;
-  flex-shrink: 0;
-  cursor: pointer;
-  accent-color: var(--agy-primary);
-  transition: opacity 0.12s ease;
-}
-
-.list-row:hover .list-row-check,
-.list-row-check.is-visible,
-.list-row-check:focus-visible {
-  opacity: 1;
-}
-
-.list-row.is-checked {
-  background: color-mix(in srgb, var(--agy-primary) 10%, var(--agy-card));
-}
-
-.list-row-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  flex-shrink: 0;
+  padding: 6px 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 
 .list-subphase-pill {
-  border: 1px solid var(--agy-border);
-  background: transparent;
-  color: var(--agy-muted-fg);
+  border: none;
+  background: var(--s1, transparent);
+  color: var(--fg-muted, var(--agy-muted-fg));
   border-radius: 999px;
   padding: 1px 7px;
   font-size: 10.5px;
@@ -320,176 +206,82 @@
 }
 
 .list-subphase-pill.is-ready {
-  color: var(--agy-fg);
-  background: color-mix(in srgb, var(--agy-fg) 6%, transparent);
+  color: var(--fg, var(--agy-fg));
+  background: var(--s1, color-mix(in srgb, var(--agy-fg) 6%, transparent));
+}
+
+.list-subphase-pill.is-draft {
+  background: var(--warn-bg, var(--agy-warn-bg));
+  color: var(--warn-ink, var(--agy-warn-fg));
 }
 
 .list-subphase-pill.is-backlog {
-  color: var(--agy-muted-fg);
-  border-style: dashed;
+  color: var(--fg-subtle, var(--agy-muted-fg));
+  background: transparent;
 }
 
 .list-subphase-pill:hover {
-  border-color: var(--agy-primary);
-  color: var(--agy-primary-text);
+  background: var(--s1-hover);
+  color: var(--primary-ink, var(--agy-primary-text));
 }
 
 .list-group-select-btn {
   opacity: 0.72;
   font-size: 10.5px;
   padding: 1px 6px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .list-group-header:hover .list-group-select-btn {
   opacity: 1;
 }
 
-.list-batch-bar {
-  position: sticky;
-  bottom: 0;
-  z-index: 10;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 8px 10px;
-  border-top: 1px solid var(--agy-border-strong);
-  background: var(--agy-card-elevated);
-  box-shadow: 0 -6px 18px rgba(0, 0, 0, 0.22);
-}
-
-.list-batch-summary {
-  display: flex;
+.order-reset {
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 12px;
-  color: var(--agy-fg-strong);
+  justify-content: center;
+  flex-shrink: 0;
+  gap: 5px;
+  padding: 4px;
+  border: none;
+  border-radius: var(--r-sm);
+  color: var(--fg-muted);
+  font-size: var(--t-label);
+  background: none;
+  cursor: pointer;
 }
+.order-reset:hover { background: var(--primary-soft); color: var(--primary-ink); }
 
-.list-batch-actions {
-  display: flex;
-  flex-wrap: wrap;
+.list-schedule-switch {
+  position: relative;
+  display: inline-flex;
   align-items: center;
-  gap: 5px;
+  width: 30px;
+  height: 17px;
+  padding: 2px;
+  border-radius: var(--r-pill, 999px);
+  border: 1px solid var(--hairline-strong, var(--agy-border-strong));
+  background: var(--s1, var(--agy-recessed-bg));
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 140ms ease, border-color 140ms ease;
 }
 
-.list-batch-select {
-  background: var(--agy-card);
-  color: var(--agy-fg);
-  border: 1px solid var(--agy-border);
-  border-radius: 6px;
-  padding: 2px 6px;
-  font-size: 11px;
-  max-width: 118px;
+.list-schedule-switch.is-on {
+  background: var(--board-primary, var(--agy-primary));
+  border-color: var(--board-primary, var(--agy-primary));
 }
 
-/* Responsive 360px Aux Pane safety */
-.board-shell.is-narrow .focus-timeline-row {
-  grid-template-columns: 52px minmax(0, 1fr);
+.list-schedule-knob {
+  width: 11px;
+  height: 11px;
+  border-radius: var(--r-pill, 999px);
+  background: #ffffff;
+  transform: translateX(0);
+  transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.board-shell.is-narrow .ddl-rail {
-  padding: 9px 6px 9px 0;
-  gap: 5px;
-}
-
-.board-shell.is-narrow .focus-row-card,
-.board-shell.is-narrow .focus-row-plain {
-  padding: 8px 10px;
-  gap: 6px;
-}
-
-.board-shell.is-narrow .focus-row-main {
-  flex-direction: column;
-  align-items: stretch;
-  gap: 5px;
-}
-
-.board-shell.is-narrow .focus-row-content {
-  gap: 7px;
-}
-
-.board-shell.is-narrow .focus-row-title {
-  font-size: 13px;
-  line-height: 1.38;
-}
-
-.board-shell.is-narrow .focus-row-aside {
-  width: 100%;
-  justify-content: flex-end;
-  gap: 4px;
-  margin-top: 0;
-}
-
-.board-shell.is-narrow .focus-row-aside .focus-ignore-btn {
-  opacity: 0.72;
-  font-size: 11px;
-  padding: 1px 5px;
-}
-
-.board-shell.is-narrow .focus-row-aside .focus-ignore-btn:hover,
-.board-shell.is-narrow .focus-row-aside .focus-snooze-trigger.is-open {
-  opacity: 1;
-}
-
-.board-shell.is-narrow .inbox-actions-row {
-  gap: 6px;
-  padding-top: 6px;
-}
-
-.board-shell.is-narrow .inbox-actions-btns {
-  gap: 5px;
-}
-
-.board-shell.is-narrow .quiet-pool-row {
-  flex-wrap: wrap;
-}
-
-@media (max-width: 640px) {
-  .focus-timeline-row {
-    grid-template-columns: 52px minmax(0, 1fr);
-  }
-  .ddl-rail {
-    padding: 9px 6px 9px 0;
-    gap: 5px;
-  }
-  .focus-row-card,
-  .focus-row-plain {
-    padding: 8px 10px;
-    gap: 6px;
-  }
-  .focus-row-main {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 5px;
-  }
-  .focus-row-content {
-    gap: 7px;
-  }
-  .focus-row-title {
-    font-size: 13px;
-    line-height: 1.38;
-  }
-  .focus-row-aside {
-    width: 100%;
-    justify-content: flex-end;
-    gap: 4px;
-    margin-top: 0;
-  }
-  .focus-row-aside .focus-ignore-btn {
-    opacity: 0.72;
-    font-size: 11px;
-    padding: 1px 5px;
-  }
-  .focus-row-aside .focus-ignore-btn:hover,
-  .focus-row-aside .focus-snooze-trigger.is-open {
-    opacity: 1;
-  }
-  .inbox-actions-row {
-    gap: 6px;
-    padding-top: 6px;
-  }
-  .inbox-actions-btns {
-    gap: 5px;
-  }
+.list-schedule-switch.is-on .list-schedule-knob {
+  transform: translateX(13px);
 }

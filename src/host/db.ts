@@ -3,11 +3,19 @@
  * Implements idempotent migrations, WAL concurrency, monotonic revision tracking,
  * and normalized domain hydration.
  */
+import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { parseRunScope } from '../core/subgoals.ts'
+import { scheduleReceipt } from './schedule-claim.ts'
+import { approvalDigest, planReceipt, textReceipts } from './displayed-plan.ts'
+import { reviewDigest } from './review-launch.ts'
+import { isIdea, plannerDigest } from './planner-assignment.ts'
 import {
   computeSubgoalRollup,
+  isValidTimeZone,
+  partsInZone,
   normalizeTags,
   reconcilePhaseStatus,
   type CanonicalStatus,
@@ -16,7 +24,14 @@ import {
   type ExecutionContractSnapshot,
   type ExecutionOutcome,
   type ExecutionRecord,
+  type GateMode,
+  type GateReceipt,
+  type RunnerMode,
+  type HandoffTrigger,
+  type HumanSubKind,
+  type RemindCycle,
   type ScheduleRule,
+  type StepAssignee,
   type SubgoalKind,
   type SubgoalRecord,
   type SubgoalStatus,
@@ -24,6 +39,7 @@ import {
   type TaskEventRecord,
   type TaskFreeze,
   type TaskHandover,
+  type TaskKind,
   type TaskPermission,
   type TaskPhase,
   type TaskPriority,
@@ -43,7 +59,7 @@ export interface Migration {
   sql: string
 }
 
-const MIGRATIONS: readonly Migration[] = [
+export const BOARD_MIGRATIONS: readonly Migration[] = [
   {
     version: 1,
     name: '0001_init_board',
@@ -263,6 +279,173 @@ const MIGRATIONS: readonly Migration[] = [
       ALTER TABLE task_executions ADD COLUMN contract_snapshot_json TEXT;
     `,
   },
+  {
+    // v0.1.1 three-kind tasks (agent/human/relay) + Step Inspector metadata.
+    version: 6,
+    name: '0006_task_kind_and_step_inspector',
+    sql: `
+      ALTER TABLE tasks ADD COLUMN task_kind TEXT NOT NULL DEFAULT 'agent';
+      ALTER TABLE tasks ADD COLUMN human_sub_kind TEXT;
+      ALTER TABLE tasks ADD COLUMN time_slot TEXT;
+      ALTER TABLE tasks ADD COLUMN track_name TEXT;
+      ALTER TABLE task_subgoals ADD COLUMN assignee TEXT NOT NULL DEFAULT 'agent';
+      ALTER TABLE task_subgoals ADD COLUMN reminder_time TEXT;
+      ALTER TABLE task_subgoals ADD COLUMN remind_cycle TEXT;
+      ALTER TABLE task_subgoals ADD COLUMN time_slot TEXT;
+      ALTER TABLE task_subgoals ADD COLUMN step_note TEXT;
+      ALTER TABLE task_subgoals ADD COLUMN step_prompt TEXT;
+      ALTER TABLE task_subgoals ADD COLUMN handoff_trigger TEXT;
+      ALTER TABLE task_subgoals ADD COLUMN sandbox_dir TEXT;
+    `,
+  },
+  {
+    version: 7,
+    name: '0007_subgoal_goal_runner_and_gates',
+    sql: `
+      ALTER TABLE tasks ADD COLUMN runner_mode TEXT NOT NULL DEFAULT 'goal_continuous';
+      ALTER TABLE tasks ADD COLUMN default_gate_mode TEXT NOT NULL DEFAULT 'auto';
+      ALTER TABLE tasks ADD COLUMN max_subgoal_attempts INTEGER NOT NULL DEFAULT 3;
+      ALTER TABLE tasks ADD COLUMN parent_task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL;
+      ALTER TABLE tasks ADD COLUMN approved_at INTEGER;
+      CREATE INDEX IF NOT EXISTS tasks_parent_idx ON tasks(parent_task_id);
+      -- Do not silently opt an already running conversation into automatic continuation.
+      UPDATE tasks SET runner_mode = 'manual' WHERE phase = 'active';
+      UPDATE tasks SET approved_at = created_at WHERE created_by = 'user' AND sub_phase NOT IN ('draft', 'backlog');
+      UPDATE tasks SET approved_at = (
+        -- Only the last move within the planning queue can grant consent. A previous
+        -- approval cannot outlive a withdrawal or a subsequent AI move back to Ready.
+        SELECT CASE WHEN e.source IN ('ui','cli') AND json_extract(e.payload_json, '$.subPhase') = 'ready'
+          THEN e.created_at END
+        FROM task_events e WHERE e.task_id = tasks.id AND e.kind = 'phase_changed'
+          AND CASE WHEN json_valid(e.payload_json) THEN json_extract(e.payload_json, '$.subPhase') END
+            IN ('idea','draft','backlog','ready')
+        ORDER BY e.created_at DESC, e.rowid DESC LIMIT 1
+      ) WHERE created_by = 'ai' AND sub_phase NOT IN ('draft','backlog');
+      UPDATE tasks SET sub_phase = 'draft' WHERE created_by = 'ai' AND phase = 'todo'
+        AND sub_phase = 'ready' AND approved_at IS NULL;
+      ALTER TABLE task_subgoals ADD COLUMN gate_mode TEXT NOT NULL DEFAULT 'auto';
+      -- Apply the new review default only to unstarted work. In-flight and
+      -- historical runs must keep the contract they were dispatched with.
+      UPDATE task_subgoals AS s SET gate_mode = 'review'
+        WHERE s.status = 'open' AND s.assignee = 'agent'
+          AND (s.kind = 'review' OR (s.kind = 'acceptance' AND s.id = (
+            SELECT tail.id FROM task_subgoals tail WHERE tail.task_id = s.task_id
+            ORDER BY tail.sort_order DESC, tail.created_at DESC, tail.rowid DESC LIMIT 1
+          )))
+          AND EXISTS (SELECT 1 FROM tasks t WHERE t.id = s.task_id AND t.phase = 'todo'
+            AND t.archived_at IS NULL AND t.task_kind <> 'human')
+          AND NOT EXISTS (SELECT 1 FROM task_executions e WHERE e.task_id = s.task_id);
+      ALTER TABLE task_subgoals ADD COLUMN verify_cmd TEXT;
+      ALTER TABLE task_subgoals ADD COLUMN expected_refs_json TEXT NOT NULL DEFAULT '[]';
+      ALTER TABLE task_subgoals ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE task_subgoals ADD COLUMN last_gate_receipt_json TEXT;
+      ALTER TABLE task_subgoals ADD COLUMN approved_command_hash TEXT;
+      ALTER TABLE task_subgoals ADD COLUMN gate_lease TEXT;
+      ALTER TABLE task_subgoals ADD COLUMN gate_started_at INTEGER;
+      ALTER TABLE task_executions ADD COLUMN requested_model TEXT;
+      ALTER TABLE task_executions ADD COLUMN actual_model TEXT;
+      ALTER TABLE task_executions ADD COLUMN model_downgraded INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE task_executions ADD COLUMN continuation_count INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE task_executions ADD COLUMN stalled_count INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE task_executions ADD COLUMN last_progress_fingerprint TEXT;
+      CREATE INDEX IF NOT EXISTS exec_conv_open_idx ON task_executions(conversation_id, ended_at);
+      CREATE TABLE IF NOT EXISTS task_baton_queue (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        subgoal_id TEXT NOT NULL DEFAULT '',
+        kind TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'pending',
+        payload_json TEXT NOT NULL DEFAULT '{}',
+        created_at INTEGER NOT NULL,
+        claimed_at INTEGER,
+        claim_token TEXT,
+        finished_at INTEGER,
+        execution_id TEXT,
+        error TEXT
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS baton_pending_idx ON task_baton_queue(task_id, subgoal_id, kind)
+        WHERE state IN ('pending', 'claimed');
+      CREATE INDEX IF NOT EXISTS baton_ready_idx ON task_baton_queue(state, created_at);
+    `,
+  },
+  {
+    version: 8,
+    name: '0008_scoped_runs_and_research_evidence',
+    sql: `
+      ALTER TABLE tasks ADD COLUMN run_scope TEXT;
+      ALTER TABLE task_executions ADD COLUMN run_scope TEXT;
+      ALTER TABLE tasks ADD COLUMN research_brief_json TEXT;
+      ALTER TABLE task_subgoals ADD COLUMN research_json TEXT;
+      ALTER TABLE task_subgoals ADD COLUMN review_ledger_json TEXT;
+      ALTER TABLE task_subgoals ADD COLUMN input_fingerprints_json TEXT;
+      ALTER TABLE task_subgoals ADD COLUMN stale_inputs_json TEXT;
+    `,
+  },
+  {
+    version: 9,
+    name: '0009_execution_questions',
+    sql: `
+      ALTER TABLE task_executions ADD COLUMN pending_questions_json TEXT;
+      -- Restore only direct questions on a matching live turn. An origin link or
+      -- an older question from a reused conversation cannot claim the execution.
+      UPDATE task_executions AS e SET pending_questions_json = json_array(e.conversation_id)
+      WHERE e.ended_at IS NULL AND e.conversation_id IS NOT NULL
+        AND EXISTS (SELECT 1 FROM tasks t WHERE t.id=e.task_id AND t.archived_at IS NULL
+          AND t.phase='needs_you' AND t.sub_phase='needs_input')
+        AND (SELECT kind FROM task_events q WHERE q.task_id=e.task_id AND q.conversation_id=e.conversation_id
+          AND q.created_at>=e.started_at AND q.kind IN ('hook_ask_question','hook_ask_question_answered')
+          ORDER BY q.created_at DESC, q.rowid DESC LIMIT 1)='hook_ask_question';
+    `,
+  },
+  {
+    version: 10,
+    name: '0010_withdrawn_turns',
+    sql: `
+      CREATE TABLE task_withdrawn_turns (
+        execution_id TEXT PRIMARY KEY NOT NULL REFERENCES task_executions(id) ON DELETE CASCADE,
+        conversation_id TEXT UNIQUE
+      );
+    `,
+  },
+  {
+    version: 11,
+    name: '0011_planner_assignments',
+    sql: `
+      CREATE TABLE task_planner_assignments (
+        task_id TEXT PRIMARY KEY NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        token TEXT NOT NULL,
+        started_at INTEGER NOT NULL,
+        input_digest TEXT NOT NULL,
+        initial_priority TEXT NOT NULL,
+        conversation_id TEXT UNIQUE
+      );
+      DELETE FROM board_meta WHERE key LIKE 'planner-launch:%';
+    `,
+  },
+  {
+    version: 12,
+    name: '0012_inspection_turns',
+    sql: `
+      ALTER TABLE task_conversations ADD COLUMN inspection_state TEXT;
+      UPDATE task_conversations SET inspection_state='open' WHERE role='planner' AND EXISTS (
+        SELECT 1 FROM task_planner_assignments p WHERE p.task_id=task_conversations.task_id
+          AND p.conversation_id=task_conversations.conversation_id);
+      UPDATE task_conversations SET inspection_state=CASE WHEN json_extract(review_json,'$.exit') IS NULL
+        THEN 'open' ELSE 'ended' END WHERE role='reviewer' AND json_valid(review_json);
+    `,
+  },
+  {
+    version: 13,
+    name: '0013_reminder_ownership',
+    sql: `
+      CREATE INDEX IF NOT EXISTS task_events_task_kind_idx ON task_events(task_id, kind, created_at);
+    `,
+  },
+  {
+    version: 14,
+    name: '0014_explicit_later',
+    sql: 'ALTER TABLE task_user_marks ADD COLUMN later_at INTEGER;',
+  },
 ]
 
 function parseJsonSafe<T>(raw: string | null | undefined, fallback: T): T {
@@ -271,6 +454,59 @@ function parseJsonSafe<T>(raw: string | null | undefined, fallback: T): T {
     return JSON.parse(raw) as T
   } catch {
     return fallback
+  }
+}
+
+/** v6–12 copied the first scheduled slot into reminder_at. Preserve genuine one-offs and ambiguous history. */
+function migrateScheduledCopies(db: DatabaseSync): void {
+  const history = db.prepare(`SELECT kind, payload_json FROM task_events WHERE task_id=?
+    AND kind IN ('reminder_updated','schedule_updated','task_updated') ORDER BY rowid DESC`)
+  const appointments = db.prepare(`SELECT id, reminder_time FROM task_subgoals WHERE task_id=? AND assignee='human'
+    AND status IN ('open','in_progress') AND reminder_time IS NOT NULL`)
+  const bind = db.prepare('UPDATE tasks SET schedule_json=? WHERE id=?')
+  const unmirror = db.prepare('UPDATE tasks SET reminder_at=NULL, reminded_at=NULL WHERE id=?')
+  for (const row of db.prepare(`SELECT id, schedule_json, reminder_at FROM tasks
+      WHERE schedule_json IS NOT NULL OR reminder_at IS NOT NULL`).all()) {
+    const id = String(row.id)
+    const rule = parseJsonSafe<ScheduleRule | undefined>(row.schedule_json as string | null, undefined)
+    if (row.schedule_json !== null && (!rule || typeof rule !== 'object' || Array.isArray(rule) || rule.reminderStepId)) continue
+    // Respect later manual edits, and an earlier explicit alarm at the exact same time.
+    let copiedAt: number | undefined
+    let manual = false
+    for (const event of history.iterate(id)) {
+      const payload = parseJsonSafe<{ fields?: unknown; schedule?: ScheduleRule; reminderAt?: number } | undefined>(String(event.payload_json), undefined)
+      if (event.kind === 'reminder_updated') {
+        manual = copiedAt === undefined || payload?.reminderAt === row.reminder_at
+        break
+      }
+      if (!payload || (event.kind === 'task_updated' &&
+          (!Array.isArray(payload.fields) || payload.fields.includes('reminderAt')))) {
+        manual = true
+        break
+      }
+      if (event.kind === 'schedule_updated' && payload.schedule?.action === 'remind' &&
+          payload.schedule.enabled && typeof payload.schedule.nextRunAt === 'number') {
+        copiedAt ??= payload.schedule.nextRunAt
+      }
+    }
+    if (manual) continue
+    if (rule?.enabled && rule.action === 'remind' && rule.nextRunAt !== undefined && rule.mode !== 'after_completion') {
+      // A step-authored rule stores both clock fields. A board-authored rule has a schedule_updated event.
+      const fromStep = Number.isInteger(rule.atHour) && Number.isInteger(rule.atMinute)
+      const slot = fromStep ? { hour: rule.atHour, minute: rule.atMinute }
+        : copiedAt !== undefined && typeof rule.timeZone === 'string' && isValidTimeZone(rule.timeZone) &&
+            Number.isFinite(new Date(copiedAt).getTime())
+          ? partsInZone(rule.timeZone, copiedAt) : undefined
+      if (slot) {
+        const clock = String(slot.hour).padStart(2, '0') + ':' + String(slot.minute).padStart(2, '0')
+        const owners = appointments.all(id).filter((s) => String(s.reminder_time).padStart(5, '0') === clock)
+        if (owners.length === 1) {
+          bind.run(JSON.stringify({ ...rule, reminderStepId: owners[0].id }), id)
+          if (fromStep) copiedAt = rule.nextRunAt
+        }
+      }
+    }
+    if (copiedAt !== undefined && copiedAt === row.reminder_at) unmirror.run(id)
   }
 }
 
@@ -288,18 +524,47 @@ export class BoardDatabase {
   readonly db: DatabaseSync
   readonly dbPath: string
 
-  constructor(dbPath: string, options: { recoverOrphans?: boolean } = {}) {
+  /** Stop must never create a board, migrate an old installation or wait on a writer. */
+  static readForStop<T>(dbPath: string, inspect: (db: Pick<BoardDatabase, 'db'>) => T): T | undefined {
+    const db = new DatabaseSync(dbPath, { readOnly: true })
+    try {
+      db.exec('BEGIN') // Hold a single read snapshot across execution, steps and progress.
+      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'").get() ||
+          db.prepare('SELECT MAX(version) AS v FROM schema_migrations').get()?.v !== BOARD_MIGRATIONS.at(-1)!.version) return
+      return inspect({ db })
+    } finally { db.close() }
+  }
+
+  constructor(dbPath: string, options: { recoverOrphans?: boolean; hookOnly?: boolean } = {}) {
     this.dbPath = dbPath
-    if (dbPath !== ':memory:') {
-      mkdirSync(dirname(dbPath), { recursive: true })
-    }
+    if (dbPath !== ':memory:' && !options.hookOnly) mkdirSync(dirname(dbPath), { recursive: true })
     this.db = new DatabaseSync(dbPath)
-    this.db.exec('PRAGMA journal_mode = WAL;')
-    this.db.exec('PRAGMA busy_timeout = 5000;')
-    this.db.exec('PRAGMA foreign_keys = ON;')
-    this.migrate()
-    if (options.recoverOrphans !== false) {
-      this.recoverOrphanedExecutions()
+    try {
+      this.db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;')
+      // The read-only Stop decision already checked the schema. Never migrate on that path.
+      if (options.hookOnly) return
+      this.enableWal()
+      // Keep schema versions and compatibility columns in one atomic upgrade.
+      this.inTransaction(() => this.migrate())
+      if (options.recoverOrphans !== false) this.recoverOrphanedExecutions()
+    } catch (error) {
+      this.db.close()
+      throw error
+    }
+  }
+
+  private enableWal(): void {
+    // Two fresh connections may both hold a read lock while switching journal mode.
+    // SQLite can return BUSY immediately to avoid a lock upgrade deadlock.
+    const deadline = performance.now() + 5_000
+    for (let delay = 4; ; delay = Math.min(delay * 2, 64)) {
+      try {
+        this.db.exec('PRAGMA journal_mode = WAL;')
+        return
+      } catch (error) {
+        if ((error as { errcode?: number }).errcode !== 5 || performance.now() >= deadline) throw error
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay)
+      }
     }
   }
 
@@ -345,6 +610,48 @@ export class BoardDatabase {
     if (!cols.has('user_notes')) {
       this.db.exec("ALTER TABLE tasks ADD COLUMN user_notes TEXT NOT NULL DEFAULT '';")
     }
+    if (!cols.has('task_kind')) {
+      this.db.exec("ALTER TABLE tasks ADD COLUMN task_kind TEXT NOT NULL DEFAULT 'agent';")
+    }
+    if (!cols.has('human_sub_kind')) {
+      this.db.exec('ALTER TABLE tasks ADD COLUMN human_sub_kind TEXT;')
+    }
+    if (!cols.has('time_slot')) {
+      this.db.exec('ALTER TABLE tasks ADD COLUMN time_slot TEXT;')
+    }
+    if (!cols.has('track_name')) {
+      this.db.exec('ALTER TABLE tasks ADD COLUMN track_name TEXT;')
+    }
+  }
+
+  private ensureSubgoalColumns(): void {
+    const cols = new Set(
+      (this.db.prepare('PRAGMA table_info(task_subgoals)').all() as Array<{ name: string }>).map((c) => c.name),
+    )
+    if (!cols.has('assignee')) {
+      this.db.exec("ALTER TABLE task_subgoals ADD COLUMN assignee TEXT NOT NULL DEFAULT 'agent';")
+    }
+    if (!cols.has('reminder_time')) {
+      this.db.exec('ALTER TABLE task_subgoals ADD COLUMN reminder_time TEXT;')
+    }
+    if (!cols.has('remind_cycle')) {
+      this.db.exec('ALTER TABLE task_subgoals ADD COLUMN remind_cycle TEXT;')
+    }
+    if (!cols.has('time_slot')) {
+      this.db.exec('ALTER TABLE task_subgoals ADD COLUMN time_slot TEXT;')
+    }
+    if (!cols.has('step_note')) {
+      this.db.exec('ALTER TABLE task_subgoals ADD COLUMN step_note TEXT;')
+    }
+    if (!cols.has('step_prompt')) {
+      this.db.exec('ALTER TABLE task_subgoals ADD COLUMN step_prompt TEXT;')
+    }
+    if (!cols.has('handoff_trigger')) {
+      this.db.exec('ALTER TABLE task_subgoals ADD COLUMN handoff_trigger TEXT;')
+    }
+    if (!cols.has('sandbox_dir')) {
+      this.db.exec('ALTER TABLE task_subgoals ADD COLUMN sandbox_dir TEXT;')
+    }
   }
 
   private ensureExecutionColumns(): void {
@@ -353,6 +660,9 @@ export class BoardDatabase {
     )
     if (!cols.has('plan_revision')) {
       this.db.exec('ALTER TABLE task_executions ADD COLUMN plan_revision INTEGER;')
+    }
+    if (!cols.has('isolation_json')) {
+      this.db.exec('ALTER TABLE task_executions ADD COLUMN isolation_json TEXT;')
     }
     if (!cols.has('contract_snapshot_json')) {
       this.db.exec('ALTER TABLE task_executions ADD COLUMN contract_snapshot_json TEXT;')
@@ -365,6 +675,9 @@ export class BoardDatabase {
     )
     if (!cols.has('summary')) {
       this.db.exec('ALTER TABLE task_conversations ADD COLUMN summary TEXT;')
+    }
+    if (!cols.has('review_json')) {
+      this.db.exec('ALTER TABLE task_conversations ADD COLUMN review_json TEXT;')
     }
     if (!cols.has('include_in_handoff')) {
       this.db.exec('ALTER TABLE task_conversations ADD COLUMN include_in_handoff INTEGER NOT NULL DEFAULT 0;')
@@ -439,28 +752,32 @@ export class BoardDatabase {
       (this.db.prepare('SELECT version FROM schema_migrations').all() as Array<{ version: number }>).map((r) => r.version),
     )
     const now = Date.now()
-    for (const m of MIGRATIONS) {
+    for (const m of BOARD_MIGRATIONS) {
       if (applied.has(m.version)) continue
-      this.inTransaction(() => {
-        if (m.version === 3) {
-          this.ensureUserMarksColumns()
-        } else if (m.version === 4) {
-          this.ensureTaskColumns()
-          this.ensureConversationColumns()
-        } else if (m.version === 5) {
-          this.ensureTaskColumns()
-          this.ensureExecutionColumns()
-        } else {
-          this.db.exec(m.sql)
-        }
-        this.db.prepare('INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)').run(
-          m.version,
-          m.name,
-          now,
-        )
-      })
+      if (m.version === 3) {
+        this.ensureUserMarksColumns()
+      } else if (m.version === 4) {
+        this.ensureTaskColumns()
+        this.ensureConversationColumns()
+      } else if (m.version === 5) {
+        this.ensureTaskColumns()
+        this.ensureExecutionColumns()
+      } else if (m.version === 6) {
+        this.ensureTaskColumns()
+        this.ensureSubgoalColumns()
+      } else {
+        if (m.version === 12) this.ensureConversationColumns()
+        this.db.exec(m.sql)
+        if (m.version === 13) migrateScheduledCopies(this.db)
+      }
+      this.db.prepare('INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)').run(
+        m.version,
+        m.name,
+        now,
+      )
     }
     this.ensureTaskColumns()
+    this.ensureSubgoalColumns()
     this.ensureUserMarksColumns()
     this.ensureConversationColumns()
     this.ensureExecutionColumns()
@@ -484,6 +801,22 @@ export class BoardDatabase {
         // ignore rollback failure if connection closed
       }
       throw error
+    }
+  }
+
+  /** Pin a single WAL snapshot while reading the parent rows, their children and
+   * receipts. A caller already writing must keep the same view of its own changes.
+   * SAVEPOINT also nests on older hosts without DatabaseSync.isTransaction. */
+  readSnapshot<T>(fn: () => T): T {
+    if (this.db.isTransaction) return fn()
+    this.db.exec('SAVEPOINT board_read')
+    try {
+      return fn()
+    } catch (error) {
+      this.db.exec('ROLLBACK TO board_read')
+      throw error
+    } finally {
+      this.db.exec('RELEASE board_read')
     }
   }
 
@@ -570,30 +903,70 @@ export class BoardDatabase {
   }
 
   // --- Tasks hydration ---
+  /** Keep references useful across workspaces without exposing the child's local
+   * path or commands. Re-linking the same target or accepting a new round of
+   * the same branch must invalidate an older opinion on the parent. */
+  private researchBranches(id: string): NonNullable<TaskRecord['researchBranches']> {
+    type Branch = NonNullable<TaskRecord['researchBranches']>[number]
+    const branches = new Map<string, { branch: Branch; evidence: ReturnType<typeof createHash> }>()
+    for (const row of this.db.prepare(`SELECT t.id, t.title, t.phase, t.sub_phase, t.workspace_label,
+        t.workspace_id, t.workspace_path, t.plan_revision, r.id AS ref_id, r.kind, r.subgoal_id, r.round, r.target, r.label,
+        EXISTS(SELECT 1 FROM task_subgoals s WHERE s.task_id=t.id AND s.status='done' AND s.stale_inputs_json IS NOT NULL) AS stale
+        FROM tasks t LEFT JOIN task_refs r ON r.task_id=t.id AND r.kind<>'command'
+        WHERE t.parent_task_id=? AND t.research_brief_json IS NOT NULL ORDER BY t.rowid, r.created_at, r.rowid`).all(id)) {
+      const key = String(row.id)
+      let member = branches.get(key)
+      if (!member) {
+        member = {
+          branch: {
+            id: key, title: String(row.title), phase: String(row.phase) as TaskPhase, subPhase: String(row.sub_phase) as TaskSubPhase,
+            workspace: String(row.workspace_label || row.workspace_id || ''), refs: [], ...(row.stale ? { stale: true } : {}),
+          },
+          evidence: createHash('sha256').update(JSON.stringify([row.workspace_id, row.workspace_path, row.plan_revision])),
+        }
+        branches.set(key, member)
+      }
+      if (row.target) {
+        member.branch.refs.push({ target: String(row.target), label: row.label ? String(row.label) : undefined })
+        member.evidence.update(JSON.stringify([row.ref_id, row.kind, row.subgoal_id, row.round]))
+      }
+    }
+    const cycles = this.latestEventIds([...branches.keys()], true)
+    return [...branches.values()].map(({ branch, evidence }) => ({
+      ...branch, evidenceKey: evidence.update(cycles.get(branch.id) ?? '').digest('hex'),
+    }))
+  }
+
   listTasks(options: { includeArchived?: boolean } = {}): TaskRecord[] {
-    const whereClause = options.includeArchived === true ? '' : 'WHERE archived_at IS NULL'
-    const taskRows = this.db
-      .prepare(`SELECT * FROM tasks ${whereClause} ORDER BY sort_order ASC, updated_at DESC`)
-      .all() as Array<Record<string, unknown>>
-    return this.hydrateTasks(taskRows)
+    return this.readSnapshot(() => {
+      const whereClause = options.includeArchived === true ? '' : 'WHERE archived_at IS NULL'
+      const taskRows = this.db
+        .prepare(`SELECT * FROM tasks ${whereClause} ORDER BY sort_order ASC, updated_at DESC`)
+        .all() as Array<Record<string, unknown>>
+      return this.hydrateTasks(taskRows)
+    })
   }
 
   getTask(taskId: string): TaskRecord | undefined {
-    const row = this.db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId) as Record<string, unknown> | undefined
-    if (!row) return undefined
-    return this.hydrateTasks([row])[0]
+    return this.readSnapshot(() => {
+      const row = this.db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId) as Record<string, unknown> | undefined
+      if (!row) return undefined
+      return this.hydrateTasks([row])[0]
+    })
   }
 
   findTasksByConversationId(conversationId: string): TaskRecord[] {
-    const taskRows = this.db
-      .prepare(
-        `SELECT DISTINCT t.* FROM tasks t
-         INNER JOIN task_conversations tc ON tc.task_id = t.id
-         WHERE tc.conversation_id = ?
-         ORDER BY t.updated_at DESC`,
-      )
-      .all(conversationId) as Array<Record<string, unknown>>
-    return this.hydrateTasks(taskRows)
+    return this.readSnapshot(() => {
+      const taskRows = this.db
+        .prepare(
+          `SELECT DISTINCT t.* FROM tasks t
+           INNER JOIN task_conversations tc ON tc.task_id = t.id
+           WHERE tc.conversation_id = ?
+           ORDER BY t.updated_at DESC`,
+        )
+        .all(conversationId) as Array<Record<string, unknown>>
+      return this.hydrateTasks(taskRows)
+    })
   }
 
   updateConversationLinkMeta(
@@ -622,7 +995,7 @@ export class BoardDatabase {
 
   listTaskEvents(taskId: string, limit = 100): TaskEventRecord[] {
     const rows = this.db
-      .prepare('SELECT * FROM task_events WHERE task_id = ? ORDER BY created_at DESC LIMIT ?')
+      .prepare('SELECT * FROM task_events WHERE task_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?')
       .all(taskId, limit) as Array<Record<string, unknown>>
     return rows.map((row) => ({
       id: String(row.id),
@@ -634,6 +1007,18 @@ export class BoardDatabase {
       payload: parseJsonSafe<Record<string, unknown>>(row.payload_json as string, {}),
       createdAt: Number(row.created_at),
     }))
+  }
+
+  /** Event insertion order distinguishes same-millisecond actions. Select the last
+   * event for each card in one pass without sorting every task's full history. */
+  private latestEventIds(ids: string[], approvalsOnly = false): Map<string, string> {
+    if (!ids.length) return new Map()
+    const filter = approvalsOnly ? "AND kind IN ('phase_changed','task_archived','task_restored')" : ''
+    const rows = this.db.prepare(`SELECT task_id, id FROM task_events WHERE rowid IN (
+      SELECT MAX(rowid) FROM task_events WHERE task_id IN (${ids.map(() => '?').join(',')}) ${filter}
+      GROUP BY task_id
+    )`).all(...ids)
+    return new Map(rows.map(row => [String(row.task_id), String(row.id)]))
   }
 
   private hydrateTasks(taskRows: Array<Record<string, unknown>>): TaskRecord[] {
@@ -648,7 +1033,9 @@ export class BoardDatabase {
       .prepare(`SELECT * FROM task_refs WHERE task_id IN (${placeholders}) ORDER BY created_at ASC`)
       .all(...ids) as Array<Record<string, unknown>>
     const convRows = this.db
-      .prepare(`SELECT * FROM task_conversations WHERE task_id IN (${placeholders}) ORDER BY linked_at ASC`)
+      .prepare(`SELECT c.*, p.input_digest AS planner_digest FROM task_conversations c
+        LEFT JOIN task_planner_assignments p ON c.role='planner' AND c.task_id=p.task_id AND c.conversation_id=p.conversation_id
+        WHERE c.task_id IN (${placeholders}) ORDER BY c.linked_at ASC, c.rowid ASC`)
       .all(...ids) as Array<Record<string, unknown>>
     const execRows = this.db
       .prepare(`SELECT * FROM task_executions WHERE task_id IN (${placeholders}) ORDER BY started_at ASC`)
@@ -660,6 +1047,7 @@ export class BoardDatabase {
       .prepare(`SELECT * FROM task_user_marks WHERE task_id IN (${placeholders})`)
       .all(...ids) as Array<Record<string, unknown>>
 
+    const planners = new Map<string, { conversationId: string; digest: string }>()
     const convsByTask = new Map<string, ConversationLink[]>()
     const convsBySubgoal = new Map<string, ConversationLink[]>()
     for (const r of convRows) {
@@ -669,11 +1057,14 @@ export class BoardDatabase {
         ...(subId ? { subgoalId: subId } : {}),
         conversationId: String(r.conversation_id),
         role: (String(r.role) || 'primary') as ConversationRole,
+        ...(r.inspection_state ? { inspectionState: r.inspection_state as ConversationLink['inspectionState'] } : {}),
+        review: parseJsonSafe<ConversationLink['review']>(r.review_json as string, undefined),
         workspaceId: r.workspace_id ? String(r.workspace_id) : undefined,
         linkedAt: Number(r.linked_at),
         ...(r.summary ? { summary: String(r.summary) } : {}),
         ...(Number(r.include_in_handoff) ? { includeInHandoff: true } : {}),
       }
+      if (r.planner_digest) planners.set(link.taskId, { conversationId: link.conversationId, digest: String(r.planner_digest) })
       const list = convsByTask.get(link.taskId) ?? []
       list.push(link)
       convsByTask.set(link.taskId, list)
@@ -690,6 +1081,10 @@ export class BoardDatabase {
       const id = String(r.id)
       const taskId = String(r.task_id)
       const sg: SubgoalRecord = {
+        research: parseJsonSafe<SubgoalRecord['research']>(r.research_json as string, undefined),
+        inputFingerprints: parseJsonSafe<SubgoalRecord['inputFingerprints']>(r.input_fingerprints_json as string, undefined),
+        staleInputs: parseJsonSafe<SubgoalRecord['staleInputs']>(r.stale_inputs_json as string, undefined),
+        reviewLedger: parseJsonSafe<SubgoalRecord['reviewLedger']>(r.review_ledger_json as string, undefined),
         id,
         taskId,
         title: String(r.title),
@@ -702,6 +1097,20 @@ export class BoardDatabase {
         addedBy: String(r.added_by ?? 'user'),
         createdAt: Number(r.created_at),
         closedAt: typeof r.closed_at === 'number' ? r.closed_at : undefined,
+        assignee: (r.assignee === 'human' ? 'human' : 'agent') as StepAssignee,
+        ...(r.reminder_time ? { reminderTime: String(r.reminder_time) } : {}),
+        ...(r.remind_cycle ? { remindCycle: String(r.remind_cycle) as RemindCycle } : {}),
+        ...(r.time_slot ? { timeSlot: String(r.time_slot) } : {}),
+        ...(r.step_note ? { stepNote: String(r.step_note) } : {}),
+        gateMode: String(r.gate_mode ?? 'auto') as GateMode,
+        verifyCmd: r.verify_cmd ? String(r.verify_cmd) : undefined,
+        expectedRefs: parseJsonSafe<string[]>(r.expected_refs_json as string, []),
+        attemptCount: Number(r.attempt_count ?? 0),
+        lastGateReceipt: parseJsonSafe<GateReceipt | undefined>(r.last_gate_receipt_json as string, undefined),
+        commandApproved: Boolean(r.approved_command_hash),
+        ...(r.step_prompt ? { stepPrompt: String(r.step_prompt) } : {}),
+        ...(r.handoff_trigger ? { handoffTrigger: String(r.handoff_trigger) as HandoffTrigger } : {}),
+        ...(r.sandbox_dir ? { sandboxDir: String(r.sandbox_dir) } : {}),
         conversations: convsBySubgoal.get(`${taskId}\0${id}`) ?? [],
       }
       const list = subgoalsByTask.get(taskId) ?? []
@@ -738,6 +1147,8 @@ export class BoardDatabase {
         conversationId: r.conversation_id ? String(r.conversation_id) : undefined,
         workspaceId: r.workspace_id ? String(r.workspace_id) : undefined,
         startedAt: Number(r.started_at),
+        pendingQuestions: r.ended_at === null && r.pending_questions_json
+          ? parseJsonSafe<string[]>(String(r.pending_questions_json), []) : undefined,
         endedAt: typeof r.ended_at === 'number' ? r.ended_at : undefined,
         result: r.result ? (String(r.result) as ExecutionOutcome) : undefined,
         error: r.error ? String(r.error) : undefined,
@@ -746,6 +1157,14 @@ export class BoardDatabase {
         reworkInstructions: r.rework_instructions ? String(r.rework_instructions) : undefined,
         frozenAt: typeof r.frozen_at === 'number' ? r.frozen_at : undefined,
         planRevision: typeof r.plan_revision === 'number' ? r.plan_revision : undefined,
+        runScope: parseRunScope(r.run_scope),
+        isolation: parseJsonSafe<ExecutionRecord['isolation']>(r.isolation_json as string, undefined),
+        requestedModel: r.requested_model ? String(r.requested_model) : undefined,
+        actualModel: r.actual_model ? String(r.actual_model) : undefined,
+        modelDowngraded: Boolean(r.model_downgraded),
+        continuationCount: Number(r.continuation_count ?? 0),
+        stalledCount: Number(r.stalled_count ?? 0),
+        lastProgressFingerprint: r.last_progress_fingerprint ? String(r.last_progress_fingerprint) : undefined,
         contractSnapshot: parseJsonSafe<ExecutionContractSnapshot | undefined>(
           r.contract_snapshot_json as string | null,
           undefined,
@@ -780,17 +1199,25 @@ export class BoardDatabase {
         ackedAt: typeof r.acked_at === 'number' ? r.acked_at : undefined,
         pinnedAt: typeof r.pinned_at === 'number' ? r.pinned_at : undefined,
         snoozedUntil: typeof r.snoozed_until === 'number' ? r.snoozed_until : undefined,
+        laterAt: typeof r.later_at === 'number' ? r.later_at : undefined,
         updatedAt: Number(r.updated_at),
       })
     }
 
+    const approvalCycles = this.latestEventIds(ids, true)
+    const reminderEvents = this.latestEventIds(taskRows.filter(row =>
+      row.schedule_json != null || row.reminder_at != null || row.sub_phase === 'reminder_due',
+    ).map(row => String(row.id)))
     return taskRows.map((row) => {
       const id = String(row.id)
       const subgoals = subgoalsByTask.get(id) ?? []
       const phase = String(row.phase) as TaskPhase
       const subPhase = String(row.sub_phase) as TaskSubPhase
       const reconciled = reconcilePhaseStatus(phase, subPhase)
-      return {
+      const research = parseJsonSafe<TaskRecord['research']>(row.research_brief_json as string, undefined)
+      const task: TaskRecord = {
+        research,
+        ...(research?.group ? { researchBranches: this.researchBranches(id) } : {}),
         id,
         title: String(row.title),
         description: String(row.description ?? ''),
@@ -817,6 +1244,12 @@ export class BoardDatabase {
         permissionConfirmedAt:
           typeof row.permission_confirmed_at === 'number' ? row.permission_confirmed_at : undefined,
         reuseSession: Boolean(row.reuse_session),
+        runnerMode: String(row.runner_mode) as RunnerMode,
+        defaultGateMode: String(row.default_gate_mode) as GateMode,
+        maxSubgoalAttempts: Number(row.max_subgoal_attempts ?? 3),
+        runScope: parseRunScope(row.run_scope),
+        parentTaskId: row.parent_task_id ? String(row.parent_task_id) : undefined,
+        approvedAt: typeof row.approved_at === 'number' ? row.approved_at : undefined,
         createdBy: row.created_by === 'ai' ? 'ai' : 'user',
         originConversationId: row.origin_conversation_id ? String(row.origin_conversation_id) : undefined,
         originSummary: row.origin_summary ? String(row.origin_summary) : undefined,
@@ -840,7 +1273,39 @@ export class BoardDatabase {
         useWorktree: Boolean(row.use_worktree),
         worktreePath: row.worktree_path ? String(row.worktree_path) : undefined,
         worktreeBranch: row.worktree_branch ? String(row.worktree_branch) : undefined,
+        taskKind: (row.task_kind === 'human' || row.task_kind === 'relay' ? row.task_kind : 'agent') as TaskKind,
+        ...(row.human_sub_kind === 'schedule' || row.human_sub_kind === 'reminder'
+          ? { humanSubKind: row.human_sub_kind as HumanSubKind }
+          : {}),
+        ...(row.time_slot ? { timeSlot: String(row.time_slot) } : {}),
+        ...(row.track_name ? { trackName: String(row.track_name) } : {}),
       }
+      if (task.reminderAt === undefined && task.schedule?.enabled && task.schedule.reminderStepId &&
+          task.schedule.action === 'remind' && task.schedule.nextRunAt !== undefined) {
+        task.reminderAt = task.schedule.nextRunAt
+        task.reminderFromSchedule = true
+      }
+      const responding = task.subPhase === 'reminder_due' || task.schedule?.snoozedReminderAt !== undefined ||
+          (!task.reminderFromSchedule && task.reminderAt !== undefined &&
+            (task.remindedAt === undefined || task.remindedAt < task.reminderAt))
+      if (responding || task.schedule) {
+        const latest = reminderEvents.get(id) ?? String(task.updatedAt)
+        if (responding) task.reminderReceipt = latest
+        if (task.schedule) task.scheduleReceipt = scheduleReceipt(task, latest)
+      }
+      task.approvalDigest = approvalDigest(task)
+      const planner = planners.get(id)
+      if (planner && isIdea(task) && planner.digest === plannerDigest(task)) task.plannerConversationId = planner.conversationId
+      let digest: string | undefined
+      for (const link of task.conversations) {
+        if (link.role !== 'reviewer' || link.subgoalId || !link.review?.inputDigest ||
+            link.review.stale || link.review.planRevision !== task.planRevision) continue
+        digest ??= reviewDigest(task)
+        if (link.review.inputDigest !== digest) link.review.stale = true
+      }
+      task.textReceipts = textReceipts(task)
+      task.planReceipt = planReceipt(task, approvalCycles.get(id) ?? String(task.createdAt))
+      return task
     })
   }
 }

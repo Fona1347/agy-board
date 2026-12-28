@@ -17,8 +17,11 @@ import {
 } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { BoardService } from './board-service.ts'
+import { notifyDesktop, type DesktopNotifier } from './desktop-notifier.ts'
+import { recordDelivery } from './notifications.ts'
 
 export interface SchedulerOwnerRecord {
+  wakePort?: number
   ownerId: string
   pid: number
   acquiredAt: number
@@ -37,6 +40,7 @@ function isProcessAlive(pid: number): boolean {
 }
 
 export class SidecarOwner {
+  wakePort?: number
   readonly ownerId: string
   readonly lockFile: string | undefined
   readonly ttlMs: number
@@ -64,6 +68,7 @@ export class SidecarOwner {
       ) {
         return {
           ownerId: parsed.ownerId,
+          wakePort: typeof parsed.wakePort === 'number' ? parsed.wakePort : undefined,
           pid: parsed.pid,
           acquiredAt: typeof parsed.acquiredAt === 'number' ? parsed.acquiredAt : parsed.heartbeatAt,
           heartbeatAt: parsed.heartbeatAt,
@@ -112,6 +117,7 @@ export class SidecarOwner {
         const fd = openSync(this.lockFile, 'wx')
         const rec: SchedulerOwnerRecord = {
           ownerId: this.ownerId,
+          wakePort: this.wakePort,
           pid: process.pid,
           acquiredAt: now,
           heartbeatAt: now,
@@ -134,6 +140,7 @@ export class SidecarOwner {
     if (current && current.ownerId === this.ownerId) {
       this.writeRecord({
         ...current,
+        wakePort: this.wakePort,
         pid: process.pid,
         heartbeatAt: now,
         ttlMs: this.ttlMs,
@@ -147,6 +154,7 @@ export class SidecarOwner {
 
     this.writeRecord({
       ownerId: this.ownerId,
+      wakePort: this.wakePort,
       pid: process.pid,
       acquiredAt: now,
       heartbeatAt: now,
@@ -179,12 +187,18 @@ export class BoardScheduler {
   readonly owner: SidecarOwner
   private timer: NodeJS.Timeout | undefined
   private ticking = false
+  private waking = false
+  private pendingWake = false
+  private readonly notify: DesktopNotifier
+  private readonly clock?: () => number
 
   constructor(
     private readonly service: BoardService,
     private readonly intervalMs = 15_000,
-    options: { ttlMs?: number; now?: () => number; ownerId?: string } = {},
+    options: { ttlMs?: number; now?: () => number; ownerId?: string; notify?: DesktopNotifier } = {},
   ) {
+    this.notify = options.notify ?? notifyDesktop
+    this.clock = options.now
     this.owner = new SidecarOwner(service.db.dbPath, {
       ttlMs: options.ttlMs ?? Math.max(intervalMs * 3, 45_000),
       now: options.now,
@@ -192,11 +206,30 @@ export class BoardScheduler {
     })
   }
 
-  start(): void {
+  wake(ownerId: string): boolean {
+    if (!this.timer || ownerId !== this.owner.ownerId || !this.owner.isOwner()) return false
+    this.pendingWake = true
+    if (!this.waking) {
+      this.waking = true
+      setImmediate(async () => {
+        try {
+          while (this.timer && this.pendingWake && this.owner.isOwner()) {
+            this.pendingWake = false
+            await this.service.drainBatons()
+          }
+        } catch { /* retry durable entries on the next tick */ }
+        finally { this.waking = false }
+      })
+    }
+    return true
+  }
+
+  start(wakePort?: number): void {
     if (this.timer) return
+    this.owner.wakePort = wakePort
     this.owner.tryAcquireOrRenew()
     this.timer = setInterval(() => {
-      void this.tick()
+      void this.tick().catch(() => { /* retry on the next heartbeat */ })
     }, this.intervalMs)
     this.timer.unref?.()
   }
@@ -206,17 +239,34 @@ export class BoardScheduler {
       clearInterval(this.timer)
       this.timer = undefined
     }
+    this.pendingWake = false
     this.owner.release()
   }
 
   async tick(): Promise<{ firedReminders: string[]; firedSchedules: string[] }> {
-    if (this.ticking) return { firedReminders: [], firedSchedules: [] }
+    if (this.ticking) {
+      // Keep heartbeating while a slow asynchronous file scan or launch is in flight.
+      // Never reclaim an expired lease here or restart work after stop().
+      if (this.timer && this.owner.isOwner()) this.owner.tryAcquireOrRenew()
+      return { firedReminders: [], firedSchedules: [] }
+    }
     if (!this.owner.tryAcquireOrRenew()) {
       return { firedReminders: [], firedSchedules: [] }
     }
     this.ticking = true
     try {
-      return await this.service.runSchedulerTick()
+      const fired = await this.service.runSchedulerTick(this.clock?.())
+      // Launches can outlast a lease. Check ownership again before reserving notifications.
+      if (this.owner.isOwner()) {
+        try {
+          const batch = this.service.claimDesktopNotifications(this.owner.wakePort, this.clock?.())
+          if (batch) {
+            const results = await Promise.allSettled(batch.messages.map(async (message) => this.notify(message)))
+            recordDelivery(this.service.db, batch, results.some((result) => result.status === 'rejected'))
+          }
+        } catch { /* A desktop or database shutdown must not undo a successful scheduler tick. */ }
+      }
+      return fired
     } finally {
       this.ticking = false
     }

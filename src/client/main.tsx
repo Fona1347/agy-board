@@ -4,6 +4,8 @@ import { App } from './App.tsx'
 import './styles.css'
 import './schedule.css'
 import './views.css'
+import './organizer.css'
+import './collections.css'
 
 class BoardErrorBoundary extends Component<{ children: ReactNode }, { error: Error | null }> {
   state: { error: Error | null } = { error: null }

@@ -266,6 +266,25 @@ export function nextRunAtMs(expr: string, fromMs: number, timeZone?: string): nu
   return undefined
 }
 
+/** An offset is stored as a choice on the step, so editing the slot moves its reminder. */
+export const BEFORE_SLOT = 'offset:-30m'
+export const SLOT_LEAD_MINUTES = 30
+
+export function appointmentStart(slot?: string): number | undefined {
+  const match = slot?.trim().match(/^(\d{1,2}):([0-5]\d)(?:\s*(?:[-–—~～]|至)\s*(\d{1,2}):([0-5]\d))?$/)
+  if (!match || Number(match[1]) > 23) return
+  if (match[3] && Number(match[3]) > 23 && !(match[3] === '24' && match[4] === '00')) return
+  return Number(match[1]) * 60 + Number(match[2])
+}
+
+/** Evaluate the actual appointment first. Subtract elapsed time across daylight-saving gaps. */
+export function nextRuleAtMs(rule: Pick<ScheduleRule, 'cron' | 'appointmentCron' | 'timeZone'>, from: number, zone = rule.timeZone): number | undefined {
+  if (!rule.appointmentCron) return rule.cron ? nextRunAtMs(rule.cron, from, zone) : undefined
+  const lead = SLOT_LEAD_MINUTES * 60_000
+  const start = nextRunAtMs(rule.appointmentCron, from + lead, zone)
+  return start !== undefined ? start - lead : undefined
+}
+
 export function scheduleRunBudget(rule: ScheduleRule): number | undefined {
   if (rule.mode === 'once') return 1
   return rule.maxRuns
@@ -274,6 +293,50 @@ export function scheduleRunBudget(rule: ScheduleRule): number | undefined {
 export function scheduleExhausted(rule: ScheduleRule): boolean {
   const budget = scheduleRunBudget(rule)
   return budget !== undefined && rule.runCount >= budget
+}
+
+export function cleanScheduleTransient(rule: ScheduleRule): ScheduleRule {
+  const cleaned: ScheduleRule = { ...rule }
+  delete cleaned.missedSlotAt
+  delete cleaned.skippedAt
+  delete cleaned.skippedReason
+  delete cleaned.endedAt
+  delete cleaned.endedReason
+  return cleaned
+}
+
+/** A delivered slot spends one run, including a confirmed catch-up. */
+export function scheduleAfterTrigger(schedule: ScheduleRule, now: number): ScheduleRule {
+  const next = {
+    ...cleanScheduleTransient(schedule), lastTriggeredAt: now, runCount: schedule.runCount + 1, consecutiveFailures: 0,
+  }
+  if (next.mode === 'once' || scheduleExhausted(next)) {
+    return { ...next, enabled: false, nextRunAt: undefined, endedAt: now, endedReason: next.mode === 'once' ? 'fired' : 'limit' }
+  }
+  if (next.mode === 'after_completion') return { ...next, nextRunAt: undefined }
+  // A prompted catch-up may already have advanced to a specific future slot.
+  const future = next.nextRunAt !== undefined && next.nextRunAt > now ? next.nextRunAt : nextRuleAtMs(next, now)
+  return future === undefined
+    ? { ...next, enabled: false, nextRunAt: undefined, endedAt: now, endedReason: 'no-target' }
+    : { ...next, nextRunAt: future }
+}
+
+/** Acceptance does not spend another run. A new cycle starts without a pending catch-up. */
+export function scheduleAfterAcceptance(schedule: ScheduleRule, now: number): ScheduleRule {
+  const next = {
+    ...cleanScheduleTransient(schedule), consecutiveFailures: 0, snoozedReminderAt: undefined,
+  }
+  if (scheduleExhausted(next)) {
+    return { ...next, enabled: false, nextRunAt: undefined, endedAt: schedule.endedAt ?? now, endedReason: 'limit' }
+  }
+  if (!next.enabled) return { ...next, nextRunAt: undefined, endedAt: schedule.endedAt, endedReason: schedule.endedReason }
+  if (next.mode === 'after_completion') {
+    next.nextRunAt = nextAfterCompletionAtMs(now, next.intervalDays ?? 1, next.timeZone, next.atHour, next.atMinute)
+  } else if (next.mode === 'cron') {
+    next.nextRunAt = nextRuleAtMs(next, now)
+    if (next.nextRunAt === undefined) return { ...next, enabled: false, endedAt: now, endedReason: 'no-target' }
+  }
+  return next
 }
 
 export function schedulePlannedAt(rule: ScheduleRule): number | undefined {
@@ -370,6 +433,19 @@ export interface SchedulePatch {
   misfirePolicy?: ScheduleMisfirePolicy
   overlapPolicy?: ScheduleOverlapPolicy
   maxRuns?: number | null
+}
+
+/** A schedule preview must spend the same remaining budget as its persisted edit. */
+export function scheduleProgressForEdit(
+  current: ScheduleRule | undefined,
+  patch: Pick<SchedulePatch, 'mode' | 'action' | 'enabled' | 'at'>,
+): { replaced: boolean; runCount: number } {
+  if (!current) return { replaced: false, runCount: 0 }
+  const replaced = (patch.action ?? current.action ?? 'dispatch') !== (current.action ?? 'dispatch') ||
+    (patch.mode === 'once' && patch.at !== undefined && patch.at !== current.at)
+  const rearming = patch.mode === 'once' && patch.enabled && current.endedAt !== undefined
+  const reset = patch.mode !== current.mode || replaced || rearming
+  return { replaced, runCount: reset ? 0 : current.runCount }
 }
 
 function normalizeWeekdays(days: readonly number[]): number[] {
@@ -642,7 +718,7 @@ export function computeNextRunPreviews(
   const out: number[] = []
   let cursor = fromMs
   for (let i = 0; i < cappedCount; i += 1) {
-    const next = nextRunAtMs(cron, cursor, zone)
+    const next = isVisual ? nextRunAtMs(cron, cursor, zone) : nextRuleAtMs(ruleOrSpec, cursor, zone)
     if (next === undefined) break
     out.push(next)
     cursor = next
@@ -707,8 +783,9 @@ export function formatScheduleSummary(
     if (target !== undefined && Number.isFinite(target)) {
       const targetParts = partsInZone(spec.timeZone, target)
       const nowParts = partsInZone(spec.timeZone, now)
-      const tmrwParts = partsInZone(spec.timeZone, now + 86_400_000)
-      const sameDay = (a: ZonedParts, b: ZonedParts) =>
+      const tomorrow = new Date(Date.UTC(nowParts.year, nowParts.month - 1, nowParts.day + 1))
+      const tmrwParts = { year: tomorrow.getUTCFullYear(), month: tomorrow.getUTCMonth() + 1, day: tomorrow.getUTCDate() }
+      const sameDay = (a: ZonedParts, b: Pick<ZonedParts, 'year' | 'month' | 'day'>) =>
         a.year === b.year && a.month === b.month && a.day === b.day
       const tStr = `${pad(targetParts.hour)}:${pad(targetParts.minute)}`
       const dateStr = sameDay(targetParts, nowParts)

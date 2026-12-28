@@ -1,8 +1,10 @@
 // @vitest-environment jsdom
+import { sampleFileUri, samplePath } from './fixture-paths.ts'
 import '@testing-library/jest-dom/vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { App } from '../src/client/App.tsx'
+import { ListView } from '../src/client/components/ListView.tsx'
 import { KanbanView } from '../src/client/components/KanbanView.tsx'
 import { NewTaskModal, type NewTaskPayload } from '../src/client/components/NewTaskModal.tsx'
 import { RefPreviewModal } from '../src/client/components/RefPreviewModal.tsx'
@@ -54,8 +56,8 @@ function buildSampleSnapshot(): BoardSnapshot {
       {
         id: 'ws-alpha',
         name: 'Alpha Repo',
-        rootPath: 'E:\\workspace\\Projects\\alpha',
-        folderPaths: ['E:\\workspace\\Projects\\alpha'],
+        rootPath: samplePath('workspace/Projects/alpha'),
+        folderPaths: [samplePath('workspace/Projects/alpha')],
         antigravityProjectId: 'ws-alpha',
         source: 'antigravity',
         createdAt: now - 1000,
@@ -63,14 +65,14 @@ function buildSampleSnapshot(): BoardSnapshot {
       {
         id: 'ws-beta',
         name: 'Beta Research',
-        rootPath: 'E:\\workspace\\research\\beta',
-        folderPaths: ['E:\\workspace\\research\\beta'],
+        rootPath: samplePath('workspace/research/beta'),
+        folderPaths: [samplePath('workspace/research/beta')],
         antigravityProjectId: 'ws-beta',
         source: 'antigravity',
         createdAt: now - 2000,
       },
     ],
-    activeWorkspacePaths: ['E:\\workspace\\Projects\\alpha'],
+    activeWorkspacePaths: [samplePath('workspace/Projects/alpha')],
     activeProjectId: 'ws-alpha',
     recentConversations: [],
     counts: { needs_you: 1, active: 0, on_hold: 0, todo: 1, closed: 0, archived: 0, dueReminders: 0 },
@@ -85,7 +87,7 @@ function buildSampleSnapshot(): BoardSnapshot {
         status: 'in_progress',
         priority: 'high',
         workspaceId: 'ws-alpha',
-        workspacePath: 'E:\\workspace\\Projects\\alpha',
+        workspacePath: samplePath('workspace/Projects/alpha'),
         workspaceLabel: 'Alpha Repo',
         blockedReason: 'Waiting for permission confirmation',
         dueAt: now + 3_600_000,
@@ -138,7 +140,7 @@ function buildSampleSnapshot(): BoardSnapshot {
         status: 'pending',
         priority: 'normal',
         workspaceId: 'ws-beta',
-        workspacePath: 'E:\\workspace\\research\\beta',
+        workspacePath: samplePath('workspace/research/beta'),
         workspaceLabel: 'Beta Research',
         sortOrder: 0,
         writeGate: 'unlocked',
@@ -168,7 +170,528 @@ function buildSampleSnapshot(): BoardSnapshot {
   }
 }
 
+describe('Organizing cards without opening details', () => {
+  function renderOrganizer(archiveGroups = false) {
+    const snap = buildSampleSnapshot()
+    const now = snap.serverTime
+    const base = snap.tasks[1]
+    const make = (id: string, props: Partial<TaskRecord> = {}): TaskRecord =>
+      ({ ...base, id, title: id, planReceipt: id + '-seen', ...props })
+    snap.tasks = [
+      make('Idea', { subPhase: 'draft', priority: 'low' }),
+      make('Read'),
+      make('Consider'),
+      make('Seminar', { dueAt: now + 6 * 86_400_000, subPhase: 'draft' }),
+      make('Someday', { userMarks: { taskId: 'Someday', laterAt: now, updatedAt: now } }),
+      make('Finished', { phase: 'closed', subPhase: 'done', completedAt: now - 86_400_000 }),
+      make('Old', { archivedAt: now - 1000, tags: [{ name: 'one' }] }),
+      ...(archiveGroups ? [
+        make('Old B', { archivedAt: now - 2000, tags: [{ name: 'two' }] }),
+        make('Shared', { archivedAt: now - 3000, tags: [{ name: 'one' }, { name: 'two' }] }),
+      ] : []),
+    ]
+    const requests: { action: string; taskIds: string[]; planReceipts: Record<string, string> }[] = []
+    globalThis.localStorage?.setItem('agy-board:locale', 'en')
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes('/api/tasks/batch')) {
+        const command = JSON.parse(String(init?.body))
+        requests.push(command)
+        snap.revision++
+        const action = command.action
+        const ids: string[] = command.taskIds
+        snap.tasks = snap.tasks.flatMap(t => {
+          if (!ids.includes(t.id)) return [t]
+          if (action === 'delete') return []
+          const changed = { ...t, planReceipt: t.id + '-' + action }
+          if (action === 'move_later' || action === 'return_to_queue') {
+            changed.userMarks = { taskId: t.id, updatedAt: now, laterAt: action === 'move_later' ? now : undefined }
+          } else changed.archivedAt = action === 'archive' ? now : undefined
+          return [changed]
+        })
+        return Response.json({ ok: true, action, affectedIds: ids, skippedIds: [],
+          tasks: snap.tasks.filter(t => ids.includes(t.id)) })
+      }
+      if (String(input).includes('/api/snapshot')) return Response.json(snap)
+      const task = snap.tasks.find(t => String(input).includes('/tasks/' + t.id))
+      if (task) return Response.json({ task, events: [], comments: [], revision: snap.revision })
+      return Response.json({ ok: true })
+    }) as unknown as typeof fetch
+    render(<App initialSnapshot={structuredClone(snap)} />)
+    return requests
+  }
+
+  it.each(['Focus', 'Kanban', 'List'])('keeps one editable detail beside %s and preserves drafts across the split boundary', async view => {
+    let width = 810
+    const rect = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      return new DOMRect(0, 0, this.matches('.board-shell') ? width : 0, 780)
+    })
+    try {
+      const requests = renderOrganizer()
+      if (view !== 'Focus') fireEvent.click(screen.getByRole('button', { name: view }))
+      const row = (id: string) => screen.getByTestId((view === 'Focus' ? 'quiet-pool-row-' : 'task-card-') + id)
+      const read = row('Read')
+      fireEvent.click(read)
+      const detail = screen.getByTestId('task-detail-drawer')
+      const workspace = detail.closest('.task-workspace')!
+      const master = workspace.querySelector('.task-master')!
+      const edit = detail.querySelector<HTMLTextAreaElement>('.frameless-title-input')!
+      expect(workspace).toHaveAttribute('data-layout-mode', 'split')
+      expect(read).toHaveAttribute('aria-current', 'true')
+      expect(read).toHaveAttribute('data-on')
+      expect(document.querySelector('.drawer-backdrop')).toBeNull()
+      fireEvent.change(edit, { target: { value: 'Unsaved revision' } })
+      fireEvent.click(row('Consider'))
+      expect(detail).toHaveAttribute('data-detail-id', 'Read')
+      for (width of [868, 720, 719, 380, 810]) {
+        fireEvent.resize(window)
+        expect(workspace).toHaveAttribute('data-layout-mode', width < 720 ? 'drill' : 'split')
+        expect(master.hasAttribute('inert')).toBe(width < 720)
+        expect(screen.getByTestId('task-detail-drawer')).toBe(detail)
+        expect(edit).toHaveValue('Unsaved revision')
+      }
+      const expand = within(detail).getByRole('button', { name: /side by side/ })
+      fireEvent.click(expand)
+      expect(master).not.toBeVisible()
+      fireEvent.click(expand)
+      expect(master).toBeVisible()
+      fireEvent.click(within(detail).getByText('Back to ' + view))
+      fireEvent.click(within(detail).getByText('Keep editing'))
+      expect(edit).toHaveValue('Unsaved revision')
+      detail.focus()
+      fireEvent.keyDown(detail, { key: 'Escape' })
+      fireEvent.click(within(detail).getByText('Discard and return'))
+      expect(workspace).toHaveAttribute('data-layout-mode', 'single')
+      expect(screen.queryByTestId('task-detail-drawer')).toBeNull()
+      expect(row('Read')).toBe(read)
+      expect(requests).toEqual([])
+    } finally {
+      rect.mockRestore()
+    }
+  })
+
+  it('protects the open draft when switching collections or entering the demo', () => {
+    const requests = renderOrganizer()
+    fireEvent.click(screen.getByTestId('quiet-pool-row-Read'))
+    const title = screen.getByTestId('task-detail-drawer').querySelector<HTMLTextAreaElement>('.frameless-title-input')!
+    fireEvent.change(title, { target: { value: 'Not ready to leave' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Kanban' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Archive box' }))
+    fireEvent.click(screen.getByRole('button', { name: /Filters & Settings/i }))
+    fireEvent.click(screen.getByTestId('demo-sandbox-toggle'))
+    expect(screen.queryByTestId('demo-sandbox-banner')).toBeNull()
+    expect(screen.getByTestId('focus-view')).toBeInTheDocument()
+    expect(screen.getByDisplayValue('Not ready to leave')).toBe(title)
+    expect(requests).toEqual([])
+  })
+
+  it.each(['Focus', 'Kanban', 'List'])('uses one control slot for complete or select in %s and counts folded matches', view => {
+    renderOrganizer()
+    if (view !== 'Focus') fireEvent.click(screen.getByRole('button', { name: view }))
+    const row = screen.getByTestId(view === 'Focus' ? 'quiet-pool-row-Read' : 'task-card-Read')
+    const mark = row.querySelector<HTMLElement>('.task-mark')!
+    const title = row.querySelector('.task-heading')
+    expect(within(mark).getByRole('button', { name: 'Mark complete' })).toBeEnabled()
+    expect(within(mark).queryByRole('checkbox')).toBeNull()
+    fireEvent.click(row, { ctrlKey: true })
+    expect(within(mark).getByRole('checkbox', { name: 'Select Read' })).toBeChecked()
+    expect(within(mark).queryByRole('button')).toBeNull()
+    expect(row.querySelector('.task-heading')).toBe(title)
+    const count = view === 'Focus' ? 5 : 6
+    const bar = inside(view === 'List' ? 'list-batch-bar' : 'organize-bar')
+    fireEvent.click(bar.getByRole('button', { name: 'Select all ' + count }))
+    expect(bar.getByText(count + ' selected')).toBeVisible()
+    fireEvent.keyDown(row, { key: 'Escape' })
+    expect(within(mark).queryByRole('checkbox')).toBeNull()
+    expect(within(mark).getByRole('button')).toBeEnabled()
+    expect(screen.queryByTestId('task-detail-drawer')).toBeNull()
+  })
+
+  it.each(['Focus', 'Kanban', 'List'])('reveals search results in collapsed %s groups, then restores the previous folds', view => {
+    renderOrganizer()
+    if (view !== 'Focus') fireEvent.click(screen.getByRole('button', { name: view }))
+    const id = view === 'Focus' ? 'quiet-pool-row-Read' : 'task-card-Read'
+    const card = screen.getByTestId(id)
+    const group = card.closest('.list-group, .task-group')!
+    fireEvent.click(group.querySelector('.group-toggle, .list-group-title-wrap')!)
+    expect(screen.queryByTestId(id)).toBeNull()
+    const input = document.querySelector<HTMLInputElement>('.header-search-input')!
+    fireEvent.change(input, { target: { value: 'Read' } })
+    expect(screen.getByTestId(id)).toBeVisible()
+    expect(screen.queryByTestId('task-card-Consider')).toBeNull()
+    fireEvent.change(input, { target: { value: '' } })
+    expect(screen.queryByTestId(id)).toBeNull()
+  })
+
+  it('selects filtered archives across folded groups, without dropping or double-counting a tagged task', async () => {
+    const requests = renderOrganizer(true)
+    fireEvent.click(screen.getByRole('button', { name: 'Archive box' }))
+    expect(screen.queryByTestId('schedule-alert-banner')).toBeNull()
+    const list = inside('list-view')
+    fireEvent.click(list.getByRole('button', { name: 'By Tag' }))
+    const group = (tag: string) => list.getByText('#' + tag).closest<HTMLElement>('.list-group')!
+    const left = () => within(group('one'))
+    const right = () => within(group('two'))
+    fireEvent.click(left().getByRole('button', { name: 'Select group' }))
+    fireEvent.click(right().getByRole('checkbox', { name: 'Select Old B' }))
+    const bar = inside('list-batch-bar')
+    expect(bar.getByText('3 selected')).toBeVisible()
+    expect(right().getByRole('checkbox', { name: 'Select Shared' })).toBeChecked()
+    fireEvent.click(left().getByRole('button', { name: 'Clear group' }))
+    expect(bar.getByText('1 selected')).toBeVisible()
+    expect(right().getByRole('checkbox', { name: 'Select Old B' })).toBeChecked()
+    fireEvent.click(list.getByText('#two'))
+    expect(right().queryByText('Old B')).toBeNull()
+    expect(bar.getByText('1 selected')).toBeVisible()
+    fireEvent.click(bar.getByRole('button', { name: 'Select all 3' }))
+    expect(bar.getByText('3 selected')).toBeVisible()
+    fireEvent.click(list.getByRole('button', { name: 'By Workspace' }))
+    expect(bar.getByText('3 selected')).toBeVisible()
+    fireEvent.click(bar.getByText('Delete'))
+    expect(bar.getByRole('list')).toHaveTextContent('Old B')
+    fireEvent.click(bar.getByText('Cancel'))
+    expect(requests).toEqual([])
+    fireEvent.click(bar.getByRole('button', { name: 'Restore' }))
+    await waitFor(() => expect(screen.queryByTestId('list-batch-bar')).toBeNull())
+    expect(requests[0].action).toBe('unarchive')
+    expect(requests[0].taskIds.sort()).toEqual(['Old', 'Old B', 'Shared'])
+    expect(requests[0].planReceipts).toEqual({ Old: 'Old-seen', 'Old B': 'Old B-seen', Shared: 'Shared-seen' })
+  })
+
+  it('limits archive Select all to current search results including folded groups', async () => {
+    const requests = renderOrganizer(true)
+    fireEvent.click(screen.getByRole('button', { name: 'Archive box' }))
+    const search = document.querySelector<HTMLInputElement>('.header-search-input')!
+    fireEvent.change(search, { target: { value: 'Old' } })
+    const list = inside('list-view')
+    fireEvent.click(list.getByRole('button', { name: 'By Tag' }))
+    fireEvent.click(list.getByText('#two'))
+    fireEvent.click(await list.findByRole('button', { name: 'Select all 2' }))
+    const bar = inside('list-batch-bar')
+    expect(bar.getByText('2 selected')).toBeVisible()
+    fireEvent.click(bar.getByText('Clear'))
+    expect(bar.getByText('0 selected')).toBeVisible()
+    const all = bar.getByRole('button', { name: 'Select all 2' })
+    all.focus()
+    fireEvent.keyDown(all, { key: 'a', ctrlKey: true })
+    expect(bar.getByText('2 selected')).toBeVisible()
+    fireEvent.click(bar.getByRole('button', { name: 'Restore' }))
+    await waitFor(() => expect(requests).toHaveLength(1))
+    expect(requests[0].taskIds.sort()).toEqual(['Old', 'Old B'])
+  })
+
+  it.each(['Focus', 'List', 'Kanban'])('reviews eligible names before moving a mixed %s selection to Later', async view => {
+    const requests = renderOrganizer()
+    if (view !== 'Focus') fireEvent.click(screen.getByRole('button', { name: view }))
+    const row = (id: string) => screen.getByTestId((view === 'Focus' ? 'quiet-pool-row-' : 'task-card-') + id)
+    for (const id of ['Read', 'Seminar']) {
+      row(id).focus()
+      fireEvent.keyDown(row(id), { key: 'x' })
+    }
+    const bar = inside(view === 'List' ? 'list-batch-bar' : 'organize-bar')
+    expect(bar.getByText('2 selected')).toBeVisible()
+    const move = () => bar.getByRole('button', { name: /Move to Later.*1\/2/ })
+    fireEvent.keyDown(row('Seminar'), { key: 'l' })
+    expect(requests).toEqual([])
+    fireEvent.click(move())
+    expect(bar.getByRole('list')).toHaveTextContent('Read')
+    expect(bar.getByRole('list')).not.toHaveTextContent('Seminar')
+    fireEvent.click(row('Consider'))
+    expect(bar.queryByRole('list')).toBeNull()
+    expect(requests).toEqual([])
+    fireEvent.click(row('Consider'))
+    fireEvent.click(move())
+    fireEvent.click(bar.getByRole('button', { name: 'Move to Later' }))
+    await waitFor(() => expect(requests).toHaveLength(1))
+    expect(requests[0]).toEqual({ action: 'move_later', taskIds: ['Read'], planReceipts: { Read: 'Read-seen' } })
+  })
+
+  it('keeps the ellipsis complementary to the visible controls and supports right click', () => {
+    renderOrganizer()
+    fireEvent.click(inside('pool-later').getByRole('button', { name: /Later/ }))
+    const later = screen.getByTestId('quiet-pool-row-Someday')
+    fireEvent.click(later.querySelector('.card-more')!)
+    const menu = within(screen.getByRole('menu'))
+    expect(menu.queryByText('Move back')).toBeNull()
+    expect(menu.queryByText('Archive')).toBeNull()
+    expect(menu.getByText('Priority')).toBeVisible()
+    fireEvent.pointerDown(document.body)
+    fireEvent.contextMenu(later)
+    const context = within(screen.getByRole('menu'))
+    expect(context.getByText('Move back')).toBeVisible()
+    expect(context.getByText('Archive')).toBeVisible()
+  })
+
+  it('gives each pool a named heading and keeps its count visible when independently collapsed', () => {
+    const requests = renderOrganizer()
+    const pools = within(screen.getByTestId('quiet-pool-box'))
+    const header = (name: string) => {
+      const section = within(pools.getByRole('region', { name }))
+      const heading = section.getByRole('heading', { level: 2 })
+      return within(heading).getByRole('button')
+    }
+    const queue = header('Unscheduled')
+    const dated = header('Scheduled & snoozed')
+    const later = header('Later')
+    fireEvent.click(queue)
+    expect(queue).toHaveAttribute('aria-expanded', 'false')
+    expect(queue).toHaveTextContent('3')
+    expect(pools.queryByText('Idea')).toBeNull()
+    expect(dated).toHaveAttribute('aria-expanded', 'true')
+    expect(pools.getByText('Seminar')).toBeVisible()
+    expect(later).toHaveAttribute('aria-expanded', 'false')
+    fireEvent.click(later)
+    fireEvent.click(dated)
+    expect(pools.getByText('Someday')).toBeVisible()
+    expect(pools.queryByText('Seminar')).toBeNull()
+    expect(dated).toHaveTextContent('1')
+    expect(queue).toHaveAttribute('aria-expanded', 'false')
+    expect(requests).toEqual([])
+  })
+
+  it('distinguishes a real date from an undecided draft and from an explicit Later choice', async () => {
+    const requests = renderOrganizer()
+    const queue = within(screen.getByTestId('pool-queue'))
+    const later = within(screen.getByTestId('pool-later'))
+    expect(inside('pool-dated').getByText('Seminar')).toBeVisible()
+    expect(queue.queryByText('Seminar')).toBeNull()
+    expect(later.queryByText('Someday')).toBeNull()
+    fireEvent.click(later.getByRole('button', { name: /Later/ }))
+    expect(later.getByText('Someday')).toBeVisible()
+    fireEvent.contextMenu(queue.getByText('Idea'))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Move to Later' }))
+    expect(await later.findByText('Idea')).toBeVisible()
+    expect(screen.queryByTestId('quiet-approve-draft-Idea')).toBeNull()
+    fireEvent.click(inside('quiet-pool-row-Idea').getByText('Return'))
+    expect(await queue.findByText('Idea')).toBeVisible()
+    expect(screen.getByTestId('quiet-approve-draft-Idea')).toBeEnabled()
+    expect(requests.map(r => r.action)).toEqual(['move_later', 'return_to_queue'])
+    expect(screen.queryByTestId('task-detail-drawer')).toBeNull()
+  })
+
+  function inside(id: string) { return within(screen.getByTestId(id)) }
+
+  it('archives a focused card, undoes from the board and restores from the archive box with keys', async () => {
+    const requests = renderOrganizer()
+    const row = screen.getByTestId('quiet-pool-row-Read')
+    row.focus()
+    fireEvent.keyDown(row, { key: 'e' })
+    await screen.findByTestId('toast-undo-btn')
+    expect(screen.queryByTestId('quiet-pool-row-Read')).toBeNull()
+    expect(document.activeElement).toHaveClass('board-shell')
+    fireEvent.keyDown(document.activeElement!, { key: 'z' })
+    const restored = await screen.findByTestId('quiet-pool-row-Read')
+    restored.focus()
+    fireEvent.keyDown(restored, { key: 'b' })
+    expect(document.activeElement).toHaveClass('archive-box-trigger')
+    fireEvent.keyDown(document.activeElement!, { key: 'ArrowDown' })
+    expect(screen.getByTestId('task-card-Old')).toHaveFocus()
+    fireEvent.keyDown(document.activeElement!, { key: 'e' })
+    await waitFor(() => expect(screen.queryByTestId('task-card-Old')).toBeNull())
+    fireEvent.keyDown(document.activeElement!, { key: 'b' })
+    expect(inside('focus-view').getByText('Old')).toBeVisible()
+    expect(requests).toEqual([
+      { action: 'archive', taskIds: ['Read'], planReceipts: { Read: 'Read-seen' } },
+      { action: 'unarchive', taskIds: ['Read'], planReceipts: { Read: 'Read-archive' } },
+      { action: 'unarchive', taskIds: ['Old'], planReceipts: { Old: 'Old-seen' } },
+    ])
+  })
+
+  it.each(['Focus', 'Kanban', 'List'])('uses the %s selection and never the adjacent focused card for batch keys', async view => {
+    const requests = renderOrganizer()
+    if (view !== 'Focus') fireEvent.click(screen.getByRole('button', { name: view }))
+    const row = (id: string) => screen.getByTestId((view === 'Focus' ? 'quiet-pool-row-' : 'task-card-') + id)
+    for (const id of ['Read', 'Consider']) {
+      row(id).focus()
+      fireEvent.keyDown(row(id), { key: 'x' })
+    }
+    const bar = inside(view === 'List' ? 'list-batch-bar' : 'organize-bar')
+    expect(bar.getByText('2 selected')).toBeVisible()
+    row('Idea').focus()
+    fireEvent.keyDown(row('Idea'), { key: 'b' })
+    expect(screen.getByRole('button', { name: 'Archive box' })).toHaveAttribute('aria-pressed', 'false')
+    fireEvent.keyDown(row('Idea'), { key: 'e' })
+    await screen.findByTestId('toast-undo-btn')
+    expect(requests).toEqual([{
+      action: 'archive', taskIds: ['Read', 'Consider'], planReceipts: { Read: 'Read-seen', Consider: 'Consider-seen' },
+    }])
+    expect(row('Idea')).toBeVisible()
+    fireEvent.keyDown(document.activeElement!, { key: 'z' })
+    await waitFor(() => expect(row('Read')).toBeVisible())
+    expect(row('Consider')).toBeVisible()
+  })
+
+  it('moves between Later and the queue, never approves the draft and never deletes by key', async () => {
+    const requests = renderOrganizer()
+    fireEvent.click(inside('pool-later').getByRole('button', { name: /Later/ }))
+    for (const pool of ['pool-later', 'pool-queue']) {
+      const row = screen.getByTestId('quiet-pool-row-Idea')
+      row.focus()
+      for (const key of ['Delete', 'Backspace']) fireEvent.keyDown(row, { key })
+      fireEvent.keyDown(row, { key: 'l' })
+      expect(await inside(pool).findByText('Idea')).toBeVisible()
+    }
+    expect(screen.getByTestId('quiet-approve-draft-Idea')).toBeEnabled()
+    expect(requests.map(r => r.action)).toEqual(['move_later', 'return_to_queue'])
+  })
+
+  it('leaves background boards, text, IME, drag handles, shortcuts with modifiers and menus alone', () => {
+    const requests = renderOrganizer()
+    const row = screen.getByTestId('quiet-pool-row-Read')
+    const unrelated = document.createElement('button')
+    document.body.appendChild(unrelated)
+    const keys = (el: EventTarget, extra = {}) => {
+      for (const key of ['e', 'l', 'x', 'b', 'a', 'f', 's', 'd', 'z']) {
+        expect(fireEvent.keyDown(el as HTMLElement, { key, ...extra })).toBe(true)
+      }
+    }
+    try {
+      unrelated.focus()
+      keys(unrelated)
+      keys(window)
+      keys(row)
+      const search = document.querySelector<HTMLInputElement>('.header-search-input')!
+      search.focus()
+      keys(search)
+      keys(row)
+      row.focus()
+      const blurred = vi.spyOn(document, 'hasFocus').mockReturnValue(false)
+      try { keys(row) } finally { blurred.mockRestore() }
+      row.classList.add('is-dragging')
+      keys(row)
+      row.classList.remove('is-dragging')
+      for (const extra of [{ ctrlKey: true }, { metaKey: true }, { altKey: true }, { shiftKey: true },
+        { isComposing: true }, { repeat: true }, { keyCode: 229 }]) keys(row, extra)
+      fireEvent.contextMenu(row)
+      keys(document.activeElement!)
+      expect(screen.getByRole('menu')).toBeVisible()
+      expect(screen.queryByTestId('organize-bar')).toBeNull()
+      expect(requests).toEqual([])
+    } finally { unrelated.remove() }
+  })
+
+  it('blocks shortcuts behind portaled dialogs and keeps a listbox from taking keys outside it', () => {
+    const requests = renderOrganizer()
+    fireEvent.click(screen.getByTestId('board-theme-btn'))
+    const theme = screen.getByTestId('theme-studio-popover')
+    expect(theme.closest('.board-shell')).toBeNull()
+    const row = screen.getByTestId('quiet-pool-row-Read')
+    row.focus()
+    for (const key of ['e', 'l', 'x', 'b']) fireEvent.keyDown(row, { key })
+    expect(row).toHaveFocus()
+    expect(screen.queryByTestId('organize-bar')).toBeNull()
+    expect(requests).toEqual([])
+    fireEvent.keyDown(row, { key: 'Escape' })
+    fireEvent.click(screen.getByRole('button', { name: 'List' }))
+    const sort = screen.getByLabelText('Sort by')
+    sort.focus()
+    fireEvent.click(sort)
+    const original = sort.getAttribute('data-value')
+    fireEvent.keyDown(sort, { key: 'ArrowDown' })
+    const search = document.querySelector<HTMLInputElement>('.header-search-input')!
+    search.focus()
+    fireEvent.keyDown(search, { key: 'Enter' })
+    expect(search).toHaveFocus()
+    expect(sort).toHaveAttribute('data-value', original)
+    const listRow = screen.getByTestId('task-card-Read')
+    listRow.focus()
+    fireEvent.keyDown(listRow, { key: 'e' })
+    expect(requests).toEqual([])
+    sort.focus()
+    fireEvent.keyDown(sort, { key: 'Enter' })
+    expect(sort.getAttribute('data-value')).not.toBe(original)
+  })
+
+  it('does not let organize shortcuts bypass or replace a pending delete confirmation', () => {
+    const requests = renderOrganizer()
+    fireEvent.click(screen.getByRole('button', { name: 'List' }))
+    const row = screen.getByTestId('task-card-Read')
+    row.focus()
+    fireEvent.keyDown(row, { key: 'x' })
+    const bar = inside('list-batch-bar')
+    fireEvent.click(bar.getByText('Delete'))
+    for (const key of ['e', 'l', 'x', 'b', 'Delete']) fireEvent.keyDown(row, { key })
+    expect(bar.getByText('Confirm Delete')).toBeVisible()
+    expect(requests).toEqual([])
+  })
+
+  it('undoes only newly archived cards and restores archived items in a temporary list', async () => {
+    const requests = renderOrganizer()
+    fireEvent.click(inside('quiet-pool-row-Read').getByRole('button', { name: 'Archive' }))
+    fireEvent.click(await screen.findByTestId('toast-undo-btn'))
+    expect(await screen.findByText('Read')).toBeVisible()
+    expect(requests).toEqual([
+      { action: 'archive', taskIds: ['Read'], planReceipts: { Read: 'Read-seen' } },
+      { action: 'unarchive', taskIds: ['Read'], planReceipts: { Read: 'Read-archive' } },
+    ])
+    fireEvent.click(screen.getByRole('button', { name: 'Archive box' }))
+    expect(inside('list-view').getByText('1 archived')).toBeVisible()
+    expect(inside('list-view').queryByText('Read')).toBeNull()
+    fireEvent.click(inside('task-card-Old').getByRole('button', { name: 'Restore' }))
+    await waitFor(() => expect(screen.queryByTestId('task-card-Old')).toBeNull())
+    fireEvent.click(screen.getByRole('button', { name: 'Archive box' }))
+    expect(inside('focus-view').getByText('Old')).toBeVisible()
+    expect(requests.at(-1)).toEqual({ action: 'unarchive', taskIds: ['Old'], planReceipts: { Old: 'Old-seen' } })
+  })
+
+  it('uses only visible rows for Shift selection and cancels delete confirmation when the selection changes', async () => {
+    const requests = renderOrganizer()
+    const queue = screen.getByTestId('pool-queue')
+    const rows = [...queue.querySelectorAll<HTMLElement>('[data-organize-id]')]
+    expect(rows).toHaveLength(3)
+    fireEvent.click(screen.getByRole('button', { name: 'Select tasks' }))
+    fireEvent.click(rows[0])
+    fireEvent.click(rows[2], { shiftKey: true })
+    const bar = inside('organize-bar')
+    expect(bar.getByText('3 selected')).toBeVisible()
+    fireEvent.click(bar.getByText('Delete'))
+    expect(bar.getByText('Confirm Delete')).toBeVisible()
+    fireEvent.click(rows[1])
+    expect(bar.queryByText('Confirm Delete')).toBeNull()
+    expect(requests).toEqual([])
+    fireEvent.click(screen.getByText('Seminar'))
+    fireEvent.click(within(queue).getByRole('button', { name: /Unscheduled/ }))
+    expect(bar.getByText('3 selected')).toBeVisible()
+    const group = within(queue).getByRole('button', { name: 'Select group' })
+    expect(group).toHaveAttribute('aria-pressed', 'mixed')
+    fireEvent.click(group)
+    expect(bar.getByText('4 selected')).toBeVisible()
+    fireEvent.click(within(queue).getByRole('button', { name: 'Clear group' }))
+    expect(bar.getByText('1 selected')).toBeVisible()
+    fireEvent.click(bar.getByText('Archive'))
+    await screen.findByTestId('toast-undo-btn')
+    expect(requests[0].taskIds).toEqual(['Seminar'])
+    expect(screen.queryByTestId('task-detail-drawer')).toBeNull()
+  })
+
+  it('requires an explicit second click to delete from Kanban, and Escape backs out safely', async () => {
+    const requests = renderOrganizer()
+    fireEvent.click(screen.getByRole('button', { name: 'Kanban' }))
+    const row = screen.getByTestId('task-card-Read')
+    fireEvent.click(within(row).getByRole('button', { name: 'More actions' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: /Delete/ }))
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' })
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(requests).toEqual([])
+    fireEvent.contextMenu(row)
+    fireEvent.click(screen.getByRole('menuitem', { name: /Delete/ }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Confirm Delete' }))
+    await waitFor(() => expect(screen.queryByTestId('task-card-Read')).toBeNull())
+    expect(requests).toEqual([{ action: 'delete', taskIds: ['Read'], planReceipts: { Read: 'Read-seen' } }])
+  })
+})
+
 describe('React UI views, DDL timeline, Filter Popover, and progressive disclosure detail', () => {
+  it.each(['human_turn', 'needs_input', 'blocked', 'reminder_due'] as const)(
+    'keeps a %s handoff separate from approval and completion', subPhase => {
+      const snapshot = buildSampleSnapshot()
+      const task: TaskRecord = { ...snapshot.tasks[1], phase: 'needs_you', subPhase }
+      render(<TaskCard task={task} locale="en" now={snapshot.serverTime} sessionDefaultPermission="read-only"
+        onOpen={vi.fn()} onToggleManualComplete={vi.fn()} onApproveAndClose={vi.fn()} />)
+      expect(screen.queryByRole('button', { name: /Approve|Mark complete/i })).toBeNull()
+      expect(screen.getByTestId('task-card-' + task.id).querySelector('.task-state')).toHaveTextContent(/\S+/)
+    },
+  )
+
   it('defaults to Focus view with left DDL timeline sorted earliest-first, persists view choice, and filters via Popover & search', () => {
     const snap = buildSampleSnapshot()
     const baseTodo = snap.tasks[1]
@@ -206,9 +729,11 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
     const tickUndated = within(focus).getByTestId('ddl-tick-t-pinned-undated')
     expect(tickOverdue).toHaveTextContent(/Overdue|已逾期/)
 
-    // Overdue must precede later-due, which must precede undated pinned
+    // Explicit choices come first. Deadlines remain ordered within the separate automatic group.
     expect(tickOverdue.compareDocumentPosition(tickLater) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-    expect(tickLater.compareDocumentPosition(tickUndated) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(tickUndated.closest('[data-testid="focus-today-list"]')).not.toBeNull()
+    expect(tickOverdue.closest('[data-testid="focus-attention-list"]')).not.toBeNull()
+    expect(tickUndated.compareDocumentPosition(tickOverdue) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
 
     // Unpinned undated normal todo (t-beta) lives in Bottom Quiet Pool Drawer, NOT Today's Focus
     const poolBox = within(focus).getByTestId('quiet-pool-box')
@@ -216,16 +741,18 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
     fireEvent.click(poolBox.querySelector('button')!)
     expect(within(poolBox).getByText('Beta Literature Review')).toBeInTheDocument()
 
-    // Open Filter & Settings Popover -> Workspace select filter
+    // Open Filter & Settings Popover -> Workspace PopoverMenu filter
     fireEvent.click(screen.getByRole('button', { name: /Filters & Settings|筛选与设置/i }))
     const popover = screen.getByTestId('filter-popover')
     const wsSelect = within(popover).getByLabelText(/Workspace|工作区/i)
-    fireEvent.change(wsSelect, { target: { value: 'ws-alpha' } })
+    fireEvent.click(wsSelect)
+    fireEvent.click(within(screen.getByRole('listbox', { name: /Workspace|工作区/i })).getByRole('option', { name: /Alpha/i }))
     expect(screen.getByText('Alpha Permission Card')).toBeInTheDocument()
     expect(screen.queryByText('Beta Literature Review')).not.toBeInTheDocument()
 
     // Clear filter and switch to Kanban -> List -> persists view across remount
-    fireEvent.change(wsSelect, { target: { value: '' } })
+    fireEvent.click(wsSelect)
+    fireEvent.click(within(screen.getByRole('listbox', { name: /Workspace|工作区/i })).getByRole('option', { name: /All Workspaces|全部工作区/i }))
     fireEvent.click(within(popover).getByRole('button', { name: /Close|关闭/i }))
     fireEvent.click(screen.getByRole('button', { name: /Kanban|看板/i }))
     expect(screen.getByTestId('kanban-view')).toBeInTheDocument()
@@ -416,7 +943,7 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
 
     const pauseTick = () => new Promise((r) => setTimeout(r, 25))
     try {
-      const todoSortable = screen.getByTestId('task-card-t-todo').parentElement!
+      const todoSortable = screen.getByTestId('task-card-t-todo').querySelector<HTMLElement>('.task-grip')!
 
       // Attempt drop onto on_hold card target (t-hold): card-target fallback blocked
       await act(async () => {
@@ -454,7 +981,11 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
       expect(onMovePhase).toHaveBeenCalledWith('t-todo', 'needs_you', expect.anything())
 
       // Expand Closed tier -> verifies 7-day cap (Today/Yesterday/Last 7 Days only) + older footer link
-      fireEvent.click(screen.getByRole('button', { name: /Expand archive/i }))
+      const completed = screen.getByRole('button', { name: /^Completed/ })
+      expect(completed).toHaveAttribute('aria-expanded', 'true')
+      fireEvent.click(completed)
+      expect(screen.queryByText('Today (1)')).toBeNull()
+      fireEvent.click(completed)
       expect(screen.getByText('Today (1)')).toBeInTheDocument()
       expect(screen.getByText('Yesterday (1)')).toBeInTheDocument()
       expect(screen.getByText('Last 7 Days (1)')).toBeInTheDocument()
@@ -480,7 +1011,7 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
           onReorderPhase={() => {}}
         />,
       )
-      const todoOnlySortable = screen.getByTestId('task-card-t-todo').parentElement!
+      const todoOnlySortable = screen.getByTestId('task-card-t-todo').querySelector<HTMLElement>('.task-grip')!
       await act(async () => {
         fireEvent.keyDown(todoOnlySortable, { code: 'Space', key: ' ' })
         await pauseTick()
@@ -511,8 +1042,8 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
       {
         id: 'ws-multi',
         name: 'Mono Repo',
-        rootPath: 'E:\\mono\\core',
-        folderPaths: ['E:\\mono\\core', 'E:\\mono\\web'],
+        rootPath: samplePath('mono/core'),
+        folderPaths: [samplePath('mono/core'), samplePath('mono/web')],
         antigravityProjectId: 'ws-multi',
         source: 'antigravity',
         createdAt: now - 1000,
@@ -520,8 +1051,8 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
       {
         id: 'ws-gamma',
         name: 'Gamma Empty',
-        rootPath: 'E:\\workspace\\research\\gamma',
-        folderPaths: ['E:\\workspace\\research\\gamma'],
+        rootPath: samplePath('workspace/research/gamma'),
+        folderPaths: [samplePath('workspace/research/gamma')],
         antigravityProjectId: 'ws-gamma',
         source: 'antigravity',
         createdAt: now - 500,
@@ -534,7 +1065,7 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
         title: 'Web Checkout Investigation',
         preview: 'Checked cart reducer',
         projectId: 'ws-multi',
-        workspacePaths: ['E:\\mono\\web'],
+        workspacePaths: [samplePath('mono/web')],
         status: 'CASCADE_RUN_STATUS_IDLE',
         isIdle: true,
         stepCount: 4,
@@ -552,7 +1083,7 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
         status: 'pending',
         permission: undefined,
         workspaceId: 'ws-multi',
-        workspacePath: 'E:\\mono\\core',
+        workspacePath: samplePath('mono/core'),
         workspaceLabel: 'Mono Repo',
       },
       {
@@ -564,7 +1095,7 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
         status: 'pending',
         permission: undefined,
         workspaceId: 'ws-multi',
-        workspacePath: 'E:\\mono\\web',
+        workspacePath: samplePath('mono/web'),
         workspaceLabel: 'web',
       },
       {
@@ -576,7 +1107,7 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
         status: 'pending',
         permission: undefined,
         workspaceId: 'ws-multi',
-        workspacePath: 'E:\\mono\\web\\apps\\portal',
+        workspacePath: samplePath('mono/web/apps/portal'),
         workspaceLabel: 'portal',
       },
     ]
@@ -601,24 +1132,26 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
 
     render(<App initialSnapshot={snap} />)
 
-    // Multi-folder dropdown inside Filter Popover lists ws-multi + both folderPaths
+    // Multi-folder PopoverMenu inside Filter Popover lists ws-multi + both folderPaths
     fireEvent.click(screen.getByRole('button', { name: /Filters & Settings|筛选与设置/i }))
     const popover = screen.getByTestId('filter-popover')
-    const wsSelect = within(popover).getByLabelText(/Workspace/i) as HTMLSelectElement
-    const optionValues = [...wsSelect.options].map((o) => o.value)
+    const wsSelect = within(popover).getByLabelText(/Workspace/i)
+    fireEvent.click(wsSelect)
+    const wsListbox = screen.getByRole('listbox', { name: /Workspace/i })
+    const optionValues = [...wsListbox.querySelectorAll('[role="option"]')].map((o) => o.getAttribute('data-value'))
     expect(optionValues).toContain('ws-multi')
-    expect(optionValues).toContain('path:E:\\mono\\core')
-    expect(optionValues).toContain('path:E:\\mono\\web')
+    expect(optionValues).toContain('path:' + samplePath('mono/core'))
+    expect(optionValues).toContain('path:' + samplePath('mono/web'))
 
-    fireEvent.change(wsSelect, { target: { value: 'path:E:\\mono\\web' } })
+    fireEvent.click(wsListbox.querySelectorAll('[role="option"]')[optionValues.indexOf('path:' + samplePath('mono/web'))]!)
     fireEvent.click(within(popover).getByRole('button', { name: /Close|关闭/i }))
     expect(screen.queryByText('Core API Task')).not.toBeInTheDocument()
     expect(screen.getByText('Web Root Task')).toBeInTheDocument()
     expect(screen.getByText('Web Portal Subfolder Task')).toBeInTheDocument()
 
-    // Clicking subfolder micro-tag filters strictly to E:\mono\web\apps\portal
+    // Subfolder filtering must not include tasks bound to the web root.
     const portalCard = screen.getByTestId('task-card-t-web-sub')
-    const portalWsBadge = within(portalCard).getByTitle('E:\\mono\\web\\apps\\portal')
+    const portalWsBadge = within(portalCard).getByTitle(samplePath('mono/web/apps/portal'))
     fireEvent.click(portalWsBadge)
     expect(screen.queryByText('Web Root Task')).not.toBeInTheDocument()
     expect(screen.getByText('Web Portal Subfolder Task')).toBeInTheDocument()
@@ -626,7 +1159,7 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
     // NewTaskModal opened while filtered to subfolder preserves exact subfolder path even with More Options collapsed
     fireEvent.click(screen.getByRole('button', { name: /New Todo|新建待办/i }))
     const modal = screen.getByTestId('new-task-modal')
-    expect(within(modal).getByDisplayValue('E:\\mono\\web\\apps\\portal')).toBeInTheDocument()
+    expect(within(modal).getByDisplayValue(samplePath('mono/web/apps/portal'))).toBeInTheDocument()
     fireEvent.click(within(modal).getByRole('button', { name: /Close|关闭/i }))
 
     // Clear filter and switch to List Master-Detail view
@@ -641,7 +1174,7 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
     expect(screen.getAllByTestId('task-detail-drawer')).toHaveLength(1)
 
     // Switching from List back to Focus clears inline selection so no overlay drawer pops up unexpectedly
-    fireEvent.click(screen.getByRole('button', { name: /Focus|焦点/i }))
+    fireEvent.click(screen.getByRole('button', { name: /^(Focus|焦点)$/i }))
     expect(screen.queryByTestId('task-detail-drawer')).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: /List|列表/i }))
     const listViewReopened = screen.getByTestId('list-view')
@@ -654,18 +1187,21 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
     // Open NewTaskModal, fill quick DDL + Title + Subgoals + More Options -> Link recent session
     fireEvent.click(screen.getAllByRole('button', { name: /New Todo|新建待办/i })[0])
     const convModal = screen.getByTestId('new-task-modal')
-    fireEvent.change(within(convModal).getByLabelText(/Due At|截止时间/i), {
-      target: { value: '2026-12-01T18:00' },
-    })
+    fireEvent.click(within(convModal).getByLabelText(/Due At|截止时间/i))
+    const dueDialog = screen.getByRole('dialog', { name: /Due At|截止时间/i })
+    fireEvent.click(within(dueDialog).getByRole('button', { name: /Tomorrow 09:00|Tmrw 09:00|明早 09:00/i }))
+    fireEvent.click(within(dueDialog).getByRole('button', { name: /Done|确定/ }))
     fireEvent.change(within(convModal).getByPlaceholderText(/One subgoal/i), {
       target: { value: 'Step A\nStep B' },
     })
     const moreDetails = within(convModal).getByTestId('new-task-more-options')
     fireEvent.click(moreDetails.querySelector('summary')!)
-    const convSelect = within(convModal).getByLabelText(/Link existing session|关联已有会话/i) as HTMLSelectElement
-    fireEvent.change(convSelect, { target: { value: 'conv-recent-web-1' } })
+    const convSelect = within(convModal).getByLabelText(/Link existing session|关联已有会话/i)
+    fireEvent.click(convSelect)
+    const convListbox = screen.getByRole('listbox', { name: /Link existing session|关联已有会话/i })
+    fireEvent.click(convListbox.querySelector('[role="option"][data-value="conv-recent-web-1"]')!)
     expect(within(convModal).getByDisplayValue('Web Checkout Investigation')).toBeInTheDocument()
-    expect(within(convModal).getByDisplayValue('E:\\mono\\web')).toBeInTheDocument()
+    expect(within(convModal).getByDisplayValue(samplePath('mono/web'))).toBeInTheDocument()
 
     fireEvent.click(within(convModal).getByRole('button', { name: /^Save$|^保存$/i }))
     await waitFor(() => {
@@ -674,7 +1210,7 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
       expect(createCall).toBeTruthy()
       expect(linkCall).toBeTruthy()
       const createBody = JSON.parse(String(createCall![1]?.body))
-      expect(createBody.workspacePath).toBe('E:\\mono\\web')
+      expect(createBody.workspacePath).toBe(samplePath('mono/web'))
       expect(typeof createBody.dueAt).toBe('number')
       expect(createBody.subgoals).toEqual([
         { title: 'Step A', required: true },
@@ -728,15 +1264,13 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
 
     render(<App initialSnapshot={snap} />)
 
-    // !needsPerm guard inside TaskDetailDrawer disables Subgoal dispatch on Tab 1 and Relay / New, Continue Session, Rework on Agent Tab
+    // Enforces single primary Confirm Permission CTA on permission_pending task, then returns via Back button
     fireEvent.click(screen.getByTestId('task-card-t-alpha'))
     const drawer = screen.getByTestId('task-detail-drawer')
-    expect(within(drawer).getByTitle(/Start Session|Relay \/ New/i)).toBeDisabled()
+    expect(within(drawer).getByTestId('detail-primary-cta')).toHaveTextContent(/Confirm Permission|确认提权/i)
     fireEvent.click(within(drawer).getByRole('tab', { name: /Agent/i }))
-    expect(within(drawer).getByRole('button', { name: /Relay \/ New/i })).toBeDisabled()
-    expect(within(drawer).getByRole('button', { name: /Continue Session/i })).toBeDisabled()
-    expect(within(drawer).getByRole('button', { name: /^Rework$/i })).toBeDisabled()
-    fireEvent.click(within(drawer).getByRole('button', { name: /Close|关闭/i }))
+    expect(within(drawer).getByTestId('detail-primary-cta')).toHaveTextContent(/Confirm Permission|确认提权/i)
+    fireEvent.click(within(drawer).getByRole('button', { name: /Back|返回/i }))
 
     // Switch to Kanban to test InboxCard Split ↗ button directly
     fireEvent.click(screen.getByRole('button', { name: /Kanban|看板/i }))
@@ -895,19 +1429,16 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
     expect(within(blockedCallout).getByText('review').tagName).toBe('CODE')
     expect(within(blockedCallout).getByRole('link', { name: 'docs' })).toHaveAttribute('href', 'https://example.org')
 
-    // 2. dueAt input edit on Tab 1 (My View) -> Save sends numeric dueAt, Clear -> dueAt: null
-    const dueInput = within(drawer).getByLabelText(/Due At/i) as HTMLInputElement
-    expect(dueInput.value).toBe('2026-08-10T16:30')
-    fireEvent.change(dueInput, { target: { value: '2026-09-01T09:15' } })
-    const saveButtons = within(drawer).getAllByRole('button', { name: /^Save$/i })
-    fireEvent.click(saveButtons[0])
+    // 2. dueAt DateTimePopover edit -> sends numeric dueAt, Clear -> dueAt: null
+    fireEvent.click(within(drawer).getByLabelText(/Due At/i))
+    const dueDlg = screen.getByRole('dialog', { name: /Due At/i })
+    fireEvent.click(within(dueDlg).getByRole('button', { name: /Tmrw 09:00/i }))
+    expect(updateCalls.some(u => 'dueAt' in u.patch)).toBe(false)
+    fireEvent.click(within(dueDlg).getByRole('button', { name: 'Done' }))
     await waitFor(() => expect(updateCalls.some((u) => typeof u.patch.dueAt === 'number')).toBe(true))
-    await waitFor(() => expect(saveButtons[0]).not.toBeDisabled())
 
     fireEvent.click(within(drawer).getByTitle(/^Clear$/i))
-    fireEvent.click(saveButtons[0])
     await waitFor(() => expect(updateCalls.some((u) => u.patch.dueAt === null)).toBe(true))
-    await waitFor(() => expect(saveButtons[0]).not.toBeDisabled())
 
     // 3. Switch to Tab 2 (Agent Control) -> Advanced Settings collapsed by default -> Handover, Comments, Freeze: null, Apply Path unbind
     fireEvent.click(within(drawer).getByRole('tab', { name: /Agent/i }))
@@ -991,7 +1522,7 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
           ok: true,
           kind: 'file',
           target: 'docs/notes #1?.md',
-          resolvedPath: 'E:\\my repo\\docs\\notes #1?.md',
+          resolvedPath: samplePath('my repo/docs/notes #1?.md'),
           language: 'markdown',
           sizeBytes: 24,
           content: '# Note',
@@ -1004,14 +1535,14 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
     fireEvent.click(within(fileModal).getByRole('button', { name: /Open in File View/i }))
     expect(toggleAuxPane).toHaveBeenCalledWith({
       tabType: 'fileView',
-      uri: 'file:///E:/my%20repo/docs/notes%20%231%3F.md',
+      uri: sampleFileUri('my%20repo/docs/notes%20%231%3F.md'),
     })
     fireEvent.change(within(fileModal).getByPlaceholderText(/Add read-only artifact comment/i), {
       target: { value: 'Review line 1' },
     })
     fireEvent.click(within(fileModal).getByRole('button', { name: /Comment to Agent/i }))
     expect(addArtifactComment).toHaveBeenCalledWith({
-      uri: 'file:///E:/my%20repo/docs/notes%20%231%3F.md',
+      uri: sampleFileUri('my%20repo/docs/notes%20%231%3F.md'),
       comment: 'Review line 1',
       pageTitle: 'docs/notes #1?.md',
     })
@@ -1122,7 +1653,7 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
     expect(globalThis.localStorage.getItem('agy-board:theme')).toBeNull()
   })
 
-  it('supports FocusView active quick-jump, ★ pin toggle, Snooze menu, Quiet Pool auto-expand, and NewTaskModal defaultPinToFocus', async () => {
+  it('supports FocusView active quick-jump, explicit Today action, Snooze menu, Quiet Pool auto-expand, and NewTaskModal defaultPinToFocus', async () => {
     const snap = buildSampleSnapshot()
     const now = snap.serverTime
     snap.tasks = [
@@ -1188,14 +1719,17 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
     fireEvent.click(within(activeRow).getByRole('button', { name: /Open Session|打开会话/i }))
     expect(toggleConversation).toHaveBeenCalledWith('conv-focus-1')
 
-    // Star pin toggle on Focus row
+    // Add an urgent item to the manual Today group
     const urgentRow = within(focus).getByTestId('task-card-t-today-focus')
-    fireEvent.click(within(urgentRow).getByRole('button', { name: /Star|星标置顶/i }))
+    fireEvent.click(urgentRow.querySelector('.card-more')!)
+    fireEvent.click(screen.getByRole('menuitem', { name: /Add to Today's Focus|加入今日聚焦/i }))
     await waitFor(() => expect(marksCalls.some((m) => m.taskId === 't-today-focus' && m.pin === true)).toBe(true))
 
     // Snooze menu (+2 hours) sets snoozeUntil without touching dueAt
-    fireEvent.click(within(urgentRow).getByRole('button', { name: /Snooze|延后/i }))
-    const snoozeMenu = within(focus).getByTestId('snooze-menu-t-today-focus')
+    const pinned = await within(focus).findByTestId('task-card-t-today-focus')
+    fireEvent.click(pinned.querySelector('.card-more')!)
+    fireEvent.click(screen.getByRole('menuitem', { name: /Snooze|延后/i }))
+    const snoozeMenu = screen.getByRole('menu')
     fireEvent.click(within(snoozeMenu).getByRole('menuitem', { name: /\+2 hours|\+2 小时/i }))
     await waitFor(() =>
       expect(marksCalls.some((m) => m.taskId === 't-today-focus' && typeof m.snoozeUntil === 'number')).toBe(true),
@@ -1206,7 +1740,7 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
     const modal = screen.getByTestId('new-task-modal')
     const pinCheckbox = within(modal).getByRole('checkbox', { name: /Add to Today's Focus|加入今日聚焦/i }) as HTMLInputElement
     expect(pinCheckbox.checked).toBe(true)
-    fireEvent.change(within(modal).getByPlaceholderText(/What needs to be done|记一条/i), {
+    fireEvent.change(within(modal).getByPlaceholderText(/Short title|简短标题|What needs to be done|记一条/i), {
       target: { value: 'New Focus Task' },
     })
     fireEvent.click(within(modal).getByRole('button', { name: /^Save$|^保存$/i }))
@@ -1233,7 +1767,8 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
     const pool = screen.getByTestId('quiet-pool-box')
     expect(within(pool).getByText(/Nothing urgent today|今日无紧急事项/i)).toBeInTheDocument()
     expect(within(pool).getByText('Pool Only Item')).toBeInTheDocument()
-    expect(within(pool).getByRole('button', { name: /Unsnooze|解除延后/i })).toBeInTheDocument()
+    fireEvent.click(within(pool).getByTestId('quiet-pool-row-t-snoozed-pool').querySelector('.card-more')!)
+    expect(screen.getByRole('menuitem', { name: /Unsnooze|解除延后/i })).toBeEnabled()
   })
 
   it('renders KanbanView concurrency pill, elapsed timer, next subgoal, worktree branch, and actionable todo -> active confirmation strip', async () => {
@@ -1268,7 +1803,7 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
           phase: 'todo',
           subPhase: 'ready',
           workspaceId: 'ws-alpha',
-          workspacePath: 'E:\\workspace\\Projects\\alpha',
+          workspacePath: samplePath('workspace/Projects/alpha'),
         },
         {
           ...base,
@@ -1345,7 +1880,7 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
       })
 
       try {
-        const readySortable = screen.getByTestId('task-card-t-ready-bound').parentElement!
+        const readySortable = screen.getByTestId('task-card-t-ready-bound').querySelector<HTMLElement>('.task-grip')!
         await act(async () => {
           fireEvent.keyDown(readySortable, { code: 'Space', key: ' ' })
           vi.advanceTimersByTime(30)
@@ -1367,6 +1902,82 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('resets deletion when the selected IDs change and rejects an old group after refresh', async () => {
+    const snap = buildSampleSnapshot()
+    const tasks: TaskRecord[] = ['First', 'Second'].map(title => ({
+      ...snap.tasks[1], title, id: title, phase: 'todo', subPhase: 'ready', planReceipt: title + '-old',
+    }))
+    const onToast = vi.fn()
+    const requests: Array<Record<string, unknown>> = []
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      requests.push(JSON.parse(String(init?.body)))
+      return Response.json({ error: 'approval-changed: Refresh this task.' }, { status: 409 })
+    }) as unknown as typeof fetch
+    const list = (rows: TaskRecord[]) => <ListView
+      tasks={rows} workspaces={snap.workspaces} recentConversations={[]} activeWorkspacePaths={[]}
+      hasActiveFilter={false} locale="en" now={snap.serverTime} groupBy="status" isNarrow={false}
+      selectedTask={null} sessionDefaultPermission="read-only" onChangeGroupBy={vi.fn()} onSelectTask={vi.fn()}
+      onCreateInWorkspace={vi.fn()} onToggleManualComplete={vi.fn()} onTaskUpdated={async () => {}} onToast={onToast}
+    />
+    const { rerender } = render(list(tasks))
+    const select = (name: string) => fireEvent.click(screen.getByRole('checkbox', { name: 'Select ' + name }))
+    const press = (name: string) => fireEvent.click(within(screen.getByTestId('list-batch-bar')).getByRole('button', { name }))
+    fireEvent.click(screen.getByTestId('task-card-First'), { ctrlKey: true })
+    press('Delete')
+    select('Second')
+    press('Delete')
+    select('First')
+    select('First')
+    press('Delete')
+    expect(requests).toEqual([])
+    rerender(list(tasks.map(t => ({ ...t, planReceipt: t.id + '-new' }))))
+    press('Confirm Delete')
+    await waitFor(() => expect(onToast).toHaveBeenCalledWith(expect.stringContaining('Select the tasks again')))
+    expect(requests).toEqual([expect.objectContaining({
+      action: 'delete', planReceipts: { First: 'First-old', Second: 'Second-old' },
+    })])
+    expect(screen.queryByTestId('list-batch-bar')).not.toBeInTheDocument()
+  })
+
+  it.each(['range', 'group'] as const)('keeps the original selection on refresh and %s extension', async extend => {
+    const snap = buildSampleSnapshot()
+    const tasks: TaskRecord[] = ['First', 'Second', 'Third'].map((title, i) => ({
+      ...snap.tasks[1], title, id: title, dueAt: snap.serverTime + 10_000 + i,
+      phase: 'todo', subPhase: 'draft', planReceipt: title + '-old',
+    }))
+    const onToast = vi.fn()
+    const requests: Array<Record<string, unknown>> = []
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      requests.push(JSON.parse(String(init?.body)))
+      return Response.json({
+        ok: true, action: 'set_sub_phase', affectedIds: ['Second', 'Third'], skippedIds: ['First'], tasks: [],
+      })
+    }) as unknown as typeof fetch
+    const list = (rows: TaskRecord[]) => <ListView
+      tasks={rows} workspaces={snap.workspaces} recentConversations={[]} activeWorkspacePaths={[]}
+      hasActiveFilter={false} locale="en" now={snap.serverTime} groupBy="status" isNarrow={false}
+      selectedTask={null} sessionDefaultPermission="read-only" onChangeGroupBy={vi.fn()} onSelectTask={vi.fn()}
+      onCreateInWorkspace={vi.fn()} onToggleManualComplete={vi.fn()} onTaskUpdated={async () => {}} onToast={onToast}
+    />
+    const { rerender, container } = render(list(tasks))
+    const select = (name: string) => screen.getByRole('checkbox', { name: 'Select ' + name })
+    fireEvent.click(screen.getByTestId('task-card-First'), { ctrlKey: true })
+    rerender(list(tasks.map(t => ({ ...t, planReceipt: t.id + '-new' }))))
+    if (extend === 'range') fireEvent.click(select('Third'), { shiftKey: true })
+    else fireEvent.click(container.querySelector('.list-group-select-btn')!)
+    const approve = () => fireEvent.click(screen.getByRole('button', { name: 'Set Ready' }))
+    approve()
+    await waitFor(() => expect(onToast).toHaveBeenCalledWith('Approved 2. Review 1 individually.'))
+    expect(requests[0]).toMatchObject({
+      taskIds: ['First', 'Second', 'Third'], action: 'set_sub_phase', subPhase: 'ready',
+      planReceipts: { First: 'First-old', Second: 'Second-new', Third: 'Third-new' },
+    })
+    expect(screen.queryByTestId('list-batch-bar')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('task-card-First'), { ctrlKey: true })
+    approve()
+    await waitFor(() => expect(requests[1]).toMatchObject({ taskIds: ['First'], planReceipts: { First: 'First-new' } }))
   })
 
   it('supports ListView 4-axis grouping (workspace/status/schedule/tag), sort, Ready<->Backlog toggle, Shift+Click multi-select, Batch Bar, and Arrow stepping', async () => {
@@ -1461,15 +2072,15 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
     )
 
     // 4. Shift+Click range selection across visible rows -> sticky Batch Action Bar
-    fireEvent.click(within(listView).getByRole('checkbox', { name: /Select First Ready Task/i }))
+    fireEvent.click(within(listView).getByTestId('task-card-t-1'), { ctrlKey: true })
     fireEvent.click(within(listView).getByRole('checkbox', { name: /Select Second Backlog Task/i }), {
       shiftKey: true,
     })
-    const batchBar = within(listView).getByTestId('list-batch-bar')
+    const batchBar = screen.getByTestId('list-batch-bar')
     expect(batchBar).toHaveTextContent(/3 selected|已选 3 项/)
 
     // Execute batch pin + 2-step delete
-    fireEvent.click(within(batchBar).getByRole('button', { name: /★ Pin|★ 聚焦/i }))
+    fireEvent.click(within(batchBar).getByRole('button', { name: /Add to Today|加入今日/i }))
     await waitFor(() =>
       expect(batchCalls.some((c) => c.action === 'pin' && (c.taskIds as string[]).length === 3)).toBe(true),
     )
@@ -1528,7 +2139,7 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
     rerender(
       <ScheduleComposer
         locale="zh"
-        workspacePath="E:\\repo\\demo"
+        workspacePath={samplePath('repo/demo')}
         onSave={onSave}
         onCancel={() => {}}
       />,
@@ -1595,7 +2206,7 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
     const alertBanner = screen.getByTestId('schedule-alert-banner')
     expect(alertBanner).toBeInTheDocument()
     expect(within(alertBanner).getByRole('button', { name: /Catch Up Now|立即补跑/i })).toBeInTheDocument()
-    expect(within(alertBanner).getByRole('button', { name: /Snooze 1h|延后 1h/i })).toBeInTheDocument()
+    expect(within(alertBanner).getByRole('button', { name: /Snooze 4h|延后 4h/i })).toBeInTheDocument()
 
     // 2. FocusView shows ScheduleMicroBadge & recurring Accept Round button
     const alphaCard = screen.getByTestId('task-card-t-alpha')
@@ -1627,7 +2238,7 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
       />,
     )
     const modal = screen.getByTestId('new-task-modal')
-    fireEvent.change(within(modal).getByPlaceholderText(/记一条需要处理的待办/i), {
+    fireEvent.change(within(modal).getByPlaceholderText(/简短标题|记一条需要处理的待办/i), {
       target: { value: 'Daily Standup Sync' },
     })
     fireEvent.click(within(modal).getByRole('button', { name: '明早 09:00' }))
@@ -1674,7 +2285,7 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
     const { container: spinningGlyph } = render(<StatusGlyph phase="active" animate={true} />)
     expect(spinningGlyph.querySelector('.agy-spin')).toBeTruthy()
     const { container: blockedGlyph } = render(<StatusGlyph phase="needs_you" subPhase="blocked" />)
-    expect(blockedGlyph.querySelector('svg')).toHaveStyle({ color: 'var(--agy-danger-fg)' })
+    expect(blockedGlyph.querySelector('svg')).toHaveStyle({ color: 'var(--danger-ink, var(--agy-danger-fg))' })
   })
 
   it('supports Demo Sandbox mode with full-state samples, zero backend/sidecar calls, sample reset, and clean live restore', async () => {
@@ -1713,6 +2324,12 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
     expect(screen.queryByTestId('filter-popover')).not.toBeInTheDocument()
     expect(screen.queryByText('Alpha Permission Card')).not.toBeInTheDocument()
 
+    // Waiting and running are initially folded when Today has tasks.
+    for (const name of [/Waiting for you|等你处理/, /Execution|执行进度/]) {
+      const group = within(screen.getByTestId('focus-view')).getByRole('button', { name })
+      expect(group).toHaveAttribute('aria-expanded', 'false')
+      fireEvent.click(group)
+    }
     // Full-state samples in Focus view
     expect(screen.getByTestId('task-card-demo-reminder-due')).toBeInTheDocument()
     expect(screen.getByTestId('task-card-demo-permission-pending')).toBeInTheDocument()
@@ -1740,8 +2357,7 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
     const reviewCard = screen.getByTestId('task-card-demo-review')
     fireEvent.click(within(reviewCard).getByRole('button', { name: /Open Session|打开会话/i }))
     fireEvent.click(within(reviewCard).getByRole('button', { name: /Approve|验收通过/i }))
-    await waitFor(() => expect(screen.queryByTestId('focus-row-demo-review')).not.toBeInTheDocument())
-    expect(screen.getByTestId('task-card-demo-review')).toBeInTheDocument()
+    await waitFor(() => expect(screen.getByTestId('task-card-demo-review').closest('[data-group]')).toHaveAttribute('data-group', 'closed'))
 
     // Switch to Kanban & List views inside sandbox to verify all-view rendering
     const viewTabs = screen.getByRole('tablist', { name: /View mode/i })
@@ -1758,14 +2374,14 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
     fireEvent.click(screen.getByTestId('task-card-demo-todo-today'))
     const drawer = screen.getByTestId('task-detail-drawer')
     fireEvent.click(within(drawer).getByRole('tab', { name: /Agent Control|Agent 控制面/i }))
-    fireEvent.click(within(drawer).getAllByRole('button', { name: /Start Session|开始会话/i })[0])
+    fireEvent.click(within(drawer).getByTestId('detail-primary-cta'))
     await waitFor(() => expect(within(drawer).getByTestId('detail-status-slot')).toHaveTextContent(/Agent running|Agent 执行中/i))
-    fireEvent.click(within(drawer).getByRole('button', { name: /Close|关闭/i }))
+    fireEvent.click(within(drawer).getByRole('button', { name: /Back|返回/i }))
 
     // Create a brand new task inside sandbox
     fireEvent.click(screen.getByRole('button', { name: /New Todo|新建待办/i }))
     const modal = screen.getByTestId('new-task-modal')
-    fireEvent.change(within(modal).getByPlaceholderText(/What needs to be done|记一条需要处理的待办/i), {
+    fireEvent.change(within(modal).getByPlaceholderText(/Short title|简短标题|What needs to be done|记一条需要处理的待办/i), {
       target: { value: 'Sandbox Ephemeral Todo' },
     })
     fireEvent.click(within(modal).getByRole('button', { name: /Save|保存/i }))
@@ -1777,7 +2393,9 @@ describe('React UI views, DDL timeline, Filter Popover, and progressive disclosu
 
     // Reset Samples restores initial state (approved review card returns to Needs Attention, ephemeral task removed)
     fireEvent.click(screen.getByTestId('demo-sandbox-reset'))
-    await waitFor(() => expect(screen.getByTestId('focus-row-demo-review')).toBeInTheDocument())
+    const waiting = within(screen.getByTestId('focus-view')).getByRole('button', { name: /Waiting for you|等你处理/ })
+    if (waiting.getAttribute('aria-expanded') === 'false') fireEvent.click(waiting)
+    await waitFor(() => expect(screen.getByTestId('task-card-demo-review').closest('[data-group]')).toHaveAttribute('data-group', 'waiting'))
     expect(screen.queryByText('Sandbox Ephemeral Todo')).not.toBeInTheDocument()
 
     // Exit Sandbox restores formal snapshot & previous workspace filter

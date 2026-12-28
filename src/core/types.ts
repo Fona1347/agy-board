@@ -11,15 +11,64 @@ export type TaskSubPhase =
   | 'needs_input'
   | 'permission_pending'
   | 'reminder_due'
+  | 'human_turn'
   | 'running'
   | 'working'
   | 'paused'
   | 'waiting'
+  | 'idea'
+  | 'verifying'
   | 'draft'
   | 'ready'
   | 'backlog'
   | 'done'
   | 'cancelled'
+
+export type TaskKind = 'agent' | 'human' | 'relay'
+export const TASK_KINDS = ['agent', 'human', 'relay'] as const
+export type HumanSubKind = 'schedule' | 'reminder'
+export const HUMAN_SUB_KINDS = ['schedule', 'reminder'] as const
+export type StepAssignee = 'agent' | 'human'
+export const STEP_ASSIGNEES = ['agent', 'human'] as const
+export type HandoffTrigger = 'manual' | 'auto' | 'scheduled'
+export const HANDOFF_TRIGGERS = ['manual', 'auto', 'scheduled'] as const
+export type RemindCycle = 'once' | 'daily' | 'weekdays' | 'weekly'
+export const REMIND_CYCLES = ['once', 'daily', 'weekdays', 'weekly'] as const
+
+export function isTaskKind(value: unknown): value is TaskKind {
+  return typeof value === 'string' && (TASK_KINDS as readonly string[]).includes(value)
+}
+
+export function isHumanSubKind(value: unknown): value is HumanSubKind {
+  return typeof value === 'string' && (HUMAN_SUB_KINDS as readonly string[]).includes(value)
+}
+
+export function isStepAssignee(value: unknown): value is StepAssignee {
+  return typeof value === 'string' && (STEP_ASSIGNEES as readonly string[]).includes(value)
+}
+
+export function isHandoffTrigger(value: unknown): value is HandoffTrigger {
+  return typeof value === 'string' && (HANDOFF_TRIGGERS as readonly string[]).includes(value)
+}
+
+export function isRemindCycle(value: unknown): value is RemindCycle {
+  return typeof value === 'string' && (REMIND_CYCLES as readonly string[]).includes(value)
+}
+
+export interface HostCustomColors {
+  bg?: string
+  card?: string
+  fg?: string
+  accent?: string
+}
+
+export interface HostThemeSnapshot {
+  mode: 'dark' | 'light' | 'system'
+  lightPreset?: string
+  darkPreset?: string
+  lightCustom?: HostCustomColors
+  darkCustom?: HostCustomColors
+}
 
 export type CanonicalStatus = 'pending' | 'in_progress' | 'done' | 'cancelled'
 
@@ -81,8 +130,17 @@ export interface TaskTag {
 }
 
 export const TASK_TAG_LIMIT = 8
+export const AGENT_TAG_LIMIT = 2
 export const TAG_NAME_MAX_LENGTH = 32
 export const TAG_PROMPT_MAX_LENGTH = 200
+
+/**
+ * Small, human-memorable default tag vocabulary.
+ * AI/MCP calls may only apply tags from this curated set or tags already
+ * present on active board tasks; inventing brand-new tags requires human UI/CLI.
+ */
+export const CURATED_BOARD_TAGS = ['idea', 'research', 'dev', 'reminder', 'ops', 'docs'] as const
+export type CuratedBoardTag = (typeof CURATED_BOARD_TAGS)[number]
 
 export function normalizeTags(value: unknown): TaskTag[] {
   if (!Array.isArray(value)) return []
@@ -132,6 +190,18 @@ export type ScheduleStopReason =
   | 'skipped'
 
 export interface ScheduleRule {
+  /** Only the outer human reminder is runnable. Restore this series when the baton leaves the person. */
+  deferredDispatch?: Omit<ScheduleRule, 'deferredDispatch' | 'deferredReminder'>
+  /** The first recurring checklist alarm waits while a later step owns the timer. */
+  deferredReminder?: Omit<ScheduleRule, 'deferredDispatch' | 'deferredReminder'>
+  /** Optional owner of a synchronized human appointment. */
+  reminderStepId?: string
+  /** Preserve the exact slot on approval withdrawal, including explicit future dates. */
+  suspendedStepAt?: number
+  /** For the relative preset, evaluate the appointment start before subtracting the lead time. */
+  appointmentCron?: string
+  /** A deferred reminder, independent of the next regular slot and run count. */
+  snoozedReminderAt?: number
   enabled: boolean
   mode: ScheduleMode
   cron?: string
@@ -157,10 +227,49 @@ export interface ScheduleRule {
   consecutiveFailures?: number
 }
 
-export type SubgoalKind = 'acceptance' | 'implementation' | 'review' | 'custom'
-export type SubgoalStatus = 'open' | 'in_progress' | 'done' | 'skipped'
+export const RUNNER_MODES = ['goal_continuous', 'manual', 'parallel'] as const
+export type RunnerMode = (typeof RUNNER_MODES)[number]
+export const GATE_MODES = ['auto', 'review', 'manual'] as const
+export type GateMode = (typeof GATE_MODES)[number]
 
-export interface SubgoalRecord {
+export interface GateSpec {
+  gateMode?: GateMode
+  verifyCmd?: string
+  expectedRefs?: string[]
+}
+
+export interface GateReceipt {
+  submittedFiles?: import('./research.ts').EvidenceFile[]
+  figures?: import('./research.ts').SubmittedFigure[]
+  visualChecks?: import('./research.ts').VisualChecks[]
+  reviewHint?: string
+  passed: boolean
+  checkedAt: number
+  attempt: number
+  summary: string
+  exitCode?: number | null
+  timedOut?: boolean
+  outputTail?: string
+  missingRefs?: string[]
+  reviewConversationId?: string
+  reviewState?: 'pending' | 'awaiting_stop' | 'passed' | 'rejected' | 'needs_human'
+  issues?: string[]
+  requestedModel?: string
+  actualModel?: string
+  modelDowngraded?: boolean
+}
+
+export type SubgoalKind = 'acceptance' | 'implementation' | 'review' | 'custom'
+export type SubgoalStatus = 'open' | 'in_progress' | 'verifying' | 'done' | 'skipped'
+
+export interface SubgoalRecord extends GateSpec {
+  research?: import('./research.ts').StepEvidence
+  reviewLedger?: import('./research.ts').ReviewLedger
+  inputFingerprints?: import('./research.ts').StepInput[]
+  staleInputs?: import('./research.ts').StaleInput[]
+  attemptCount?: number
+  lastGateReceipt?: GateReceipt
+  commandApproved?: boolean
   id: string
   taskId: string
   title: string
@@ -173,6 +282,14 @@ export interface SubgoalRecord {
   addedBy: string
   createdAt: number
   closedAt?: number
+  assignee?: StepAssignee
+  reminderTime?: string
+  remindCycle?: RemindCycle
+  timeSlot?: string
+  stepNote?: string
+  stepPrompt?: string
+  handoffTrigger?: HandoffTrigger
+  sandboxDir?: string
   conversations?: ConversationLink[]
 }
 
@@ -190,9 +307,27 @@ export interface TaskRefRecord {
   createdAt: number
 }
 
-export type ConversationRole = 'origin' | 'primary' | 'worker' | 'reviewer' | 'reference'
+export type ConversationRole = 'planner' | 'origin' | 'primary' | 'worker' | 'reviewer' | 'reference' | 'prep'
+
+export interface ConversationReview {
+  /** Whole-task review only. A changed execution contract invalidates the opinion. */
+  inputDigest?: string
+  stale?: boolean
+  exit?: 'completed' | 'interrupted'
+  humanVerdict?: 'PASS' | 'BLOCKING'
+  requestedModel: string
+  actualModel?: string
+  modelDowngraded?: boolean
+  verdict?: 'PASS' | 'CONCERNS' | 'BLOCKING'
+  issues?: string[]
+  planRevision: number
+  round?: number
+}
 
 export interface ConversationLink {
+  /** Manual labels carry no independent verdict. Older links may predate turn tracking. */
+  inspectionState?: 'open' | 'ended' | 'manual'
+  review?: ConversationReview
   taskId: string
   subgoalId?: string
   conversationId: string
@@ -210,7 +345,32 @@ export interface ConversationLink {
 
 export type ExecutionOutcome = 'succeeded' | 'failed' | 'cancelled'
 
+export interface RunScopeRequest {
+  startSubgoalId: string
+  endSubgoalId: string
+  /** Only a human may explicitly reopen the selected completed steps. */
+  rerun?: boolean
+  expectedStepIds?: string[]
+  expectedRerun?: string
+  approvalDigest?: string | null
+  planReceipt?: string | null
+}
+
+export interface RunScope {
+  id: string
+  startSubgoalId: string
+  endSubgoalId: string
+  subgoalIds: string[]
+  startedAt: number
+  /** A completed range is parked until the human releases it or selects another range. */
+  finishedAt?: number
+}
+
 export interface ExecutionContractSnapshot {
+  /** Reserved until admission. Session hooks use only the execution's live conversationId. */
+  resumeConversationId?: string
+  inputFingerprints?: import('./research.ts').StepInput[]
+  runScope?: RunScope
   planRevision: number
   capturedAt: number
   title: string
@@ -239,7 +399,25 @@ export interface ExecutionContractSnapshot {
   dispatchedPrompt: string
 }
 
+export interface ExecutionIsolation {
+  /** The approved task binding and optional per-step folder when this run started. */
+  workspacePath?: string
+  runnerMode?: RunnerMode
+  stepDir?: string
+  /** Exact root bound at launch. Never inherit another branch's directory. */
+  worktreePath?: string
+  worktreeBranch?: string
+  baseBranch?: string
+  sandboxDir?: string
+  mergedAt?: number
+  mergedCommit?: string
+}
+
 export interface ExecutionRecord {
+  /** Direct or child conversations still waiting for an answer on this live turn. */
+  pendingQuestions?: string[]
+  runScope?: RunScope
+  isolation?: ExecutionIsolation
   id: string
   taskId: string
   subgoalId?: string
@@ -254,6 +432,12 @@ export interface ExecutionRecord {
   reworkInstructions?: string
   frozenAt?: number
   planRevision?: number
+  requestedModel?: string
+  actualModel?: string
+  modelDowngraded?: boolean
+  continuationCount?: number
+  stalledCount?: number
+  lastProgressFingerprint?: string
   contractSnapshot?: ExecutionContractSnapshot
 }
 
@@ -274,12 +458,16 @@ export interface TaskUserMarks {
   ackedAt?: number
   pinnedAt?: number
   snoozedUntil?: number
+  /** An explicit decision to put an undated item aside, independent of approval. */
+  laterAt?: number
   updatedAt: number
 }
 
 export type BatchTaskAction =
   | 'pin'
   | 'unpin'
+  | 'move_later'
+  | 'return_to_queue'
   | 'set_sub_phase'
   | 'set_priority'
   | 'set_workspace'
@@ -333,10 +521,28 @@ export interface SubgoalRollup {
   readyForReview: boolean
 }
 
+export const TASK_TEXT_FIELDS = ['title', 'description', 'prompt', 'nextAction', 'userNotes'] as const
+export type TaskTextField = typeof TASK_TEXT_FIELDS[number]
+export type TextReceipts = Partial<Record<TaskTextField, string>>
+
 export interface TaskRecord {
+  research?: import('./research.ts').ResearchBrief
+  researchBranches?: import('./research.ts').ResearchBranch[]
+  runScope?: RunScope
+  runnerMode?: RunnerMode
+  defaultGateMode?: GateMode
+  maxSubgoalAttempts?: number
+  parentTaskId?: string
+  /** Independent of the visible phase. Only human actions approve a staged task. */
+  approvedAt?: number
+  approvalDigest?: string
+  /** The plan displayed in this snapshot. New approval cycles issue fresh receipts. */
+  planReceipt?: string
+  /** Per-field versions allow independent edits in two windows. */
+  textReceipts?: TextReceipts
   id: string
   title: string
-  /** Concise 1-3 sentence brief summary (<=150 chars recommended). */
+  /** Concise 1-3 sentence brief summary (<=200 chars recommended) covering Why -> What -> Done. */
   description: string
   /** Human-exclusive alignment notes & overrides. Never locked; AI/MCP forbidden from overwriting. */
   userNotes?: string
@@ -353,6 +559,12 @@ export interface TaskRecord {
   nextAction?: string
   dueAt?: number
   reminderAt?: number
+  /** An appointment shown for compatibility, never a second one-time alarm. */
+  reminderFromSchedule?: boolean
+  /** Opaque receipt for acknowledging only the reminder visible in this snapshot. */
+  reminderReceipt?: string
+  /** Opaque version of the schedule and the task shown to the user. */
+  scheduleReceipt?: string
   remindedAt?: number
   sortOrder: number
   writeGate: WriteGateMode
@@ -383,24 +595,50 @@ export interface TaskRecord {
   subgoalRollup: SubgoalRollup
   refs: TaskRefRecord[]
   conversations: ConversationLink[]
+  /** Only the read-only planner still assigned to this exact idea. History stays linked separately. */
+  plannerConversationId?: string
   executions: ExecutionRecord[]
   comments?: TaskCommentRecord[]
   userMarks?: TaskUserMarks
   useWorktree?: boolean
   worktreePath?: string
   worktreeBranch?: string
+  taskKind?: TaskKind
+  humanSubKind?: HumanSubKind
+  timeSlot?: string
+  trackName?: string
+}
+
+export type ConversationTaskMatchKind = 'working' | 'lineage' | 'origin'
+
+export interface ConversationTaskMatch {
+  taskId: string
+  kind: ConversationTaskMatchKind
+  matchedConversationId: string
+}
+
+export interface ConversationTaskContext {
+  conversationId: string
+  lineageIds: string[]
+  matches: ConversationTaskMatch[]
 }
 
 export interface BoardSnapshot {
+  cardOrders?: import('./card-order.ts').CardOrders
+  notifications?: import('./notifications.ts').NotificationState
   revision: number
   serverTime: number
   timeZone: string
+  themeSelection?: import('./theme-selection.ts').ThemeSelection
   hostTheme?: 'dark' | 'light' | 'system'
+  hostThemeSnapshot?: HostThemeSnapshot
+  standaloneUrl?: string
   sessionDefaultPermission: TaskPermission
   maxConcurrentLaunches: number
   workspaces: WorkspaceRecord[]
   activeWorkspacePaths: string[]
   activeProjectId?: string
+  conversationContext?: ConversationTaskContext
   tasks: TaskRecord[]
   recentConversations: DiscoveredConversation[]
   counts: {
@@ -427,10 +665,10 @@ export function reconcilePhaseStatus(
   subPhase?: TaskSubPhase,
 ): { phase: TaskPhase; subPhase: TaskSubPhase; status: CanonicalStatus } {
   const validSubPhases: Record<TaskPhase, readonly TaskSubPhase[]> = {
-    needs_you: ['review', 'blocked', 'needs_input', 'permission_pending', 'reminder_due'],
-    active: ['running', 'working'],
+    needs_you: ['review', 'blocked', 'needs_input', 'permission_pending', 'reminder_due', 'human_turn'],
+    active: ['running', 'working', 'verifying'],
     on_hold: ['paused', 'waiting'],
-    todo: ['draft', 'ready', 'backlog'],
+    todo: ['idea', 'draft', 'ready', 'backlog'],
     closed: ['done', 'cancelled'],
   }
   const resolvedSub =
@@ -444,12 +682,49 @@ export function reconcilePhaseStatus(
   return { phase, subPhase: resolvedSub, status }
 }
 
+export function askingExecution(task: Partial<Pick<TaskRecord, 'executions'>>): ExecutionRecord | undefined {
+  return task.executions?.find((e) => e.endedAt === undefined && e.pendingQuestions?.length)
+}
+
 export function hasOpenExecution(task: Pick<TaskRecord, 'executions'>): boolean {
   return task.executions.some((e) => e.endedAt === undefined)
 }
 
+/** Scheduled work and timed snoozes already have a way back to the user's attention. */
+export function hasPlannedTime(task: TaskRecord, now: number): boolean {
+  return task.dueAt !== undefined || task.reminderAt !== undefined || !!task.schedule?.enabled ||
+    !!task.schedule?.snoozedReminderAt || !!task.schedule?.suspendedStepAt ||
+    !!task.timeSlot?.trim() || (task.userMarks?.snoozedUntil ?? 0) > now ||
+    task.subgoals.some(step => (step.status === 'open' || step.status === 'in_progress') &&
+      Boolean(step.reminderTime || step.timeSlot?.trim()))
+}
+
+export function canMoveToLater(task: TaskRecord, now: number): boolean {
+  return task.phase === 'todo' && task.archivedAt === undefined && task.userMarks?.ignoredAt === undefined &&
+    task.userMarks?.laterAt === undefined && !hasPlannedTime(task, now) && !task.runScope &&
+    !task.plannerConversationId && !hasOpenExecution(task) && !task.subgoals.some(s => s.status === 'verifying')
+}
+
 export function isRecurringSchedule(schedule?: Pick<ScheduleRule, 'mode'>): boolean {
   return Boolean(schedule && (schedule.mode === 'cron' || schedule.mode === 'after_completion'))
+}
+
+type RoundTask = { taskKind?: TaskKind; phase: string; subPhase?: string; schedule?: ScheduleRule }
+
+/** The first checklist alarm owns the series even while a later step owns the timer. */
+export function personalSeries(task: RoundTask) {
+  const series = task.schedule?.deferredReminder ?? task.schedule
+  if (task.taskKind === 'human' && series?.action === 'remind' && isRecurringSchedule(series) &&
+      (task.phase === 'needs_you' || (task.phase === 'todo' && task.subPhase === 'ready'))) return series
+}
+
+/** A card can finish a live round only at a personal reminder or a submitted review.
+ * An intermediate human baton must return to its worker, never reset the series. */
+export function activeRoundKind(task: RoundTask): 'personal' | 'review' | undefined {
+  if (task.schedule?.deferredDispatch || task.subPhase === 'permission_pending') return
+  if (personalSeries(task)?.enabled) return 'personal'
+  if (task.phase === 'needs_you' && task.subPhase === 'review' &&
+      task.schedule?.enabled && isRecurringSchedule(task.schedule)) return 'review'
 }
 
 /**
@@ -460,6 +735,8 @@ export function isRecurringSchedule(schedule?: Pick<ScheduleRule, 'mode'>): bool
  */
 export interface BoardFocusRequest {
   taskId: string
+  /** Optional target conversationId; when set, only the matching conversation's Aux Pane applies this focus. */
+  conversationId?: string
   nonce: string
   ts: number
 }

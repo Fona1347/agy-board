@@ -68,7 +68,7 @@ describe('compiled MCP server (dist/mcp.mjs) & Hook handler (dist/hook.mjs)', ()
     rmSync(tmpRoot, { recursive: true, force: true })
   })
 
-  it('serves all 15 MCP tools and ui://agy-board/card.html MCP App resource over stdio and omits confirm_permission', async () => {
+  it('serves all 17 MCP tools and ui://agy-board/card.html MCP App resource over stdio and omits confirm_permission', async () => {
     const transport = new StdioClientTransport({
       command: process.execPath,
       args: [MCP_BUNDLE],
@@ -79,8 +79,14 @@ describe('compiled MCP server (dist/mcp.mjs) & Hook handler (dist/hook.mjs)', ()
 
     try {
       const listed = await client.listTools()
-      const names = listed.tools.map((t) => t.name).sort()
-      expect(names).toEqual([
+      const modelVisibleNames = listed.tools
+        .filter((t) => {
+          const vis = (t._meta as { ui?: { visibility?: string[] } } | undefined)?.ui?.visibility
+          return !vis || vis.includes('model')
+        })
+        .map((t) => t.name)
+        .sort()
+      expect(modelVisibleNames).toEqual([
         'board_card',
         'board_comment_add',
         'board_create',
@@ -89,17 +95,58 @@ describe('compiled MCP server (dist/mcp.mjs) & Hook handler (dist/hook.mjs)', ()
         'board_list',
         'board_plan_breakdown',
         'board_ref_add',
+        'board_review_image',
         'board_schedule',
         'board_subgoal_update',
+        'board_subgoal_verdict',
         'board_transition',
         'board_update',
         'board_workspaces',
         'next_ready_task',
         'plan_to_board',
       ])
-      expect(names).not.toContain('confirm_permission')
+      expect(modelVisibleNames).not.toContain('confirm_permission')
 
-      for (const uiTool of ['board_list', 'board_get', 'board_card']) {
+      const publish = listed.tools.find(t => t.name === 'plan_to_board')!
+      expect(publish.inputSchema.required).toEqual(['subgoals'])
+      const steps = publish.inputSchema.properties?.subgoals
+      expect(steps).toMatchObject({
+        type: 'array', minItems: 1, items: { type: 'object', required: ['title'] },
+        description: expect.stringContaining('expectedRefs'),
+      })
+      expect(steps).not.toHaveProperty('default')
+      // The compact form uses a subset of the full editor's fields with identical validation.
+      expect(Object.keys(publish.inputSchema.properties!)).toEqual([
+        'subgoals', 'taskId', 'title', 'description', 'nextAction', 'prompt', 'workspaceId', 'workspacePath', 'replace',
+      ])
+      const stepShape = (name: string) => {
+        const spec = listed.tools.find(t => t.name === name)?.inputSchema.properties?.subgoals
+        return JSON.parse(JSON.stringify(spec, (k, v) => k === 'description' ? undefined : v)).items
+      }
+      const compact = stepShape('plan_to_board')
+      expect(Object.keys(compact.properties).sort()).toEqual([
+        'assignee', 'dependencies', 'detail', 'expectedRefs', 'gateMode', 'id', 'required', 'title', 'verifyCmd',
+      ])
+      expect(stepShape('board_plan_breakdown')).toMatchObject(compact)
+
+      const appOnlyNames = listed.tools
+        .filter((t) => {
+          const vis = (t._meta as { ui?: { visibility?: string[] } } | undefined)?.ui?.visibility
+          return Array.isArray(vis) && vis.length === 1 && vis[0] === 'app'
+        })
+        .map((t) => t.name)
+        .sort()
+      expect(appOnlyNames).toEqual([
+        'board_app_accept_round',
+        'board_app_approve_and_dispatch',
+        'board_app_approve_draft',
+        'board_app_confirm_permission',
+        'board_app_human_step',
+        'board_app_save_user_notes',
+      ])
+
+      expect(listed.tools.find(t => t.name === 'board_list')?._meta?.ui).toBeUndefined()
+      for (const uiTool of ['board_get', 'board_card']) {
         const toolDef = listed.tools.find((t) => t.name === uiTool)
         expect((toolDef?._meta as { ui?: { resourceUri?: string } } | undefined)?.ui?.resourceUri).toBe(
           MCP_APP_CARD_URI,
@@ -166,6 +213,21 @@ describe('compiled MCP server (dist/mcp.mjs) & Hook handler (dist/hook.mjs)', ()
         arguments: { taskId, subgoalId: 'sg-2', status: 'done' },
       })
 
+      const blockedTransition = await client.callTool({
+        name: 'board_transition',
+        arguments: { taskId, action: 'phase', phase: 'closed', subPhase: 'done' },
+      })
+      expect(blockedTransition.isError).toBe(true)
+
+      const review = await client.callTool({ name: 'board_card', arguments: { taskId } })
+      const receipt = (review.structuredContent as { task: { planReceipt: string } }).task.planReceipt
+      expect(receipt).toMatch(/^[0-9a-f]{64}$/)
+      const approval = await client.callTool({
+        name: 'board_app_approve_draft',
+        arguments: { taskId, planReceipt: receipt },
+      })
+      expect(approval.isError).not.toBe(true)
+
       await client.callTool({
         name: 'board_transition',
         arguments: { taskId, action: 'phase', phase: 'closed', subPhase: 'done' },
@@ -226,13 +288,15 @@ describe('compiled MCP server (dist/mcp.mjs) & Hook handler (dist/hook.mjs)', ()
         name: 'plan_to_board',
         arguments: {
           title: 'Planned Priority Task',
+          description: 'Logs are incomplete → add a summary → verify the saved output',
+          nextAction: 'Check input logs',
           workspaceId: 'ws-sample',
           priority: 'urgent',
           tags: ['alpha'],
           refs: [{ kind: 'file', target: 'README.md' }],
           subgoals: [
-            { id: 'p-1', title: 'Step A', required: true },
-            { id: 'p-2', title: 'Step B', required: true, dependencies: ['p-1'] },
+            { id: 'p-1', title: 'Step A', required: true, expectedRefs: ['report.txt'] },
+            { id: 'p-2', title: 'Step B', required: true, dependencies: ['p-1'], verifyCmd: 'node --version' },
           ],
         },
       })
@@ -247,12 +311,12 @@ describe('compiled MCP server (dist/mcp.mjs) & Hook handler (dist/hook.mjs)', ()
       })
       expect(JSON.parse((commented.content as Array<{ text: string }>)[0].text).totalComments).toBe(1)
 
-      // Update existing task via plan_to_board and verify board_card summary mode (without taskId)
+      // Older callers can still patch an existing draft without resending or duplicating its steps.
       const replanned = await client.callTool({
         name: 'plan_to_board',
         arguments: {
           taskId: plannedId,
-          description: 'Updated plan description',
+          description: 'Logs remain incomplete → create a new summary → check the saved report',
           priority: 'high',
           refs: [{ kind: 'doc', target: 'docs/plan.md' }],
         },
@@ -260,6 +324,9 @@ describe('compiled MCP server (dist/mcp.mjs) & Hook handler (dist/hook.mjs)', ()
       const replanJson = JSON.parse((replanned.content as Array<{ text: string }>)[0].text)
       expect(replanJson.ok).toBe(true)
       expect(replanJson.task.priority).toBe('high')
+      expect(replanJson.subgoals.map((s: { id: string }) => s.id)).toEqual(
+        planJson.subgoals.map((s: { id: string }) => s.id),
+      )
 
       // Elevated unconfirmed task MUST be skipped by next_ready_task even if priority='urgent'
       await client.callTool({
@@ -279,6 +346,12 @@ describe('compiled MCP server (dist/mcp.mjs) & Hook handler (dist/hook.mjs)', ()
       const summaryTasks = (summaryCardRes.structuredContent as { tasks?: Array<{ id: string }> } | undefined)?.tasks ?? []
       expect(summaryTasks.some((t) => t.id === plannedId)).toBe(true)
 
+      const preApproval = await client.callTool({ name: 'next_ready_task', arguments: { workspaceId: 'ws-sample' } })
+      expect(JSON.parse((preApproval.content as Array<{ text: string }>)[0].text).task).toBeNull()
+      const { approvalDigest, planReceipt } = (cardRes.structuredContent as { task: { approvalDigest: string; planReceipt: string } }).task
+      expect(approvalDigest).toMatch(/^[0-9a-f]{64}$/)
+      const approved = await client.callTool({ name: 'board_app_approve_draft', arguments: { taskId: plannedId, approvalDigest, planReceipt } })
+      expect(approved.isError).not.toBe(true)
       const nextRes = await client.callTool({
         name: 'next_ready_task',
         arguments: { workspaceId: 'ws-sample' },
@@ -551,6 +624,8 @@ describe('compiled MCP server (dist/mcp.mjs) & Hook handler (dist/hook.mjs)', ()
     expect(existsSync(missingDir)).toBe(false)
   })
 
+  // This integration case starts 31 independent hook processes and two MCP servers on Windows.
+  // Budget process startup here without relaxing the separate Stop and wakeup latency checks.
   it('enforces Dual Write Gate in both PreToolUse hook and MCP handler and protects board.db*, taskspace/, and handover.references even when unlocked', async () => {
     const paths = resolveHostPaths({
       dbPath: envVars.AGY_BOARD_DB_PATH,
@@ -718,7 +793,7 @@ describe('compiled MCP server (dist/mcp.mjs) & Hook handler (dist/hook.mjs)', ()
       )
       expect(out).toEqual({ decision: 'allow' })
     }
-  })
+  }, 45_000)
 
   it('extracts CORTEX_STEP_TYPE_PLANNER_RESPONSE on Stop, enforces strict openExec conversationId match, and handles ask_question PreToolUse/PostToolUse including errors', async () => {
     const paths = resolveHostPaths({

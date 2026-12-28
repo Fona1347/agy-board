@@ -22,7 +22,7 @@ import {
   resolveHostTimeZone,
   ruleToVisualSchedule,
   visualScheduleToPatch,
-  zonedEpoch,
+  scheduleProgressForEdit,
   type SchedulePatch,
   type VisualSchedulePreset,
   type VisualScheduleSpec,
@@ -37,7 +37,10 @@ import type {
 } from '../../core/types.ts'
 import { boardApi, type ScheduleMutationPatch } from '../api.ts'
 import { tr, type Locale } from '../i18n.ts'
-import { dateTimeLocalToEpoch, epochToDateTimeLocal } from '../utils.ts'
+import { DateTimePopover, PopoverMenu } from './PopoverMenu.tsx'
+import { computeQuickOnceTimestamp, parseZonedDateInput, quickEveningLabel, zonedDateInput } from '../schedule-time.ts'
+
+export { computeQuickOnceTimestamp, quickEveningLabel }
 
 const CURATED_TIME_ZONES = [
   'Asia/Shanghai',
@@ -75,50 +78,23 @@ export function isMissedSchedule(sched?: ScheduleRule): boolean {
   return Boolean(sched && (sched.missedSlotAt !== undefined || sched.skippedReason === 'missed'))
 }
 
-export function computeQuickOnceTimestamp(
-  kind: '30m' | '1h' | 'tonight' | 'tomorrow9' | 'nextMon9',
-  now = Date.now(),
-  timeZone = resolveHostTimeZone(),
-): number {
-  if (kind === '30m') return now + 30 * 60_000
-  if (kind === '1h') return now + 60 * 60_000
-  const p = partsInZone(timeZone, now)
-  if (kind === 'tonight') {
-    if (p.hour < 19 || (p.hour === 19 && p.minute < 30)) {
-      const tonight = zonedEpoch(timeZone, p.year, p.month, p.day, 20, 0)
-      if (tonight !== undefined && tonight > now) return tonight
-    }
-    return now + 2 * 60 * 60_000
-  }
-  if (kind === 'tomorrow9') {
-    const tmrw = new Date(Date.UTC(p.year, p.month - 1, p.day + 1))
-    return (
-      zonedEpoch(timeZone, tmrw.getUTCFullYear(), tmrw.getUTCMonth() + 1, tmrw.getUTCDate(), 9, 0) ??
-      now + 24 * 60 * 60_000
-    )
-  }
-  // nextMon9
-  const dow = new Date(Date.UTC(p.year, p.month - 1, p.day)).getUTCDay() // 0=Sun, 1=Mon
-  const daysToMon = dow === 0 ? 1 : 8 - dow
-  const mon = new Date(Date.UTC(p.year, p.month - 1, p.day + daysToMon))
-  return (
-    zonedEpoch(timeZone, mon.getUTCFullYear(), mon.getUTCMonth() + 1, mon.getUTCDate(), 9, 0) ??
-    now + daysToMon * 24 * 60 * 60_000
-  )
+function isHumanTurn(task?: TaskRecord): boolean {
+  return task?.taskKind === 'human' || task?.subPhase === 'human_turn'
 }
 
-function formatTimeShort(ts: number, locale: Locale, now = Date.now()): string {
-  const d = new Date(ts)
-  const pad = (n: number) => String(n).padStart(2, '0')
-  const hhmm = `${pad(d.getHours())}:${pad(d.getMinutes())}`
-  const today = new Date(now)
-  const tmrw = new Date(now)
-  tmrw.setDate(tmrw.getDate() + 1)
-  const sameDay = (a: Date, b: Date) =>
-    a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate()
-  if (sameDay(d, today)) return `${locale === 'zh' ? '今天' : 'Today'} ${hhmm}`
-  if (sameDay(d, tmrw)) return `${locale === 'zh' ? (d.getHours() < 12 ? '明早' : '明天') : 'Tmrw'} ${hhmm}`
-  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hhmm}`
+function summaryWithZone(rule: ScheduleRule, locale: Locale, now = Date.now()): string {
+  const summary = formatScheduleSummary(rule, locale, now)
+  return rule.timeZone && rule.timeZone !== resolveHostTimeZone() ? summary + ' · ' + rule.timeZone : summary
+}
+
+function formatTimeShort(ts: number, locale: Locale, now = Date.now(), zone = resolveHostTimeZone()): string {
+  const d = partsInZone(zone, ts)
+  const today = partsInZone(zone, now)
+  const days = (Date.UTC(d.year, d.month - 1, d.day) - Date.UTC(today.year, today.month - 1, today.day)) / 86_400_000
+  const hhmm = formatClockHHMM(d.hour, d.minute)
+  if (days === 0) return (locale === 'zh' ? '今天 ' : 'Today ') + hhmm
+  if (days === 1) return (locale === 'zh' ? (d.hour < 12 ? '明早 ' : '明天 ') : 'Tmrw ') + hhmm
+  return String(d.month).padStart(2, '0') + '-' + String(d.day).padStart(2, '0') + ' ' + hhmm
 }
 
 function formatClockHHMM(hour: number, minute: number): string {
@@ -140,6 +116,7 @@ export interface ScheduleComposerProps {
   initialSpec?: VisualScheduleSpec
   defaultTimeZone?: string
   task?: TaskRecord
+  remindOnly?: boolean
   workspacePath?: string
   sessionDefaultPermission?: TaskPermission
   compact?: boolean
@@ -151,12 +128,19 @@ export interface ScheduleComposerProps {
   onCancel?: () => void
 }
 
-export function ScheduleComposer({
+export function ScheduleComposer(props: ScheduleComposerProps) {
+  // Snapshot refreshes replace objects even when the original schedule is unchanged.
+  const key = JSON.stringify([props.task?.id, props.initialRule, props.initialSpec, props.defaultTimeZone])
+  return <ScheduleEditor key={key} {...props} />
+}
+
+function ScheduleEditor({
   locale,
   initialRule,
   initialSpec,
   defaultTimeZone,
   task,
+  remindOnly = false,
   workspacePath,
   sessionDefaultPermission = 'read-only',
   compact = false,
@@ -167,7 +151,7 @@ export function ScheduleComposer({
   onSave,
   onCancel,
 }: ScheduleComposerProps) {
-  const [spec, setSpec] = useState<VisualScheduleSpec>(() => {
+  const [draft, setSpec] = useState<VisualScheduleSpec>(() => {
     const base = initialSpec ?? ruleToVisualSchedule(initialRule, defaultTimeZone)
     if (base.preset === 'once' && !base.at) {
       return { ...base, at: computeQuickOnceTimestamp('tomorrow9', Date.now(), base.timeZone) }
@@ -175,19 +159,30 @@ export function ScheduleComposer({
     return base
   })
   const [showMore, setShowMore] = useState(false)
+  const [choosingOnce, setChoosingOnce] = useState(false)
 
-  useEffect(() => {
-    if (initialSpec) setSpec(initialSpec)
-    else if (initialRule) setSpec(ruleToVisualSchedule(initialRule, defaultTimeZone))
-  }, [initialRule, initialSpec, defaultTimeZone])
-
+  // Keep the chosen time and any explicit action when the creation dialog changes modes.
+  const human = remindOnly || isHumanTurn(task)
+  const spec = useMemo<VisualScheduleSpec>(
+    () => human ? { ...draft, action: 'remind' } : draft, [draft, human],
+  )
   const effectiveWorkspacePath = workspacePath ?? task?.workspacePath
   const missingWorkspaceForDispatch = spec.action === 'dispatch' && !effectiveWorkspacePath
   const needsPerm = Boolean(
     task && spec.action === 'dispatch' && requiresPermissionConfirmation(task, sessionDefaultPermission),
   )
 
-  const patch = useMemo(() => visualScheduleToPatch(spec), [spec])
+  const zone = spec.timeZone || resolveHostTimeZone()
+  const patch = useMemo(() => {
+    const next = visualScheduleToPatch(spec)
+    // A visual round trip maps Sunday 0 to 7 and may expand ranges. Keep the
+    // original expression so the host can retain the link to the appointment.
+    if (initialRule?.appointmentCron && next.mode === 'cron' && next.action === 'remind' &&
+        next.cron === visualScheduleToPatch(ruleToVisualSchedule(initialRule, defaultTimeZone)).cron) {
+      next.cron = initialRule.cron
+    }
+    return next
+  }, [spec, initialRule, defaultTimeZone])
 
   const validationError = useMemo(() => {
     if (missingWorkspaceForDispatch) {
@@ -228,6 +223,8 @@ export function ScheduleComposer({
       enabled: true,
       mode: patch.mode,
       cron: patch.cron,
+      appointmentCron: patch.mode === 'cron' && patch.action === 'remind' && initialRule?.cron === patch.cron
+        ? initialRule?.appointmentCron : undefined,
       at: patch.at,
       intervalDays: patch.intervalDays,
       atHour: patch.atHour,
@@ -238,20 +235,15 @@ export function ScheduleComposer({
       misfirePolicy: patch.misfirePolicy,
       overlapPolicy: patch.overlapPolicy,
       maxRuns: patch.maxRuns ?? undefined,
-      runCount: 0,
+      runCount: scheduleProgressForEdit(initialRule, patch).runCount,
     }),
-    [patch],
+    [patch, initialRule],
   )
 
-  const summaryLine = useMemo(() => formatScheduleSummary(previewRule, locale), [previewRule, locale])
-  const previewTimestamps = useMemo(() => computeNextRunPreviews(spec, 3), [spec])
+  const summaryLine = useMemo(() => summaryWithZone(previewRule, locale), [previewRule, locale])
+  const previewTimestamps = useMemo(() => computeNextRunPreviews(previewRule, 3), [previewRule])
 
-  const nowParts = useMemo(() => partsInZone(spec.timeZone || resolveHostTimeZone(), Date.now()), [spec.timeZone])
-  const tonightLabel = useMemo(() => {
-    const before1930 = nowParts.hour < 19 || (nowParts.hour === 19 && nowParts.minute < 30)
-    if (locale === 'zh') return before1930 ? '今晚 20:00' : '+2小时'
-    return before1930 ? 'Tonight 20:00' : '+2h'
-  }, [nowParts, locale])
+  const tonightLabel = quickEveningLabel(locale, Date.now(), zone)
 
   const updateSpec = (partial: Partial<VisualScheduleSpec>) => {
     setSpec((prev) => ({ ...prev, ...partial }))
@@ -320,6 +312,9 @@ export function ScheduleComposer({
           <button
             type="button"
             className={`btn btn-xs btn-pill${spec.action === 'dispatch' ? ' is-active' : ''}`}
+            disabled={human}
+            aria-pressed={spec.action === 'dispatch'}
+            title={human ? (locale === 'zh' ? '当前由你处理，定时只会提醒你' : 'Your turn. Schedules send reminders only.') : undefined}
             onClick={() => updateSpec({ action: 'dispatch' })}
           >
             <Zap size={11} />
@@ -328,6 +323,7 @@ export function ScheduleComposer({
           <button
             type="button"
             className={`btn btn-xs btn-pill${spec.action === 'remind' ? ' is-active' : ''}`}
+            aria-pressed={spec.action === 'remind'}
             onClick={() => updateSpec({ action: 'remind' })}
           >
             <Bell size={11} />
@@ -386,15 +382,15 @@ export function ScheduleComposer({
             >
               {locale === 'zh' ? '下周一 09:00' : 'Next Mon 09:00'}
             </button>
-            <input
-              type="datetime-local"
-              className="input-field sched-dt-input"
-              aria-label={locale === 'zh' ? '单次触发时间' : 'One-shot datetime'}
-              value={epochToDateTimeLocal(spec.at)}
-              onChange={(e) => {
-                const ts = dateTimeLocalToEpoch(e.target.value)
-                updateSpec({ at: ts })
-              }}
+            <DateTimePopover
+              locale={locale}
+              ariaLabel={locale === 'zh' ? '单次触发时间' : 'One-shot datetime'}
+              timeZone={zone}
+              futureOnly
+              disabled={busy}
+              onOpenChange={setChoosingOnce}
+              value={zonedDateInput(zone, spec.at)}
+              onChange={raw => updateSpec({ at: parseZonedDateInput(zone, raw) })}
             />
           </div>
         </div>
@@ -625,49 +621,49 @@ export function ScheduleComposer({
           <div className="sched-advanced-grid">
             <label className="form-label">
               <span>{tr(locale, 'timeZoneLabel')}</span>
-              <select
-                className="select-field"
-                aria-label={tr(locale, 'timeZoneLabel')}
+              <PopoverMenu
+                compact
+                ariaLabel={tr(locale, 'timeZoneLabel')}
                 value={spec.timeZone}
-                onChange={(e) => updateSpec({ timeZone: e.target.value })}
-              >
-                <option value="">
-                  {locale === 'zh' ? `跟随系统 (${resolveHostTimeZone()})` : `System (${resolveHostTimeZone()})`}
-                </option>
-                {timeZones.map((tz) => (
-                  <option key={tz} value={tz}>
-                    {tz}
-                  </option>
-                ))}
-              </select>
+                options={[
+                  {
+                    value: '',
+                    label: locale === 'zh' ? `跟随系统 (${resolveHostTimeZone()})` : `System (${resolveHostTimeZone()})`,
+                  },
+                  ...timeZones.map((tz) => ({ value: tz, label: tz })),
+                ]}
+                onChange={(val) => updateSpec({ timeZone: val })}
+              />
             </label>
 
             <label className="form-label">
               <span>{locale === 'zh' ? '休眠错过策略' : 'Misfire policy'}</span>
-              <select
-                className="select-field"
-                aria-label={locale === 'zh' ? '休眠错过策略' : 'Misfire policy'}
+              <PopoverMenu
+                compact
+                ariaLabel={locale === 'zh' ? '休眠错过策略' : 'Misfire policy'}
                 value={spec.misfirePolicy}
-                onChange={(e) => updateSpec({ misfirePolicy: e.target.value as ScheduleMisfirePolicy })}
-              >
-                <option value="prompt">{locale === 'zh' ? '唤醒提示补跑' : 'Prompt on wake'}</option>
-                <option value="catch_up_once">{locale === 'zh' ? '唤醒自动补跑1次' : 'Auto catch up once'}</option>
-                <option value="skip">{locale === 'zh' ? '跳过' : 'Skip'}</option>
-              </select>
+                options={[
+                  { value: 'prompt', label: locale === 'zh' ? '唤醒提示补跑' : 'Prompt on wake' },
+                  { value: 'catch_up_once', label: locale === 'zh' ? '唤醒自动补跑1次' : 'Auto catch up once' },
+                  { value: 'skip', label: locale === 'zh' ? '跳过' : 'Skip' },
+                ]}
+                onChange={(val) => updateSpec({ misfirePolicy: val as ScheduleMisfirePolicy })}
+              />
             </label>
 
             {spec.action === 'dispatch' && (
               <label className="form-label">
                 <span>{locale === 'zh' ? '未验收防叠跑' : 'Overlap policy'}</span>
-                <select
-                  className="select-field"
-                  aria-label={locale === 'zh' ? '未验收防叠跑' : 'Overlap policy'}
+                <PopoverMenu
+                  compact
+                  ariaLabel={locale === 'zh' ? '未验收防叠跑' : 'Overlap policy'}
                   value={spec.overlapPolicy}
-                  onChange={(e) => updateSpec({ overlapPolicy: e.target.value as ScheduleOverlapPolicy })}
-                >
-                  <option value="wait_review">{locale === 'zh' ? '等待本轮验收' : 'Wait for review'}</option>
-                  <option value="allow_replace">{locale === 'zh' ? '允许直接覆盖' : 'Allow overwrite'}</option>
-                </select>
+                  options={[
+                    { value: 'wait_review', label: locale === 'zh' ? '等待本轮验收' : 'Wait for review' },
+                    { value: 'allow_replace', label: locale === 'zh' ? '允许直接覆盖' : 'Allow overwrite' },
+                  ]}
+                  onChange={(val) => updateSpec({ overlapPolicy: val as ScheduleOverlapPolicy })}
+                />
               </label>
             )}
 
@@ -693,8 +689,9 @@ export function ScheduleComposer({
       </div>
 
       {/* 6. Inline Pre-Flight Guardrails */}
-      {missingWorkspaceForDispatch && (
-        <div className="sched-guardrail" data-testid="schedule-workspace-guardrail">
+      {validationError && (
+        <div className="sched-guardrail" role="alert"
+          data-testid={missingWorkspaceForDispatch ? 'schedule-workspace-guardrail' : 'schedule-validation-guardrail'}>
           <span className="row-wrap">
             <AlertTriangle size={13} />
             <span>{validationError}</span>
@@ -736,7 +733,7 @@ export function ScheduleComposer({
                 <button
                   type="button"
                   className="btn btn-xs btn-primary"
-                  disabled={busy || !isValid}
+                  disabled={busy || !isValid || choosingOnce}
                   onClick={() => void onSave(patch)}
                 >
                   {tr(locale, 'save')}
@@ -759,7 +756,7 @@ export function ScheduleComposer({
             </span>
             {previewTimestamps.map((ts, idx) => (
               <span key={`${ts}-${idx}`} className="sched-preview-chip">
-                {formatTimeShort(ts, locale)}
+                {formatTimeShort(ts, locale, Date.now(), zone)}
               </span>
             ))}
           </div>
@@ -788,13 +785,39 @@ export function TaskScheduleBar({
   busy = false,
   onRunAction,
 }: TaskScheduleBarProps) {
-  const [editing, setEditing] = useState(false)
   const sched = task.schedule
+  const editKey = JSON.stringify([task.scheduleReceipt ?? sched, task.taskKind, task.workspaceId, isHumanTurn(task)])
+  const [editingAt, setEditingAt] = useState<{ taskId: string; key: string }>()
+  const openHere = editingAt?.taskId === task.id
+  const editing = openHere && editingAt.key === editKey
+  const toggleEditor = () => setEditingAt(editing ? undefined : { taskId: task.id, key: editKey })
+  const editor = editing ? (
+    <ScheduleComposer
+      locale={locale}
+      embedded
+      initialRule={sched}
+      defaultTimeZone={defaultTimeZone}
+      task={task}
+      sessionDefaultPermission={sessionDefaultPermission}
+      busy={busy}
+      onConfirmPermission={() => onRunAction(() => boardApi.confirmPermission(task), 'Permission confirmed')}
+      onSave={async (patch: ScheduleMutationPatch) => {
+        await onRunAction(
+          () => boardApi.setSchedule(task.id, patch, task.scheduleReceipt),
+          locale === 'zh' ? '定时计划已保存' : 'Schedule saved',
+        )
+        setEditingAt(undefined)
+      }}
+      onCancel={() => setEditingAt(undefined)}
+    />
+  ) : openHere ? (
+    <div className="sched-guardrail" role="alert">{tr(locale, 'scheduleChanged')}</div>
+  ) : null
   const missed = isMissedSchedule(sched)
 
   const handleQuickSchedule = (kind: '1h' | 'tomorrow9' | 'weekdays') => {
     const zone = defaultTimeZone || resolveHostTimeZone()
-    const action = task.workspacePath ? 'dispatch' : 'remind'
+    const action = task.workspacePath && !isHumanTurn(task) ? 'dispatch' : 'remind'
     if (kind === 'weekdays') {
       void onRunAction(
         () =>
@@ -839,7 +862,7 @@ export function TaskScheduleBar({
             type="button"
             className="btn btn-xs"
             disabled={busy}
-            onClick={() => setEditing((v) => !v)}
+            onClick={toggleEditor}
           >
             <Clock size={12} />
             <span>{tr(locale, 'addSchedule')}</span>
@@ -856,32 +879,20 @@ export function TaskScheduleBar({
             </button>
           </div>
         </div>
-        {editing && (
-          <ScheduleComposer
-            locale={locale}
-            embedded
-            defaultTimeZone={defaultTimeZone}
-            task={task}
-            sessionDefaultPermission={sessionDefaultPermission}
-            busy={busy}
-            onConfirmPermission={() => onRunAction(() => boardApi.confirmPermission(task.id), 'Permission confirmed')}
-            onSave={async (patch: ScheduleMutationPatch) => {
-              await onRunAction(
-                () => boardApi.setSchedule(task.id, patch),
-                locale === 'zh' ? '定时计划已保存' : 'Schedule saved',
-              )
-              setEditing(false)
-            }}
-            onCancel={() => setEditing(false)}
-          />
-        )}
+        {editor}
       </div>
     )
   }
 
-  const summary = sched ? formatScheduleSummary(sched, locale, now) : ''
+  const held = sched?.deferredDispatch ?? sched?.deferredReminder
+  const personal = !!sched?.deferredReminder
+  const clearLabel = !held ? tr(locale, 'clearTimer') : tr(locale, personal ? 'clearPersonalTimer' : 'clearRelayTimer')
+  const heldLabel = personal
+    ? tr(locale, held?.enabled ? 'heldReminder' : 'inactiveReminder')
+    : tr(locale, held?.enabled ? 'heldDispatch' : 'inactiveDispatch')
+  const summary = sched ? summaryWithZone(sched, locale, now) : ''
   const nextLabel = sched?.nextRunAt
-    ? formatTimeShort(sched.nextRunAt, locale, now)
+    ? formatTimeShort(sched.nextRunAt, locale, now, sched.timeZone)
     : sched?.mode === 'after_completion' && sched.enabled && (task.phase === 'needs_you' || task.phase === 'active')
       ? locale === 'zh'
         ? '本轮验收后开始倒计时'
@@ -913,7 +924,7 @@ export function TaskScheduleBar({
                 disabled={busy}
                 onClick={() =>
                   void onRunAction(
-                    () => boardApi.runScheduleNow(task.id),
+                    () => boardApi.runScheduleNow(task.id, task.scheduleReceipt),
                     locale === 'zh' ? '已立即试跑一轮' : 'Triggered immediate run',
                   )
                 }
@@ -928,7 +939,7 @@ export function TaskScheduleBar({
                 disabled={busy}
                 onClick={() =>
                   void onRunAction(
-                    () => boardApi.setSchedule(task.id, { enabled: !sched.enabled }),
+                    () => boardApi.setSchedule(task.id, { enabled: !sched.enabled }, task.scheduleReceipt),
                     sched.enabled
                       ? locale === 'zh'
                         ? '已暂停定时'
@@ -950,7 +961,7 @@ export function TaskScheduleBar({
                   disabled={busy}
                   onClick={() =>
                     void onRunAction(
-                      () => boardApi.skipScheduleCycle(task.id),
+                      () => boardApi.skipScheduleCycle(task.id, task.scheduleReceipt),
                       locale === 'zh' ? '已跳过本轮' : 'Cycle skipped',
                     )
                   }
@@ -964,7 +975,7 @@ export function TaskScheduleBar({
                 type="button"
                 className={`btn btn-xs btn-ghost${editing ? ' is-active' : ''}`}
                 disabled={busy}
-                onClick={() => setEditing((v) => !v)}
+                onClick={toggleEditor}
               >
                 <span>{locale === 'zh' ? '编辑' : 'Edit'}</span>
                 {editing ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
@@ -974,11 +985,11 @@ export function TaskScheduleBar({
                 type="button"
                 className="btn btn-xs btn-ghost"
                 disabled={busy}
-                title={tr(locale, 'clear')}
-                aria-label={locale === 'zh' ? '清除定时' : 'Clear schedule'}
+                title={clearLabel}
+                aria-label={clearLabel}
                 onClick={() =>
                   void onRunAction(
-                    () => boardApi.setSchedule(task.id, { clear: true }),
+                    () => boardApi.setSchedule(task.id, { clear: true }, task.scheduleReceipt),
                     locale === 'zh' ? '已清除定时' : 'Schedule cleared',
                   )
                 }
@@ -1006,8 +1017,8 @@ export function TaskScheduleBar({
               <span className="row-wrap">
                 <span className="badge badge-warn">
                   {locale === 'zh'
-                    ? `错过 ${formatTimeShort(sched.missedSlotAt ?? sched.skippedAt ?? now, locale, now)}`
-                    : `Missed ${formatTimeShort(sched.missedSlotAt ?? sched.skippedAt ?? now, locale, now)}`}
+                    ? `错过 ${formatTimeShort(sched.missedSlotAt ?? sched.skippedAt ?? now, locale, now, sched.timeZone)}`
+                    : `Missed ${formatTimeShort(sched.missedSlotAt ?? sched.skippedAt ?? now, locale, now, sched.timeZone)}`}
                 </span>
                 <button
                   type="button"
@@ -1015,7 +1026,7 @@ export function TaskScheduleBar({
                   disabled={busy}
                   onClick={() =>
                     void onRunAction(
-                      () => boardApi.catchUpSchedule(task.id, 'run'),
+                      () => boardApi.catchUpSchedule(task.id, 'run', task.scheduleReceipt),
                       locale === 'zh' ? '已立即补跑' : 'Caught up schedule',
                     )
                   }
@@ -1029,7 +1040,7 @@ export function TaskScheduleBar({
                   disabled={busy}
                   onClick={() =>
                     void onRunAction(
-                      () => boardApi.catchUpSchedule(task.id, 'skip'),
+                      () => boardApi.catchUpSchedule(task.id, 'skip', task.scheduleReceipt),
                       locale === 'zh' ? '已跳过本次补跑' : 'Dismissed missed slot',
                     )
                   }
@@ -1042,7 +1053,40 @@ export function TaskScheduleBar({
         </>
       )}
 
-      {task.reminderAt !== undefined && (
+      {held && (
+        <div className="sched-bar-head" data-testid={personal ? 'held-reminder' : 'held-dispatch'}>
+          <div className="sched-bar-summary">
+            <span>
+              {heldLabel}{' · '}{summaryWithZone(held, locale, now)}
+              {held.maxRuns ? ' · ' + held.runCount + '/' + held.maxRuns : ''}
+            </span>
+          </div>
+          <button type="button" className="btn btn-xs btn-ghost" disabled={busy}
+            onClick={() => void onRunAction(
+              () => boardApi.setSchedule(task.id, personal ? { discardDeferredReminder: true } : { discardDeferredDispatch: true },
+                task.scheduleReceipt),
+              tr(locale, personal ? 'removedRepeat' : 'removedDispatch'),
+            )}>
+            {tr(locale, personal ? 'removeRepeatOnly' : 'removeDispatchOnly')}
+          </button>
+        </div>
+      )}
+
+      {sched?.snoozedReminderAt !== undefined && (
+        <div className="sched-bar-head" data-testid="deferred-reminder">
+          <span className="sched-bar-meta">
+            <Bell size={12} />
+            <span>{locale === 'zh' ? '延后至 ' : 'Snoozed until '}{formatTimeShort(sched.snoozedReminderAt, locale, now, sched.timeZone)}</span>
+          </span>
+          <button type="button" className="btn btn-xs btn-ghost" disabled={busy}
+            onClick={() => void onRunAction(() => boardApi.respondToReminder(task, 'cancel-snooze'),
+              locale === 'zh' ? '已取消本次延后提醒' : 'Snoozed alert cancelled')}>
+            {locale === 'zh' ? '取消本次提醒' : 'Cancel snoozed alert'}
+          </button>
+        </div>
+      )}
+
+      {!task.reminderFromSchedule && task.reminderAt !== undefined && (
         <div className="sched-bar-head" style={sched ? { borderTop: '1px solid var(--agy-border)', paddingTop: 6 } : undefined}>
           <span className="sched-bar-meta">
             <Bell size={12} />
@@ -1057,7 +1101,7 @@ export function TaskScheduleBar({
                 type="button"
                 className="btn btn-xs"
                 disabled={busy}
-                onClick={() => setEditing((v) => !v)}
+                onClick={toggleEditor}
               >
                 <Clock size={12} />
                 <span>{tr(locale, 'addSchedule')}</span>
@@ -1069,7 +1113,7 @@ export function TaskScheduleBar({
               disabled={busy}
               onClick={() =>
                 void onRunAction(
-                  () => boardApi.setReminder(task.id, null),
+                  () => boardApi.setReminder(task.id, null, task.reminderAt),
                   locale === 'zh' ? '已清除提醒' : 'Reminder cleared',
                 )
               }
@@ -1080,26 +1124,7 @@ export function TaskScheduleBar({
         </div>
       )}
 
-      {editing && (
-        <ScheduleComposer
-          locale={locale}
-          embedded
-          initialRule={sched}
-          defaultTimeZone={defaultTimeZone}
-          task={task}
-          sessionDefaultPermission={sessionDefaultPermission}
-          busy={busy}
-          onConfirmPermission={() => onRunAction(() => boardApi.confirmPermission(task.id), 'Permission confirmed')}
-          onSave={async (patch: ScheduleMutationPatch) => {
-            await onRunAction(
-              () => boardApi.setSchedule(task.id, patch),
-              locale === 'zh' ? '定时计划已保存' : 'Schedule saved',
-            )
-            setEditing(false)
-          }}
-          onCancel={() => setEditing(false)}
-        />
-      )}
+      {editor}
     </div>
   )
 }
@@ -1162,7 +1187,8 @@ export function ScheduleMicroBadge({
       const d = new Date(target)
       return (
         <span className="sched-micro-badge is-active" data-testid="schedule-micro-badge">
-          ⏰ {formatClockHHMM(d.getHours(), d.getMinutes())}
+          <Clock size={10} style={{ display: 'inline', verticalAlign: '-1px', marginRight: 2 }} aria-hidden="true" />
+          {formatClockHHMM(d.getHours(), d.getMinutes())}
         </span>
       )
     }
@@ -1172,7 +1198,8 @@ export function ScheduleMicroBadge({
     const d = new Date(task.reminderAt)
     return (
       <span className="sched-micro-badge" data-testid="schedule-micro-badge">
-        ⏰ {formatClockHHMM(d.getHours(), d.getMinutes())}
+        <Clock size={10} style={{ display: 'inline', verticalAlign: '-1px', marginRight: 2 }} aria-hidden="true" />
+        {formatClockHHMM(d.getHours(), d.getMinutes())}
       </span>
     )
   }
@@ -1225,19 +1252,21 @@ export function ScheduleAlertBanner({
                 >
                   {t.title.slice(0, 24)}
                 </button>
-                <button
-                  type="button"
-                  className="btn btn-xs btn-primary"
-                  onClick={() => onStartSession(t)}
-                >
-                  {tr(locale, 'startSession')}
-                </button>
+                {t.taskKind !== 'human' && !t.runScope && ['ready', 'reminder_due'].includes(t.subPhase) && (
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-primary"
+                    onClick={() => onStartSession(t)}
+                  >
+                    {tr(locale, 'startSession')}
+                  </button>
+                )}
                 <button
                   type="button"
                   className="btn btn-xs btn-ghost"
                   onClick={() => onSnoozeReminder(t)}
                 >
-                  {tr(locale, 'snooze1h')}
+                  {tr(locale, 'snooze4h')}
                 </button>
                 <button
                   type="button"

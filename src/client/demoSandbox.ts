@@ -1,9 +1,14 @@
 import {
-  nextAfterCompletionAtMs,
+  scheduleAfterAcceptance,
   nextRunAtMs,
   resolveHostTimeZone,
 } from '../core/schedule.ts'
-import { computeSubgoalRollup } from '../core/subgoals.ts'
+import { cleanupSelection } from '../core/conversation-cleanup.ts'
+import { mergeCardOrder, type CardOrderOptions } from '../core/card-order.ts'
+import { compileResearchTask } from '../core/research-plan.ts'
+import { builtinTemplates, historyTemplate, templateCatalog, type TemplateEntry } from '../core/research-templates.ts'
+import { DEFAULT_NOTIFICATIONS, patchNotifications } from '../core/notifications.ts'
+import { computeSubgoalRollup, parseSubgoalLines } from '../core/subgoals.ts'
 import {
   reconcilePhaseStatus,
   type BatchTaskAction,
@@ -38,6 +43,7 @@ import type {
   WorktreeDiffResponse,
 } from './api.ts'
 import type { Locale } from './i18n.ts'
+import { endOfLocalDay, startOfLocalDay } from './viewFilters.ts'
 
 export interface DemoSandboxOptions {
   now?: number
@@ -90,13 +96,14 @@ function buildInitialData(now: number, locale: Locale): {
 } {
   const zh = locale === 'zh'
   const timeZone = resolveHostTimeZone()
+  const completedToday = Math.max(startOfLocalDay(now), now - 45 * 60_000)
 
   const workspaces: WorkspaceRecord[] = [
     {
       id: 'demo-ws-board',
-      name: 'Agy Board',
-      rootPath: 'E:\\demo\\agy-board',
-      folderPaths: ['E:\\demo\\agy-board'],
+      name: 'agy-board',
+      rootPath: 'demo/agy-board',
+      folderPaths: ['demo/agy-board'],
       antigravityProjectId: 'demo-ws-board',
       source: 'antigravity',
       pinned: true,
@@ -105,19 +112,29 @@ function buildInitialData(now: number, locale: Locale): {
     },
     {
       id: 'demo-ws-research',
-      name: 'Research Lab',
-      rootPath: 'E:\\demo\\research-lab',
-      folderPaths: ['E:\\demo\\research-lab', 'E:\\demo\\research-lab\\papers'],
+      name: 'ferro-lab',
+      rootPath: 'demo/ferro-lab',
+      folderPaths: ['demo/ferro-lab', 'demo/ferro-lab/papers'],
       antigravityProjectId: 'demo-ws-research',
       source: 'antigravity',
-      lastUsedAt: now - 35 * 60_000,
+      lastUsedAt: now - 25 * 60_000,
       createdAt: now - 10 * 86_400_000,
     },
     {
+      id: 'demo-ws-codespace',
+      name: 'phase-field-sim',
+      rootPath: 'demo/phase-field-sim',
+      folderPaths: ['demo/phase-field-sim'],
+      antigravityProjectId: 'demo-ws-codespace',
+      source: 'antigravity',
+      lastUsedAt: now - 18 * 60_000,
+      createdAt: now - 9 * 86_400_000,
+    },
+    {
       id: 'demo-ws-infra',
-      name: 'Cloud Gateway',
-      rootPath: 'E:\\demo\\cloud-gateway',
-      folderPaths: ['E:\\demo\\cloud-gateway'],
+      name: 'AtomisticSkills',
+      rootPath: 'demo/AtomisticSkills',
+      folderPaths: ['demo/AtomisticSkills'],
       antigravityProjectId: 'demo-ws-infra',
       source: 'custom',
       lastUsedAt: now - 2 * 3600_000,
@@ -131,7 +148,7 @@ function buildInitialData(now: number, locale: Locale): {
       title: zh ? 'PR #42 卡片视觉收口与单元测试' : 'PR #42 card polish & unit tests',
       preview: zh ? '已完成所有必达子目标，请确认验收。' : 'All required subgoals completed and ready for review.',
       projectId: 'demo-ws-board',
-      workspacePaths: ['E:\\demo\\agy-board'],
+      workspacePaths: ['demo/agy-board'],
       status: 'IDLE',
       isIdle: true,
       stepCount: 14,
@@ -142,7 +159,7 @@ function buildInitialData(now: number, locale: Locale): {
       title: zh ? '重构调度队列并发控制' : 'Refactor scheduler concurrency pool',
       preview: zh ? '正在执行调度器边界用例测试...' : 'Running scheduler edge-case tests...',
       projectId: 'demo-ws-board',
-      workspacePaths: ['E:\\demo\\agy-board'],
+      workspacePaths: ['demo/agy-board'],
       status: 'RUNNING',
       isIdle: false,
       stepCount: 9,
@@ -153,7 +170,7 @@ function buildInitialData(now: number, locale: Locale): {
       title: zh ? '确认指数退避重试策略' : 'Clarify exponential backoff retry policy',
       preview: zh ? '请确认最大重试次数取 3 次还是 5 次。' : 'Please confirm max retries: 3 or 5 attempts.',
       projectId: 'demo-ws-infra',
-      workspacePaths: ['E:\\demo\\cloud-gateway'],
+      workspacePaths: ['demo/cloud-gateway'],
       status: 'IDLE',
       isIdle: true,
       stepCount: 6,
@@ -164,7 +181,7 @@ function buildInitialData(now: number, locale: Locale): {
       title: zh ? '执行生产索引迁移预演' : 'Run production index migration dry-run',
       preview: zh ? '需要高权限终端执行迁移脚本校验。' : 'Elevated permission required to run migration verification.',
       projectId: 'demo-ws-infra',
-      workspacePaths: ['E:\\demo\\cloud-gateway'],
+      workspacePaths: ['demo/cloud-gateway'],
       status: 'IDLE',
       isIdle: true,
       stepCount: 3,
@@ -181,6 +198,7 @@ function buildInitialData(now: number, locale: Locale): {
       required?: boolean
       kind?: SubgoalKind
     }>,
+    asOf = now,
   ): SubgoalRecord[] =>
     items.map((item, idx) => ({
       id: item.id,
@@ -193,8 +211,8 @@ function buildInitialData(now: number, locale: Locale): {
       sortOrder: idx,
       dependencies: [],
       addedBy: 'user',
-      createdAt: now - (items.length - idx) * 600_000,
-      ...(item.status === 'done' ? { closedAt: now - (items.length - idx) * 300_000 } : {}),
+      createdAt: asOf - (items.length - idx) * 600_000,
+      ...(item.status === 'done' ? { closedAt: asOf - (items.length - idx) * 300_000 } : {}),
     }))
 
   const sgReminder: SubgoalRecord[] = []
@@ -276,7 +294,96 @@ function buildInitialData(now: number, locale: Locale): {
       status: 'done',
       kind: 'acceptance',
     },
-  ])
+  ], completedToday)
+
+  const sgBtoRelay: SubgoalRecord[] = [
+    {
+      id: 'demo-sg-bto-1',
+      taskId: 'demo-bto-relay',
+      title: zh ? 'AI 拟合 pH=13.2 水热反应吉布斯自由能边界' : 'AI fits Gibbs free-energy phase boundary at pH 13.2',
+      detail: '',
+      status: 'done',
+      required: true,
+      kind: 'implementation',
+      assignee: 'agent',
+      sandboxDir: 'runs/bto-gibbs-01',
+      sortOrder: 0,
+      dependencies: [],
+      addedBy: 'agent',
+      createdAt: now - 8 * 3600_000,
+      closedAt: now - 40 * 60_000,
+    },
+    {
+      id: 'demo-sg-bto-2',
+      taskId: 'demo-bto-relay',
+      title: zh ? '人工配制 180℃ 反应釜前驱体并入烘箱（第2棒）' : 'Prepare 180C autoclave precursor batch (Human Baton 2)',
+      detail: '',
+      status: 'open',
+      required: true,
+      kind: 'review',
+      assignee: 'human',
+      reminderTime: '14:00',
+      remindCycle: 'once',
+      timeSlot: '14:00–15:30',
+      stepNote: zh ? '化学楼 302 反应釜 #4，称量后拍照留档即可勾完成。' : 'Chem Lab 302 Vessel #4; snap photo after sealing.',
+      sortOrder: 1,
+      dependencies: [],
+      addedBy: 'user',
+      createdAt: now - 8 * 3600_000,
+    },
+    {
+      id: 'demo-sg-bto-3',
+      taskId: 'demo-bto-relay',
+      title: zh ? 'AI 自动分析实测 XRD 晶相并校准相图误差线' : 'AI aligns measured XRD reflections with phase boundary',
+      detail: '',
+      status: 'open',
+      required: true,
+      kind: 'acceptance',
+      assignee: 'agent',
+      handoffTrigger: 'auto',
+      sandboxDir: 'runs/bto-xrd-03',
+      stepPrompt: 'Load raw XRD CSV under data/xrd/ and plot Rietveld comparison figure.',
+      sortOrder: 2,
+      dependencies: [],
+      addedBy: 'agent',
+      createdAt: now - 8 * 3600_000,
+    },
+  ]
+  const sgHumanBooking: SubgoalRecord[] = [
+    {
+      id: 'demo-sg-book-1',
+      taskId: 'demo-human-booking',
+      title: zh ? '核对样品架编号与辐射安全确认单' : 'Verify sample holder IDs & radiation safety sheet',
+      detail: '',
+      status: 'open',
+      required: true,
+      kind: 'review',
+      assignee: 'human',
+      reminderTime: '15:30',
+      remindCycle: 'once',
+      sortOrder: 0,
+      dependencies: [],
+      addedBy: 'user',
+      createdAt: now - 4 * 3600_000,
+    },
+  ]
+  const sgPhaseField: SubgoalRecord[] = [
+    {
+      id: 'demo-sg-pf-1',
+      taskId: 'demo-phasefield-run',
+      title: zh ? '生成 256×256 网格演化步长日志' : 'Generate 256x256 convergence trace',
+      detail: '',
+      status: 'in_progress',
+      required: true,
+      kind: 'implementation',
+      assignee: 'agent',
+      sandboxDir: 'runs/bto-phase-03',
+      sortOrder: 0,
+      dependencies: [],
+      addedBy: 'agent',
+      createdAt: now - 50 * 60_000,
+    },
+  ]
 
   const cronNextRun = nextRunAtMs('0 9 * * 1-5', now, timeZone) ?? now + 2 * 3600_000
 
@@ -293,9 +400,9 @@ function buildInitialData(now: number, locale: Locale): {
       status: 'in_progress',
       priority: 'high',
       workspaceId: 'demo-ws-board',
-      workspacePath: 'E:\\demo\\agy-board',
+      workspacePath: 'demo/agy-board',
       workspaceLabel: 'Agy Board',
-      nextAction: zh ? '确认后即可延后 1 小时或直接开始会话' : 'Snooze 1h, acknowledge, or start session',
+      nextAction: zh ? '可以延后 4 小时、确认提醒或直接开始会话' : 'Snooze 4h, acknowledge, or start a session',
       dueAt: now + 2 * 3600_000,
       reminderAt: now - 15 * 60_000,
       sortOrder: 0,
@@ -323,7 +430,7 @@ function buildInitialData(now: number, locale: Locale): {
       status: 'in_progress',
       priority: 'urgent',
       workspaceId: 'demo-ws-infra',
-      workspacePath: 'E:\\demo\\cloud-gateway',
+      workspacePath: 'demo/cloud-gateway',
       workspaceLabel: 'Cloud Gateway',
       blockedReason: zh
         ? '请求 danger-full-access 权限以执行迁移脚本预演'
@@ -383,8 +490,9 @@ function buildInitialData(now: number, locale: Locale): {
       status: 'in_progress',
       priority: 'high',
       workspaceId: 'demo-ws-board',
-      workspacePath: 'E:\\demo\\agy-board',
-      workspaceLabel: 'Agy Board',
+      workspacePath: 'demo/agy-board',
+      workspaceLabel: 'agy-board',
+      trackName: 'v0.1.1 Workbench',
       nextAction: zh ? '预览交付物引用或点击「验收通过」' : 'Inspect deliverables or click Approve',
       dueAt: now + 3 * 3600_000,
       sortOrder: 2,
@@ -480,7 +588,7 @@ function buildInitialData(now: number, locale: Locale): {
       status: 'in_progress',
       priority: 'high',
       workspaceId: 'demo-ws-infra',
-      workspacePath: 'E:\\demo\\cloud-gateway',
+      workspacePath: 'demo/cloud-gateway',
       workspaceLabel: 'Cloud Gateway',
       blockedReason: zh
         ? '请确认上游 504 超时最大重试次数（3 次 vs 5 次）及是否包含 POST'
@@ -522,7 +630,7 @@ function buildInitialData(now: number, locale: Locale): {
       status: 'in_progress',
       priority: 'normal',
       workspaceId: 'demo-ws-research',
-      workspacePath: 'E:\\demo\\research-lab\\papers',
+      workspacePath: 'demo/research-lab/papers',
       workspaceLabel: 'Research Lab / papers',
       nextAction: zh ? '点击「验收本轮」自动排期下一轮' : 'Click Accept Round to schedule next cycle',
       sortOrder: 4,
@@ -585,10 +693,10 @@ function buildInitialData(now: number, locale: Locale): {
       status: 'in_progress',
       priority: 'high',
       workspaceId: 'demo-ws-board',
-      workspacePath: 'E:\\demo\\agy-board',
+      workspacePath: 'demo/agy-board',
       workspaceLabel: 'Agy Board',
       useWorktree: true,
-      worktreePath: 'E:\\demo\\.worktrees\\demo-active',
+      worktreePath: 'demo/.worktrees/demo-active',
       worktreeBranch: 'agy/demo-active',
       dueAt: now + 6 * 3600_000,
       sortOrder: 0,
@@ -645,9 +753,10 @@ function buildInitialData(now: number, locale: Locale): {
       subPhase: 'paused',
       status: 'in_progress',
       priority: 'normal',
-      workspaceId: 'demo-ws-research',
-      workspacePath: 'E:\\demo\\research-lab',
-      workspaceLabel: 'Research Lab',
+      workspaceId: 'demo-ws-board',
+      workspacePath: 'demo/agy-board',
+      workspaceLabel: 'agy-board',
+      trackName: 'v0.1.1 Workbench',
       blockedReason: zh
         ? '上游接口 HTTP 429 限流 · 系统已暂停等待配额恢复'
         : 'Upstream HTTP 429 rate limit · paused by system until quota resets',
@@ -680,15 +789,15 @@ function buildInitialData(now: number, locale: Locale): {
       id: 'demo-todo-overdue',
       title: zh ? '修复 Safari 下 Sticky 表头阴影重叠（已逾期）' : 'Fix sticky header shadow overlap in Safari (Overdue)',
       description: zh
-        ? '逾期红标样式演示：截止时间早于当前时刻，在焦点时间轴置顶显示。'
-        : 'Overdue DDL styling sample: due timestamp is in the past and pins near top of Focus timeline.',
+        ? '这张卡已逾期，显示在「提醒与截止」。需要今天处理时可手动加入「今日聚焦」。'
+        : 'This overdue task appears in Reminders & deadlines. Add it to Today if you plan to work on it today.',
       prompt: 'Inspect z-index and backdrop blur on sticky headers.',
       phase: 'todo',
       subPhase: 'ready',
       status: 'pending',
       priority: 'urgent',
       workspaceId: 'demo-ws-board',
-      workspacePath: 'E:\\demo\\agy-board',
+      workspacePath: 'demo/agy-board',
       workspaceLabel: 'Agy Board',
       dueAt: now - 2 * 3600_000,
       sortOrder: 0,
@@ -708,17 +817,17 @@ function buildInitialData(now: number, locale: Locale): {
       id: 'demo-todo-today',
       title: zh ? '补充看板快捷键说明与引导文档（今日截止）' : 'Document board keyboard shortcuts & guide (Due today)',
       description: zh
-        ? '今日截止 + 星标置顶演示：在看板「没开始」与焦点「今日聚焦」同步展示。'
-        : 'Due-today + starred sample: visible in both Focus Today and Kanban Ready column.',
+        ? '今天到期，已手动加入「今日聚焦」。移出今日后仍会出现在「提醒与截止」。'
+        : 'Due today and added to Today. Removing it from Today moves it to Reminders & deadlines.',
       prompt: 'Add keyboard shortcut reference section to README.',
       phase: 'todo',
       subPhase: 'ready',
       status: 'pending',
       priority: 'high',
       workspaceId: 'demo-ws-board',
-      workspacePath: 'E:\\demo\\agy-board',
+      workspacePath: 'demo/agy-board',
       workspaceLabel: 'Agy Board',
-      dueAt: now + 4 * 3600_000,
+      dueAt: Math.min(endOfLocalDay(now), now + 4 * 3600_000),
       sortOrder: 1,
       writeGate: 'unlocked',
       reuseSession: true,
@@ -749,7 +858,7 @@ function buildInitialData(now: number, locale: Locale): {
       status: 'pending',
       priority: 'normal',
       workspaceId: 'demo-ws-infra',
-      workspacePath: 'E:\\demo\\cloud-gateway',
+      workspacePath: 'demo/cloud-gateway',
       workspaceLabel: 'Cloud Gateway',
       sortOrder: 2,
       writeGate: 'unlocked',
@@ -786,15 +895,15 @@ function buildInitialData(now: number, locale: Locale): {
       id: 'demo-backlog',
       title: zh ? '探索多 Agent 协同子目标依赖图可视化' : 'Explore subgoal dependency DAG visualization',
       description: zh
-        ? '想法池（Backlog）样本：在焦点视图收起于底部「待排期与远期池」，可点 ★ 加入今日聚焦。'
-        : 'Backlog pool sample: tucked into the bottom Backlog & Later Pool in Focus view; star ★ to promote.',
+        ? '这件事还在待排期。想今天做，可以点「加入今日」。'
+        : 'This task is unscheduled. Click Add to Today to work on it today.',
       prompt: 'Prototype lightweight SVG dependency graph for subgoals.',
       phase: 'todo',
       subPhase: 'backlog',
       status: 'pending',
       priority: 'low',
       workspaceId: 'demo-ws-research',
-      workspacePath: 'E:\\demo\\research-lab',
+      workspacePath: 'demo/research-lab',
       workspaceLabel: 'Research Lab',
       sortOrder: 3,
       writeGate: 'unlocked',
@@ -813,24 +922,25 @@ function buildInitialData(now: number, locale: Locale): {
       id: 'demo-closed-today',
       title: zh ? '统一深浅双主题表面色板与对比度校准' : 'Calibrate dark/light surface palette & contrast',
       description: zh
-        ? '今日已完成样本：在焦点视图归入「今日已完成」，在看板归入「已收尾 → 今天」。'
-        : 'Completed today sample: grouped into Completed Today in Focus view and Today bucket in Kanban.',
+        ? '这张卡今天完成，可以在焦点的「今日已完成」或看板的「已完成」栏找到。'
+        : 'Find this task in Completed today in Focus or in the Completed column in Kanban.',
       prompt: 'Audit CSS variables for light and dark themes.',
       phase: 'closed',
       subPhase: 'done',
       status: 'done',
       priority: 'normal',
       workspaceId: 'demo-ws-board',
-      workspacePath: 'E:\\demo\\agy-board',
-      workspaceLabel: 'Agy Board',
+      workspacePath: 'demo/agy-board',
+      workspaceLabel: 'agy-board',
+      trackName: 'v0.1.1 Workbench',
       sortOrder: 0,
       writeGate: 'unlocked',
       reuseSession: true,
       tags: [{ name: 'ui' }],
       planRevision: 1,
       createdAt: now - 7 * 3600_000,
-      updatedAt: now - 45 * 60_000,
-      completedAt: now - 45 * 60_000,
+      updatedAt: completedToday,
+      completedAt: completedToday,
       subgoals: sgClosedToday,
       subgoalRollup: cloneSubgoalRollup(sgClosedToday),
       refs: [],
@@ -841,9 +951,121 @@ function buildInitialData(now: number, locale: Locale): {
           taskId: 'demo-closed-today',
           workspaceId: 'demo-ws-board',
           startedAt: now - 90 * 60_000,
-          endedAt: now - 45 * 60_000,
+          endedAt: completedToday,
           result: 'succeeded',
           summary: zh ? '已完成双主题色板调整与构建验证' : 'Updated dual-theme tokens and verified build.',
+          initiatedBy: 'ui',
+        },
+      ],
+    },
+    {
+      id: 'demo-bto-relay',
+      title: zh ? 'BTO-H2O 水热相图参数标定与实验配料（3棒接力）' : 'BTO-H2O phase diagram calibration & lab prep (3-baton relay)',
+      description: zh
+        ? '典型人机接力卡：第 1 棒 AI 已跑完 DFT 参数拟合；当前轮到你第 2 棒配液烧结；结束后自动唤醒第 3 棒 AI 整理衍射峰对比报告。'
+        : 'Human-AI relay: Baton 1 (AI) finished DFT fitting; Baton 2 awaits your lab prep; Baton 3 auto-dispatches XRD summary.',
+      prompt: 'Analyze post-synthesis XRD peaks against phase-field predictions.',
+      phase: 'needs_you',
+      subPhase: 'human_turn',
+      status: 'in_progress',
+      priority: 'high',
+      taskKind: 'relay',
+      timeSlot: '14:00–17:00',
+      trackName: 'BTO-H2O 相图计算',
+      workspaceId: 'demo-ws-research',
+      workspacePath: 'demo/ferro-lab',
+      workspaceLabel: 'ferro-lab',
+      nextAction: zh ? '去 302 实验台称量 Ba(OH)2·8H2O 与 TiO2 溶胶配比' : 'Weigh precursors at Bench 302 and log firing temp',
+      dueAt: now + 4 * 3600_000,
+      sortOrder: 4,
+      writeGate: 'unlocked',
+      reuseSession: true,
+      tags: [{ name: 'bto' }, { name: 'relay' }],
+      planRevision: 2,
+      createdAt: now - 8 * 3600_000,
+      updatedAt: now - 10 * 60_000,
+      subgoals: sgBtoRelay,
+      subgoalRollup: cloneSubgoalRollup(sgBtoRelay),
+      refs: [
+        {
+          id: 'demo-ref-bto-1',
+          taskId: 'demo-bto-relay',
+          kind: 'file',
+          target: 'runs/bto-gibbs-01/phase-boundary.md',
+          label: zh ? '水热配方与边界条件表' : 'Hydrothermal boundary table',
+          addedBy: 'agent',
+          createdAt: now - 35 * 60_000,
+        },
+      ],
+      conversations: [],
+      executions: [],
+    },
+    {
+      id: 'demo-human-booking',
+      title: zh ? '预约同步辐射测试机时并提交安全审批表' : 'Book synchrotron beamtime & submit safety form',
+      description: zh
+        ? '纯本人事项：仅展示时间段与检查清单，不显示 AI 执行指令或派发按钮。'
+        : 'Personal schedule card: shows time slot & human checklist without Agent launch controls.',
+      prompt: '',
+      phase: 'todo',
+      subPhase: 'ready',
+      status: 'pending',
+      priority: 'normal',
+      taskKind: 'human',
+      humanSubKind: 'schedule',
+      timeSlot: '15:30–17:00',
+      trackName: '科研与机时日程',
+      workspaceId: 'demo-ws-research',
+      workspacePath: 'demo/ferro-lab',
+      workspaceLabel: 'ferro-lab',
+      reminderAt: now + 3 * 3600_000,
+      sortOrder: 4,
+      writeGate: 'unlocked',
+      reuseSession: false,
+      tags: [{ name: 'schedule' }],
+      planRevision: 0,
+      createdAt: now - 4 * 3600_000,
+      updatedAt: now - 30 * 60_000,
+      subgoals: sgHumanBooking,
+      subgoalRollup: cloneSubgoalRollup(sgHumanBooking),
+      refs: [],
+      conversations: [],
+      executions: [],
+    },
+    {
+      id: 'demo-phasefield-run',
+      title: zh ? '相场法模拟晶界迁移并发矩阵 (#03)' : 'Phase-field grain boundary migration sweep (#03)',
+      description: zh
+        ? '多仓并发任务示例：在 phase-field-sim 隔离 runs/bto-phase-03 目录下推进热力学网格收敛。'
+        : 'Multi-repo concurrent Agent job inside phase-field-sim runs/bto-phase-03.',
+      prompt: 'Run 256x256 mesh convergence sweep and write summary JSON.',
+      phase: 'active',
+      subPhase: 'running',
+      status: 'in_progress',
+      priority: 'normal',
+      taskKind: 'agent',
+      trackName: 'BTO-H2O 相图计算',
+      workspaceId: 'demo-ws-codespace',
+      workspacePath: 'demo/phase-field-sim',
+      workspaceLabel: 'phase-field-sim',
+      worktreeBranch: 'runs/bto-phase-03',
+      sortOrder: 1,
+      writeGate: 'unlocked',
+      reuseSession: true,
+      tags: [{ name: 'simulation' }],
+      planRevision: 1,
+      createdAt: now - 50 * 60_000,
+      updatedAt: now - 90_000,
+      subgoals: sgPhaseField,
+      subgoalRollup: cloneSubgoalRollup(sgPhaseField),
+      refs: [],
+      conversations: [],
+      executions: [
+        {
+          id: 'demo-exec-pf-1',
+          taskId: 'demo-phasefield-run',
+          workspaceId: 'demo-ws-codespace',
+          startedAt: now - 7 * 60_000,
           initiatedBy: 'ui',
         },
       ],
@@ -866,13 +1088,14 @@ function buildInitialData(now: number, locale: Locale): {
 
   return {
     snapshot: {
+      notifications: { preferences: { ...DEFAULT_NOTIFICATIONS, locale }, recent: [] },
       revision: 1,
       serverTime: now,
       timeZone,
       sessionDefaultPermission: 'read-only',
       maxConcurrentLaunches: 3,
       workspaces,
-      activeWorkspacePaths: ['E:\\demo\\agy-board'],
+      activeWorkspacePaths: ['demo/agy-board'],
       activeProjectId: 'demo-ws-board',
       tasks,
       recentConversations,
@@ -895,6 +1118,7 @@ export interface DemoSandboxController {
 export function createDemoSandboxController(options: DemoSandboxOptions = {}): DemoSandboxController {
   let locale: Locale = options.locale ?? 'zh'
   let state = buildInitialData(options.now ?? Date.now(), locale)
+  const templates = new Map<string, TemplateEntry>()
   let seq = 1
 
   const nextId = (prefix: string) => `${prefix}-${Date.now().toString(36)}-${seq++}`
@@ -958,6 +1182,8 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
     now: number,
   ): ScheduleRule | undefined => {
     if (patch === null || patch.clear) return undefined
+    if (patch.discardDeferredDispatch && cur) return { ...cur, deferredDispatch: undefined }
+    if (patch.discardDeferredReminder && cur) return { ...cur, deferredReminder: undefined }
     const mode = patch.mode ?? cur?.mode ?? 'cron'
     const timeZone =
       patch.timeZone === null
@@ -985,6 +1211,8 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
       ...(timeZone !== undefined ? { timeZone } : {}),
       ...(nextRunAt !== undefined ? { nextRunAt } : {}),
       ...(cur?.lastTriggeredAt !== undefined ? { lastTriggeredAt: cur.lastTriggeredAt } : {}),
+      deferredDispatch: cur?.deferredDispatch,
+      deferredReminder: cur?.deferredReminder,
       runCount: cur?.runCount ?? 0,
       ...(patch.maxRuns !== undefined
         ? patch.maxRuns === null
@@ -1019,6 +1247,7 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
     options.onMutate?.(action)
   }
 
+  const archivedChats = new Set<string>()
   let governanceConfig: ConversationGovernanceConfig = {
     autoRename: true,
     titlePrefix: '[Board]',
@@ -1032,6 +1261,8 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
     async getSnapshot() {
       return cloneSnapshot()
     },
+
+    async saveTheme() { return { ok: true } },
 
     async getRevision() {
       return {
@@ -1117,6 +1348,50 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
       return { ok: true as const }
     },
 
+    async researchTemplates(lang) {
+      return templateCatalog(lang, templates)
+    },
+    async saveTemplate(input) {
+      const current = templateCatalog(locale, templates).items.find(t => t.id === input.id)
+      if (current?.revision !== input.revision) throw new Error('template-changed')
+      const template = { ...input, revision: input.revision + 1 }
+      templates.set(template.id, template)
+      return { template }
+    },
+    async changeTemplate(id, revision, restore) {
+      const catalog = templateCatalog(locale, templates)
+      const current = restore ? catalog.deletedRevisions?.[id] : catalog.items.find(t => t.id === id)?.revision
+      if (current !== revision) throw new Error('template-changed')
+      if (builtinTemplates(locale).some(t => t.id === id)) {
+        templates.set(id, { state: restore ? 'restored' : 'deleted', revision: revision + 1 })
+      } else templates.delete(id)
+      return { ok: true }
+    },
+    async saveTaskAsTemplate(id, lang) {
+      const task = state.snapshot.tasks[findTaskIndex(id)]
+      const branches = (task.researchBranches ?? []).flatMap(b => state.snapshot.tasks.filter(t => t.id === b.id))
+      const template = { ...historyTemplate(task, lang, nextId('demo-template'), branches), revision: 1 }
+      templates.set(template.id, template)
+      return { template }
+    },
+    async instantiateResearch(input) {
+      const insert = async (workspaceId?: string, parentTaskId?: string) => {
+        const plan = compileResearchTask(input, nextId('demo-run'), workspaceId)
+        const { task } = await api.createTask(plan)
+        return updateTaskInPlace(task.id, (current) => ({
+          ...current, parentTaskId, research: plan.research, reuseSession: false,
+          subgoals: current.subgoals.map((sg, i) => ({ ...sg, ...plan.subgoals[i] })),
+        }))
+      }
+      const parent = input.group ? await insert() : undefined
+      const branches = await Promise.all(input.workspaceIds.map((ws) => insert(ws, parent?.id)))
+      const task = parent ? updateTaskInPlace(parent.id, (current) => ({
+        ...current, researchBranches: branches.map((b) => ({ id: b.id, title: b.title, workspace: b.workspaceLabel,
+          phase: b.phase, subPhase: b.subPhase, refs: b.refs })),
+      })) : branches[0]
+      notify('task.create')
+      return { task, revision: state.snapshot.revision }
+    },
     async createTask(input) {
       const now = Date.now()
       const taskId = nextId('demo-task')
@@ -1144,6 +1419,15 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
         input.freeze && typeof input.freeze === 'object'
           ? { ...input.freeze, frozenAt: now, frozenBy: 'ui' }
           : undefined
+      const refs: TaskRefRecord[] = (input.refs ?? []).map((r) => ({
+        id: nextId('demo-ref'),
+        taskId,
+        kind: r.kind,
+        target: r.target,
+        ...(r.label ? { label: r.label } : {}),
+        addedBy: 'user',
+        createdAt: now,
+      }))
       const task: ClientTaskRecord = {
         id: taskId,
         title: input.title,
@@ -1154,6 +1438,13 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
         subPhase,
         status,
         priority: input.priority ?? 'normal',
+        taskKind: input.taskKind ?? 'agent',
+        runnerMode: input.runnerMode ?? 'goal_continuous',
+        ...(input.humanSubKind ? { humanSubKind: input.humanSubKind } : {}),
+        ...(input.timeSlot ? { timeSlot: input.timeSlot } : {}),
+        ...(input.trackName ? { trackName: input.trackName } : {}),
+        ...(input.originSummary ? { originSummary: input.originSummary } : {}),
+        ...(input.discoveredFromTaskId ? { discoveredFromTaskId: input.discoveredFromTaskId } : {}),
         workspaceId: input.workspaceId,
         workspacePath: input.workspacePath ?? ws?.rootPath,
         workspaceLabel: ws?.name ?? input.workspacePath?.split(/[\\/]/).filter(Boolean).pop(),
@@ -1177,7 +1468,7 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
         updatedAt: now,
         subgoals,
         subgoalRollup: cloneSubgoalRollup(subgoals),
-        refs: [],
+        refs,
         conversations: [],
         executions: [],
         ...(input.pin ? { userMarks: { taskId, pinnedAt: now, updatedAt: now } } : {}),
@@ -1210,6 +1501,7 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
         if (patch.permission !== undefined) {
           next.permission = patch.permission ? (patch.permission as TaskPermission) : undefined
         }
+        if (patch.runnerMode !== undefined) next.runnerMode = patch.runnerMode as TaskRecord['runnerMode']
         if (patch.reuseSession !== undefined) next.reuseSession = Boolean(patch.reuseSession)
         if (patch.useWorktree !== undefined) next.useWorktree = Boolean(patch.useWorktree)
         if (patch.mode !== undefined) next.mode = patch.mode ? String(patch.mode) : undefined
@@ -1249,6 +1541,45 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
       return { task: updated }
     },
 
+    // The in-memory sample simulates completed AI steps only. It never consults the scheduler or host.
+    async startRunScope(taskId, request) {
+      const task = updateTaskInPlace(taskId, (cur) => {
+        const from = cur.subgoals.findIndex((s) => s.id === request.startSubgoalId)
+        const to = cur.subgoals.findIndex((s) => s.id === request.endSubgoalId)
+        if (from < 0 || to < from) throw new Error('Invalid step selection')
+        const subgoalIds = cur.subgoals.slice(from, to + 1).map((s) => s.id)
+        if (cur.subgoals.slice(from, to + 1).some((s) => s.assignee === 'human' || s.gateMode === 'manual')) {
+          throw new Error(locale === 'zh' ? '演示模式仅模拟 AI 步骤' : 'The demo only simulates AI steps')
+        }
+        const subgoals = cur.subgoals.map((s) => subgoalIds.includes(s.id) ? { ...s, status: 'done' as const } : s)
+        const now = Date.now()
+        const subgoalRollup = cloneSubgoalRollup(subgoals)
+        return { ...cur, ...reconcilePhaseStatus('needs_you', subgoalRollup.readyForReview ? 'review' : 'needs_input'),
+          subgoals, subgoalRollup, completedAt: undefined, updatedAt: now,
+          runScope: { id: nextId('demo-selection'), startSubgoalId: request.startSubgoalId, endSubgoalId: request.endSubgoalId,
+            subgoalIds, startedAt: now, finishedAt: now } }
+      })
+      notify('selection.start')
+      return { task, revision: state.snapshot.revision }
+    },
+    async releaseRunScope(taskId, scopeId) {
+      const task = updateTaskInPlace(taskId, (cur) => {
+        if (cur.runScope?.id !== scopeId) throw new Error('Selection changed')
+        return { ...cur, runScope: undefined }
+      })
+      notify('selection.release')
+      return { task, revision: state.snapshot.revision }
+    },
+    async planIdea(taskId) {
+      const { task } = await api.transitionTask(taskId, 'todo', { subPhase: 'draft' })
+      return { task, conversationId: nextId('demo-plan') }
+    },
+    async confirmStepReview(taskId, subgoalId, pass) {
+      return api.updateSubgoal(taskId, subgoalId, { status: pass ? 'done' : 'open' })
+    },
+    async mergeAcceptedWork() {
+      throw new Error(locale === 'zh' ? '演示沙箱不执行 Git 操作' : 'Git is disabled in the demo.')
+    },
     async transitionTask(taskId, targetPhase, options = {}) {
       const now = Date.now()
       const updated = updateTaskInPlace(taskId, (cur) => {
@@ -1276,17 +1607,23 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
       return { task: updated }
     },
 
-    async reorderTasks(phase: TaskPhase, orderedIds: string[]) {
-      const rank = new Map(orderedIds.map((id, idx) => [id, idx]))
-      state.snapshot.tasks = state.snapshot.tasks.map((t) =>
-        t.phase === phase && rank.has(t.id) ? { ...t, sortOrder: rank.get(t.id)! } : t,
-      )
+    async reorderTasks(phase: TaskPhase, orderedIds: string[], layout?: CardOrderOptions) {
+      if (layout) {
+        const lane = layout.view === 'focus' ? 'focus' : phase
+        const prior = state.snapshot.cardOrders ?? {}
+        state.snapshot.cardOrders = { ...prior, [lane]: mergeCardOrder(prior[lane] ?? [], orderedIds, layout.reset) }
+      } else {
+        const rank = new Map(orderedIds.map((id, idx) => [id, idx]))
+        state.snapshot.tasks = state.snapshot.tasks.map((t) =>
+          t.phase === phase && rank.has(t.id) ? { ...t, sortOrder: rank.get(t.id)! } : t,
+        )
+      }
       bumpRevision()
       notify('task.reorder')
       return { ok: true as const }
     },
 
-    async confirmPermission(taskId) {
+    async confirmPermission({ id: taskId }) {
       const now = Date.now()
       const updated = updateTaskInPlace(taskId, (cur) => {
         const nextPhase: TaskPhase = cur.phase === 'needs_you' && cur.subPhase === 'permission_pending' ? 'todo' : cur.phase
@@ -1363,10 +1700,23 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
       } else {
         state.snapshot.tasks = state.snapshot.tasks.map((t) => {
           if (!idSet.has(t.id)) return t
+          if (input.action === 'set_sub_phase') {
+            const permission = t.handover?.permission ?? t.permission ?? 'read-only'
+            const individual = t.handover?.workspaceId || permission !== 'read-only' || t.subgoals.some(s => s.verifyCmd)
+            if (t.archivedAt !== undefined || t.phase !== 'todo' || t.subPhase === 'idea' ||
+                (input.subPhase === 'ready' && (individual || t.subPhase === 'ready'))) {
+              skippedIds.push(t.id)
+              return t
+            }
+          }
           affectedIds.push(t.id)
           let next: ClientTaskRecord = { ...t, updatedAt: now }
           const prevMarks = next.userMarks ?? { taskId: t.id, updatedAt: now }
           switch (input.action as BatchTaskAction) {
+            case 'move_later':
+            case 'return_to_queue':
+              next.userMarks = { ...prevMarks, pinnedAt: undefined, laterAt: input.action === 'move_later' ? now : undefined, updatedAt: now }
+              break
             case 'pin':
               next.userMarks = { ...prevMarks, pinnedAt: now, updatedAt: now }
               break
@@ -1442,6 +1792,7 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
       const now = Date.now()
       const sgId = nextId('demo-sg')
       const updated = updateTaskInPlace(taskId, (cur) => {
+        const assignee = input.assignee ?? (cur.taskKind === 'human' ? 'human' : 'agent')
         const sg: SubgoalRecord = {
           id: sgId,
           taskId,
@@ -1454,10 +1805,23 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
           dependencies: [],
           addedBy: 'user',
           createdAt: now,
+          assignee,
+          ...(input.reminderTime ? { reminderTime: input.reminderTime } : {}),
+          ...(input.remindCycle ? { remindCycle: input.remindCycle } : {}),
+          ...(input.timeSlot ? { timeSlot: input.timeSlot } : {}),
+          ...(input.stepNote ? { stepNote: input.stepNote } : {}),
+          ...(input.stepPrompt ? { stepPrompt: input.stepPrompt } : {}),
+          ...(input.handoffTrigger ? { handoffTrigger: input.handoffTrigger } : {}),
+          ...(input.sandboxDir ? { sandboxDir: input.sandboxDir } : {}),
         }
         const subgoals = [...cur.subgoals, sg]
+        const nextKind =
+          (cur.taskKind === 'agent' && assignee === 'human') || (cur.taskKind === 'human' && assignee === 'agent')
+            ? ('relay' as const)
+            : cur.taskKind
         return {
           ...cur,
+          taskKind: nextKind,
           subgoals,
           subgoalRollup: cloneSubgoalRollup(subgoals),
           planRevision: cur.planRevision + 1,
@@ -1471,20 +1835,29 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
 
     async planBreakdown(input) {
       const now = Date.now()
+      let addedCount = 0
       const updated = updateTaskInPlace(input.taskId, (cur) => {
         const base = input.replace ? [] : [...cur.subgoals]
-        const added: SubgoalRecord[] = input.subgoals.map((sg, idx) => ({
+        const rawItems =
+          input.subgoals && input.subgoals.length > 0
+            ? input.subgoals
+            : input.linesText?.trim()
+              ? parseSubgoalLines(input.linesText, cur.taskKind === 'human' ? 'human' : 'agent')
+              : []
+        addedCount = rawItems.length
+        const added: SubgoalRecord[] = rawItems.map((sg, idx) => ({
           id: nextId('demo-sg'),
           taskId: input.taskId,
           title: sg.title,
-          detail: sg.detail ?? '',
-          kind: sg.kind ?? 'implementation',
+          detail: 'detail' in sg && typeof sg.detail === 'string' ? sg.detail : '',
+          kind: 'kind' in sg && sg.kind ? sg.kind : 'implementation',
           required: sg.required ?? true,
           status: 'open',
           sortOrder: base.length + idx,
           dependencies: [],
           addedBy: 'user',
           createdAt: now,
+          assignee: sg.assignee ?? (cur.taskKind === 'human' ? 'human' : 'agent'),
         }))
         const subgoals = [...base, ...added]
         return {
@@ -1495,7 +1868,7 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
           updatedAt: now,
         }
       })
-      recordEvent(input.taskId, 'subgoal.plan_breakdown', { count: input.subgoals.length })
+      recordEvent(input.taskId, 'subgoal.plan_breakdown', { count: addedCount })
       notify('subgoal.breakdown')
       return { task: updated }
     },
@@ -1509,6 +1882,10 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
                 ...sg,
                 ...(patch.title !== undefined ? { title: patch.title } : {}),
                 ...(patch.detail !== undefined ? { detail: patch.detail } : {}),
+                ...(patch.dependencies ? { dependencies: patch.dependencies } : {}),
+                ...(patch.verifyCmd !== undefined ? { verifyCmd: patch.verifyCmd } : {}),
+                ...(patch.gateMode !== undefined ? { gateMode: patch.gateMode } : {}),
+                ...(patch.expectedRefs ? { expectedRefs: patch.expectedRefs } : {}),
                 ...(patch.required !== undefined ? { required: patch.required } : {}),
                 ...(patch.status !== undefined
                   ? {
@@ -1517,11 +1894,41 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
                     }
                   : {}),
                 ...(patch.sortOrder !== undefined ? { sortOrder: patch.sortOrder } : {}),
+                ...(patch.assignee !== undefined ? { assignee: patch.assignee } : {}),
+                ...(patch.reminderTime !== undefined ? { reminderTime: patch.reminderTime ?? undefined } : {}),
+                ...(patch.remindCycle !== undefined ? { remindCycle: patch.remindCycle ?? undefined } : {}),
+                ...(patch.timeSlot !== undefined ? { timeSlot: patch.timeSlot ?? undefined } : {}),
+                ...(patch.stepNote !== undefined ? { stepNote: patch.stepNote ?? undefined } : {}),
+                ...(patch.stepPrompt !== undefined ? { stepPrompt: patch.stepPrompt ?? undefined } : {}),
+                ...(patch.handoffTrigger !== undefined ? { handoffTrigger: patch.handoffTrigger ?? undefined } : {}),
+                ...(patch.sandboxDir !== undefined ? { sandboxDir: patch.sandboxDir ?? undefined } : {}),
               }
             : sg,
         )
+        let phase = cur.phase
+        let subPhase = cur.subPhase
+        if (cur.taskKind === 'relay' && patch.status === 'done') {
+          const nextOpen = [...subgoals]
+            .sort((a, b) => a.sortOrder - b.sortOrder)
+            .find((s) => s.status === 'open' || s.status === 'in_progress')
+          if (!nextOpen) {
+            phase = 'needs_you'
+            subPhase = 'review'
+          } else if (nextOpen.assignee === 'human') {
+            phase = 'needs_you'
+            subPhase = 'human_turn'
+          } else if (nextOpen.handoffTrigger === 'auto') {
+            phase = 'active'
+            subPhase = 'running'
+          } else {
+            phase = 'todo'
+            subPhase = 'ready'
+          }
+        }
         return {
           ...cur,
+          phase,
+          subPhase,
           subgoals,
           subgoalRollup: cloneSubgoalRollup(subgoals),
           updatedAt: now,
@@ -1611,7 +2018,7 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
         refId: ref.id,
         kind: ref.kind,
         target: ref.target,
-        resolvedPath: isUrl ? undefined : `${task.workspacePath ?? 'E:\\demo'}\\${ref.target}`,
+        resolvedPath: isUrl ? undefined : `${task.workspacePath ?? 'demo'}/${ref.target}`,
         isUrl,
         isBinary: false,
         language: isUrl ? 'text' : ref.target.endsWith('.css') ? 'css' : 'typescript',
@@ -1749,11 +2156,70 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
       }
     },
 
+    async dispatchPrepConversation(taskId, input) {
+      const now = Date.now()
+      const conversationId = nextId('demo-prep-conv')
+      const updated = updateTaskInPlace(taskId, (cur) => ({
+        ...cur,
+        conversations: [
+          ...cur.conversations,
+          {
+            taskId,
+            subgoalId: input.subgoalId,
+            conversationId,
+            role: 'prep' as const,
+            workspaceId: cur.workspaceId,
+            linkedAt: now,
+            title: `[Prep] ${cur.title.slice(0, 28)}`,
+            summary: input.prompt.slice(0, 140),
+            liveStatus: 'IDLE',
+            isIdle: true,
+          },
+        ],
+        updatedAt: now,
+      }))
+      recordEvent(taskId, 'prep.simulated', { prompt: input.prompt }, { conversationId })
+      notify('task.prep')
+      return { ok: true as const, task: updated, conversationId }
+    },
+
+    async dispatchAdversarialReview(taskId) {
+      const now = Date.now()
+      const conversationId = nextId('demo-rev-conv')
+      const updated = updateTaskInPlace(taskId, (cur) => ({
+        ...cur,
+        conversations: [
+          ...cur.conversations,
+          {
+            taskId,
+            conversationId,
+            role: 'reviewer' as const,
+            workspaceId: cur.workspaceId,
+            linkedAt: now,
+            title: `[Review] ${cur.title.slice(0, 32)}`,
+            liveStatus: 'RUNNING',
+            isIdle: false,
+          },
+        ],
+        updatedAt: now,
+      }))
+      recordEvent(taskId, 'review.simulated_dispatch', {}, { conversationId })
+      notify('task.review_dispatch')
+      return { ok: true as const, task: updated, conversationId }
+    },
+
     async settle(taskId, outcome: ExecutionOutcome, summaryOrOpts) {
       const now = Date.now()
       const opts = typeof summaryOrOpts === 'string' ? { summary: summaryOrOpts } : (summaryOrOpts ?? {})
+      const task = state.snapshot.tasks[findTaskIndex(taskId)]
+      const running = task.executions.filter((e) => e.endedAt === undefined)
+      const target = opts.executionId === undefined && running.length === 1
+        ? running[0] : running.find((e) => e.id === opts.executionId)
+      if (!target || (!target.conversationId && outcome === 'succeeded')) throw new Error('Choose a running demo turn.')
+      const keepPhase = outcome === 'succeeded' && !opts.targetPhase &&
+        (running.length > 1 || task.phase !== 'active' || task.subPhase === 'verifying')
       const targetPhase: TaskPhase =
-        opts.targetPhase ?? (outcome === 'cancelled' ? 'closed' : 'needs_you')
+        opts.targetPhase ?? (outcome === 'cancelled' ? 'on_hold' : 'needs_you')
       const targetSubPhase: TaskSubPhase =
         targetPhase === 'closed'
           ? outcome === 'cancelled'
@@ -1762,15 +2228,15 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
           : targetPhase === 'needs_you'
             ? outcome === 'failed'
               ? 'blocked'
-              : 'review'
+              : task.subgoalRollup.readyForReview ? 'review' : 'needs_input'
             : 'ready'
-      const reconciled = reconcilePhaseStatus(targetPhase, targetSubPhase)
+      const reconciled = keepPhase ? reconcilePhaseStatus(task.phase, task.subPhase) : reconcilePhaseStatus(targetPhase, targetSubPhase)
       const updated = updateTaskInPlace(taskId, (cur) => ({
         ...cur,
         ...reconciled,
         ...(reconciled.phase === 'closed' ? { completedAt: now } : {}),
         executions: cur.executions.map((ex) =>
-          ex.endedAt === undefined
+          ex.id === target.id
             ? {
                 ...ex,
                 endedAt: now,
@@ -1779,11 +2245,32 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
               }
             : ex,
         ),
-        conversations: cur.conversations.map((c) => ({ ...c, liveStatus: 'IDLE', isIdle: true })),
+        conversations: cur.conversations.map((c) => c.conversationId === target.conversationId
+          ? { ...c, liveStatus: 'IDLE', isIdle: true } : c),
         updatedAt: now,
       }))
-      recordEvent(taskId, 'execution.simulated_settled', { outcome, summary: opts.summary })
+      recordEvent(taskId, 'execution.simulated_settled', { executionId: target.id, outcome, summary: opts.summary })
       notify('task.settle')
+      return { task: updated }
+    },
+
+    async respondToReminder(task, action) {
+      const now = Date.now()
+      const updated = updateTaskInPlace(task.id, (cur) => {
+        if (action === 'cancel-snooze') return { ...cur, updatedAt: now,
+          schedule: cur.schedule && { ...cur.schedule, snoozedReminderAt: undefined } }
+        const visible = cur.phase === 'needs_you' && cur.subPhase === 'reminder_due'
+        const snooze = action === 'snooze' ? now + 4 * 3_600_000 : undefined
+        const scheduled = visible && cur.schedule?.action === 'remind'
+        return { ...cur,
+          ...(visible ? { ...reconcilePhaseStatus('todo', 'ready'), blockedReason: undefined } : {}),
+          reminderAt: (cur.reminderAt ?? 0) > now ? cur.reminderAt : scheduled ? undefined : snooze,
+          remindedAt: undefined, updatedAt: now,
+          schedule: scheduled && snooze && cur.schedule ? { ...cur.schedule, snoozedReminderAt: snooze } : cur.schedule,
+        }
+      })
+      recordEvent(task.id, 'reminder.responded', { action })
+      notify('task.reminder')
       return { task: updated }
     },
 
@@ -1815,29 +2302,20 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
     async completeScheduleCycle(taskId, opts = {}) {
       const now = Date.now()
       const updated = updateTaskInPlace(taskId, (cur) => {
-        const sched = cur.schedule
-        const nextRunAt =
-          sched?.mode === 'after_completion'
-            ? nextAfterCompletionAtMs(now, sched.intervalDays ?? 1, sched.timeZone, sched.atHour, sched.atMinute)
-            : sched?.mode === 'cron' && sched.cron
-              ? nextRunAtMs(sched.cron, now, sched.timeZone)
-              : sched?.nextRunAt
-        const reconciled = reconcilePhaseStatus('todo', 'ready')
+        const subgoals = cur.subgoals.map(s => ({
+          ...s, status: 'open' as const, closedAt: undefined, attemptCount: 0,
+          lastGateReceipt: undefined, reviewLedger: undefined, inputFingerprints: undefined, staleInputs: undefined,
+        }))
         return {
           ...cur,
-          ...reconciled,
+          ...reconcilePhaseStatus('todo', 'ready'),
           blockedReason: undefined,
-          schedule: sched
-            ? {
-                ...sched,
-                runCount: sched.runCount + 1,
-                lastTriggeredAt: now,
-                nextRunAt,
-                skippedAt: undefined,
-                skippedReason: undefined,
-                missedSlotAt: undefined,
-              }
-            : undefined,
+          completedAt: undefined,
+          dueAt: cur.dueAt !== undefined && cur.dueAt <= now ? undefined : cur.dueAt,
+          planRevision: cur.planRevision + 1,
+          subgoals,
+          subgoalRollup: cloneSubgoalRollup(subgoals),
+          schedule: cur.schedule && scheduleAfterAcceptance(cur.schedule.deferredReminder ?? cur.schedule, now),
           updatedAt: now,
         }
       })
@@ -1867,16 +2345,29 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
       const updated = updateTaskInPlace(taskId, (cur) => ({
         ...cur,
         schedule: cur.schedule
-          ? {
-              ...cur.schedule,
-              missedSlotAt: undefined,
-              skippedReason: undefined,
-              skippedAt: now,
-              nextRunAt:
-                cur.schedule.mode === 'cron' && cur.schedule.cron
-                  ? nextRunAtMs(cur.schedule.cron, now, cur.schedule.timeZone)
-                  : cur.schedule.nextRunAt,
-            }
+          ? cur.schedule.mode === 'once'
+            ? {
+                ...cur.schedule,
+                enabled: false,
+                nextRunAt: undefined,
+                missedSlotAt: undefined,
+                skippedReason: undefined,
+                skippedAt: now,
+                endedAt: now,
+                endedReason: 'skipped',
+              }
+            : {
+                ...cur.schedule,
+                missedSlotAt: undefined,
+                skippedReason: undefined,
+                skippedAt: now,
+                nextRunAt:
+                  cur.schedule.mode === 'cron' && cur.schedule.cron
+                    ? nextRunAtMs(cur.schedule.cron, now, cur.schedule.timeZone)
+                    : cur.schedule.nextRunAt && cur.schedule.nextRunAt <= now
+                      ? undefined
+                      : cur.schedule.nextRunAt,
+              }
           : undefined,
         updatedAt: now,
       }))
@@ -1931,7 +2422,7 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
         clean: false,
         hasChanges: true,
         ahead: 1,
-        worktreePath: task.worktreePath ?? `E:\\demo\\.worktrees\\${task.id}`,
+        worktreePath: task.worktreePath ?? `demo/.worktrees/${task.id}`,
         branch: task.worktreeBranch ?? `agy/${task.id}`,
         baseBranch: 'main',
         stat: ' 2 files changed, 42 insertions(+), 7 deletions(-)',
@@ -1977,6 +2468,29 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
       }
     },
 
+    async focusTask(taskId, opts) {
+      return {
+        ok: true as const,
+        focus: {
+          taskId,
+          ...(opts?.conversationId ? { conversationId: opts.conversationId } : {}),
+          nonce: `demo-focus-${Date.now()}`,
+          ts: Date.now(),
+        },
+        revision: state.snapshot.revision,
+      }
+    },
+
+    async updateNotifications(patch) {
+      const preferences = patchNotifications(state.snapshot.notifications!.preferences, patch)
+      if (!preferences) throw new Error('Invalid notification settings')
+      const notifications = { preferences, recent: [] }
+      state.snapshot.notifications = notifications
+      bumpRevision()
+      notify('notifications.update')
+      return { ok: true as const, notifications, revision: state.snapshot.revision }
+    },
+
     async getConversationGovernance() {
       return { ok: true as const, config: { ...governanceConfig } }
     },
@@ -2002,41 +2516,23 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
     },
 
     async cleanupFinishedConversations(opts = {}): Promise<ConversationCleanupResult> {
-      const finished = state.snapshot.tasks.filter(
-        (t) =>
-          (t.phase === 'closed' || t.archivedAt !== undefined) &&
-          (!opts.workspaceId || t.workspaceId === opts.workspaceId),
-      )
-      const openConvIds = new Set<string>()
-      for (const t of state.snapshot.tasks) {
-        if (t.archivedAt === undefined && t.phase !== 'closed') {
-          for (const c of t.conversations) openConvIds.add(c.conversationId)
-        }
-      }
-      const candidates = new Set<string>()
-      const skipped = new Set<string>()
-      for (const t of finished) {
-        for (const c of t.conversations) {
-          if (c.role === 'origin' || c.role === 'reference') continue
-          if (openConvIds.has(c.conversationId)) skipped.add(c.conversationId)
-          else candidates.add(c.conversationId)
-        }
-        for (const ex of t.executions) {
-          if (!ex.conversationId || ex.endedAt === undefined) continue
-          if (openConvIds.has(ex.conversationId)) skipped.add(ex.conversationId)
-          else candidates.add(ex.conversationId)
-        }
-      }
-      const archivedIds = opts.dryRun ? [] : [...candidates]
-      if (!opts.dryRun) notify('conversation.cleanup_finished')
+      const selection = cleanupSelection(state.snapshot.tasks, opts)
+      const candidateIds = selection.candidateIds.filter(id => !archivedChats.has(id))
+      const alreadyArchivedIds = selection.candidateIds.filter(id => archivedChats.has(id))
+      const archivedIds = opts.dryRun ? [] : candidateIds
+      for (const id of archivedIds) archivedChats.add(id)
+      if (archivedIds.length) notify('conversation.cleanup_finished')
       return {
         ok: true,
         available: true,
         dryRun: Boolean(opts.dryRun),
-        scannedTasks: finished.length,
-        candidateCount: candidates.size,
+        scannedTasks: selection.scannedTasks,
+        candidateCount: candidateIds.length,
+        candidateIds,
         archivedIds,
-        skippedIds: [...skipped],
+        alreadyArchivedIds,
+        missingIds: [],
+        skippedIds: selection.skippedIds,
         failedIds: [],
         errors: [],
         revision: state.snapshot.revision,
@@ -2050,6 +2546,8 @@ export function createDemoSandboxController(options: DemoSandboxOptions = {}): D
     reset: (now = Date.now(), nextLocale = locale) => {
       locale = nextLocale
       state = buildInitialData(now, locale)
+      templates.clear()
+      archivedChats.clear()
       governanceConfig = {
         autoRename: true,
         titlePrefix: '[Board]',

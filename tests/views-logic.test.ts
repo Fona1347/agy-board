@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
+import { createDemoSandboxSnapshot } from '../src/client/demoSandbox.ts'
+import { taskFacts } from '../src/client/components/task-facts.ts'
 import type { TaskRecord } from '../src/core/types.ts'
-import { formatCreatedStamp, sortTasksByDeadline } from '../src/client/utils.ts'
+import { formatCreatedStamp, latestPrimaryConversation, sortTasksByDeadline } from '../src/client/utils.ts'
 import {
   classifyScheduleBucket,
   classifyStatusBucket,
@@ -9,7 +11,8 @@ import {
   filterKanbanTasks,
   formatElapsedTimer,
   isFocusPrimaryTask,
-  isFocusTodayTodo,
+  focusTodoSection,
+  timelinePosition,
   partitionFocusTasks,
   sortListTasks,
   startOfLocalDay,
@@ -51,7 +54,54 @@ function mkTask(overrides: Partial<TaskRecord> & { id: string; title: string }):
   }
 }
 
+describe('Demo local-day boundaries', () => {
+  it.each([[0, 0], [0, 44], [12, 30], [23, 59]])('keeps both today samples on the same day at %i:%i', (hour, minute) => {
+    const now = new Date(2026, 1, 15, hour, minute).getTime()
+    for (const locale of ['en', 'zh'] as const) {
+      const { tasks } = createDemoSandboxSnapshot(now, locale)
+      const { todayClosed, todayTodos } = partitionFocusTasks(tasks, now)
+      const closed = todayClosed.find(t => t.id === 'demo-closed-today')!
+      const todo = todayTodos.find(t => t.id === 'demo-todo-today')!
+      expect(closed.completedAt).toBeGreaterThanOrEqual(startOfLocalDay(now))
+      expect(closed.completedAt).toBeLessThanOrEqual(now)
+      expect(closed.executions[0].endedAt).toBe(closed.completedAt)
+      expect(closed.subgoals.every(step => step.closedAt! <= closed.completedAt!)).toBe(true)
+      expect(todo.dueAt).toBeGreaterThanOrEqual(now)
+      expect(todo.dueAt).toBeLessThanOrEqual(endOfLocalDay(now))
+    }
+  })
+})
+
 describe('Three-view pure filtering, grouping & sorting logic', () => {
+  it('places the now marker on the last timed boundary, never in a reordered or untimed sequence', () => {
+    const now = new Date(2026, 11, 23, 10).getTime()
+    const early = mkTask({ id: 'a', title: 'Before', dueAt: now - 60_000 })
+    const next = mkTask({ id: 'b', title: 'Next', reminderAt: now + 60_000 })
+    const undated = mkTask({ id: 'c', title: 'Any time' })
+    expect(timelinePosition([early, next, undated], now)).toEqual({ id: next.id, edge: 'before' })
+    expect(timelinePosition([early, undated], now)).toEqual({ id: early.id, edge: 'after' })
+    expect(timelinePosition([next, early], now)).toBeUndefined()
+    expect(timelinePosition([undated, next], now)).toBeUndefined()
+    expect(timelinePosition([undated], now)).toBeUndefined()
+  })
+
+  it('shows a pending reminder and its distinct deadline, then lets the deadline lead after acknowledgement', () => {
+    const now = new Date(2026, 11, 23, 10).getTime()
+    const reminderAt = now + 30 * 60_000
+    const dueAt = now + 60 * 60_000
+    const task = mkTask({ id: 'a', title: 'Confer', dueAt, reminderAt })
+    for (const surface of ['focus', 'list', 'lane'] as const) {
+      const facts = (t: TaskRecord, time = now) => taskFacts(t, surface, undefined, time, 'zh', false)
+      expect(facts(task)).toMatchObject({ label: '提醒', time: '10:30', deadline: '截止 11:00' })
+      expect(facts(task, reminderAt)).toMatchObject({ tone: 'warn', overdue: false, instant: reminderAt })
+      expect(facts({ ...task, remindedAt: reminderAt }, reminderAt)).toMatchObject({ instant: dueAt, deadline: undefined })
+      expect(facts(task, dueAt + 1)).toMatchObject({ instant: dueAt, overdue: true, tone: 'danger' })
+      expect(facts({ ...task, dueAt: reminderAt })).toMatchObject({ deadline: undefined })
+      expect(facts({ ...task, archivedAt: now })).toMatchObject({ time: '', deadline: undefined })
+    }
+    expect(focusTodoSection({ ...task, dueAt: undefined, remindedAt: reminderAt }, reminderAt)).toBeNull()
+  })
+
   it('enforces Focus horizon admission (48h DDL, urgent, pinnedAt, today schedule, auto-unsnooze expiry, and Quiet Pool)', () => {
     const now = new Date(2026, 6, 15, 14, 0, 0).getTime()
     const sod = startOfLocalDay(now)
@@ -118,12 +168,14 @@ describe('Three-view pure filtering, grouping & sorting logic', () => {
     expect(isFocusPrimaryTask(tNeeds, now)).toBe(true)
     expect(isFocusPrimaryTask(tSnoozedNeeds, now)).toBe(false)
     expect(isFocusPrimaryTask(tExpiredSnooze, now)).toBe(true)
-    expect(isFocusTodayTodo(tDue48h, now)).toBe(true)
-    expect(isFocusTodayTodo(tDue72h, now)).toBe(false)
-    expect(isFocusTodayTodo(tPinned, now)).toBe(true)
-    expect(isFocusTodayTodo(tTodaySched, now)).toBe(true)
-    expect(isFocusTodayTodo(tFutureSched, now)).toBe(false)
-    expect(isFocusTodayTodo(tSomeday, now)).toBe(false)
+    expect(focusTodoSection(tDue48h, now)).toBe('attention')
+    expect(focusTodoSection(tDue72h, now)).toBeNull()
+    expect(focusTodoSection(tPinned, now)).toBe('today')
+    expect(focusTodoSection(tTodaySched, now)).toBe('attention')
+    expect(focusTodoSection(tFutureSched, now)).toBeNull()
+    expect(focusTodoSection(tSomeday, now)).toBeNull()
+    expect(focusTodoSection({ ...tDue48h, userMarks: tPinned.userMarks }, now)).toBe('today')
+    expect(focusTodoSection(tIgnored, now)).toBeNull()
     expect(isFocusPrimaryTask(tClosedToday, now)).toBe(true)
     expect(isFocusPrimaryTask(tClosedYest, now)).toBe(false)
     expect(isFocusPrimaryTask(tIgnored, now)).toBe(false)
@@ -146,7 +198,8 @@ describe('Three-view pure filtering, grouping & sorting logic', () => {
       now,
     )
     expect(part.needsYou.map((t) => t.id)).toEqual(['t-needs'])
-    expect(part.todayTodos.map((t) => t.id)).toEqual(['t-48h', 't-expired-snooze', 't-pinned', 't-sched-today'])
+    expect(part.todayTodos.map((t) => t.id)).toEqual(['t-pinned'])
+    expect(part.attention.map((t) => t.id)).toEqual(['t-48h', 't-expired-snooze', 't-sched-today'])
     expect(part.todayClosed.map((t) => t.id)).toEqual(['t-closed-today'])
     expect(part.quietPool.map((t) => t.id)).toEqual(['t-72h', 't-snoozed-needs', 't-sched-future', 't-someday'])
     expect(part.ignored.map((t) => t.id)).toEqual(['t-ignored'])
@@ -225,6 +278,8 @@ describe('Three-view pure filtering, grouping & sorting logic', () => {
     expect(sortListTasks([a, b, c], 'created').map((t) => t.id)).toEqual(['b', 'c', 'a'])
 
     expect(classifyStatusBucket(a)).toBe('todo_ready')
+    expect(classifyStatusBucket({ ...a, subPhase: 'idea' })).toBe('todo_idea')
+    expect(classifyStatusBucket({ ...a, subPhase: 'draft' })).toBe('todo_draft')
     expect(classifyStatusBucket(b)).toBe('todo_backlog')
 
     expect(
@@ -266,7 +321,7 @@ describe('Three-view pure filtering, grouping & sorting logic', () => {
     expect(classifyScheduleBucket(a)).toBe('unscheduled')
   })
 
-  it('orders overdue -> earliest DDL -> undated newest-created-first across Focus, Kanban, and List (due) and formats createdAt stamp', () => {
+  it('orders overdue -> earliest DDL -> undated most-recently-updated-first across Focus, Kanban, and List (due) and formats createdAt stamp', () => {
     const now = new Date(2026, 10, 25, 18, 0, 0).getTime()
     const overdueOld = mkTask({
       id: 't-overdue-old',
@@ -291,23 +346,40 @@ describe('Three-view pure filtering, grouping & sorting logic', () => {
       title: 'Undated Old',
       priority: 'high',
       createdAt: now - 9 * 86_400_000,
+      updatedAt: now - 9 * 86_400_000,
     })
     const undatedNew = mkTask({
       id: 't-undated-new',
       title: 'Undated New',
       priority: 'low',
       createdAt: now - 30 * 60_000,
+      updatedAt: now - 30 * 60_000,
     })
-    const mixed = [undatedOld, dueSoon, overdueRecent, undatedNew, overdueOld]
-    const expectedOrder = ['t-overdue-old', 't-overdue-recent', 't-due-soon', 't-undated-new', 't-undated-old']
+    const undatedRecentlyEdited = mkTask({
+      id: 't-undated-edited',
+      title: 'Undated Recently Edited',
+      priority: 'normal',
+      createdAt: now - 3 * 86_400_000,
+      updatedAt: now - 5_000,
+    })
+    const mixed = [undatedOld, dueSoon, overdueRecent, undatedNew, undatedRecentlyEdited, overdueOld]
+    const expectedOrder = [
+      't-overdue-old',
+      't-overdue-recent',
+      't-due-soon',
+      't-undated-edited',
+      't-undated-new',
+      't-undated-old',
+    ]
 
     expect(sortTasksByDeadline(mixed).map((t) => t.id)).toEqual(expectedOrder)
     expect(sortListTasks(mixed, 'due').map((t) => t.id)).toEqual(expectedOrder)
     expect(filterKanbanTasks(mixed, now).readyTodos.map((t) => t.id)).toEqual(expectedOrder)
 
     const part = partitionFocusTasks(mixed, now)
-    expect(part.todayTodos.map((t) => t.id)).toEqual(['t-overdue-old', 't-overdue-recent', 't-due-soon'])
-    expect(part.quietPool.map((t) => t.id)).toEqual(['t-undated-new', 't-undated-old'])
+    expect(part.todayTodos).toEqual([])
+    expect(part.attention.map((t) => t.id)).toEqual(['t-overdue-old', 't-overdue-recent', 't-due-soon'])
+    expect(part.quietPool.map((t) => t.id)).toEqual(['t-undated-edited', 't-undated-new', 't-undated-old'])
 
     const todayStamp = formatCreatedStamp(now - 30 * 60_000, now, 'zh')
     expect(todayStamp.label).toContain('今天')
@@ -316,5 +388,37 @@ describe('Three-view pure filtering, grouping & sorting logic', () => {
     const staleStamp = formatCreatedStamp(now - 9 * 86_400_000, now, 'zh')
     expect(staleStamp.label).toContain('9天')
     expect(staleStamp.isStale).toBe(true)
+  })
+
+  it('excludes origin and reference conversations from latestPrimaryConversation so Ready cards keep Start Session CTA', () => {
+    const withOriginOnly = mkTask({
+      id: 't-origin-only',
+      title: 'AI Created Card',
+      conversations: [
+        { taskId: 't-origin-only', conversationId: 'conv-origin', role: 'origin', linkedAt: 1000 },
+        { taskId: 't-origin-only', conversationId: 'conv-ref', role: 'reference', linkedAt: 2000 },
+      ],
+    })
+    expect(latestPrimaryConversation(withOriginOnly)).toBeUndefined()
+
+    const withWorker = mkTask({
+      id: 't-worker',
+      title: 'Worker Card',
+      conversations: [
+        { taskId: 't-worker', conversationId: 'conv-origin', role: 'origin', linkedAt: 1000 },
+        { taskId: 't-worker', conversationId: 'conv-worker', role: 'worker', linkedAt: 2000 },
+      ],
+    })
+    expect(latestPrimaryConversation(withWorker)?.conversationId).toBe('conv-worker')
+
+    const withPrimary = mkTask({
+      id: 't-primary',
+      title: 'Primary Card',
+      conversations: [
+        { taskId: 't-primary', conversationId: 'conv-primary', role: 'primary', linkedAt: 1000 },
+        { taskId: 't-primary', conversationId: 'conv-origin', role: 'origin', linkedAt: 2000 },
+      ],
+    })
+    expect(latestPrimaryConversation(withPrimary)?.conversationId).toBe('conv-primary')
   })
 })

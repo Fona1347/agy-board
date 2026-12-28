@@ -10,7 +10,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "write_to_file|replace_file_content|multi_replace_file_content|run_command|edit_file|write_file|delete_file|send_command_input|ask_question|mcp_agy-board_board_transition|mcp_agy-board_board_update|mcp_agy-board_board_archive|mcp_agy-board_board_delete|mcp_agy[-_]board_(?:agy[-_]board_)?board_(?:transition|update|archive|delete)|board_transition|board_update|board_archive|board_delete",
+        "matcher": "write_to_file|replace_file_content|multi_replace_file_content|run_command|edit_file|write_file|delete_file|send_command_input|ask_question|mcp_agy-board_board_transition|mcp_agy-board_board_update|mcp_agy-board_board_archive|mcp_agy-board_board_delete|mcp_agy[-_]board_(?:agy[-_]board_)?board_(?:transition|update|archive|delete)|board_transition|board_update|board_archive|board_delete|apply_patch|run_terminal_command|create_file|rename_file|move_file|copy_file|execute_command|run_shell_command|write_to_artifact|mcp_.*|board_.*|plan_to_board|^define_subagent$|^invoke_subagent$|^schedule$",
         "hooks": [
           {
             "type": "command",

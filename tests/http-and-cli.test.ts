@@ -88,7 +88,7 @@ describe('HTTP Sidecar API, SSE live sync, CDP Jump, and CLI', () => {
       }),
     })
     expect(createRes.status).toBe(200)
-    const created = (await createRes.json()) as { task: { id: string; refs: Array<{ id: string }> } }
+    const created = (await createRes.json()) as { task: { id: string; approvalDigest: string; planReceipt: string; refs: Array<{ id: string }> } }
 
     // SSE receives revision bump
     const nextChunk = await reader.read()
@@ -99,20 +99,27 @@ describe('HTTP Sidecar API, SSE live sync, CDP Jump, and CLI', () => {
     const blockedDispatch = await fetch(`${base}/api/tasks/dispatch`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ taskId: created.task.id, mode: 'new' }),
+      body: JSON.stringify({ taskId: created.task.id, mode: 'new', planReceipt: created.task.planReceipt }),
     })
     expect(blockedDispatch.status).toBe(409)
+    expect(await blockedDispatch.text()).toContain('confirmation-required')
+    const pending = await (await fetch(`${base}/api/tasks/get?taskId=${created.task.id}`)).json() as typeof created
 
-    await fetch(`${base}/api/tasks/confirm-permission`, {
+    const confirm = (approvalDigest?: string) => fetch(`${base}/api/tasks/confirm-permission`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ taskId: created.task.id }),
+      body: JSON.stringify({ taskId: created.task.id, approvalDigest, planReceipt: pending.task.planReceipt }),
     })
+    expect((await confirm()).status).toBe(409)
+    expect((await confirm('previous')).status).toBe(409)
+    const confirmed = await confirm(created.task.approvalDigest)
+    expect(confirmed.status).toBe(200)
+    const { task } = await confirmed.json() as typeof created
 
     const okDispatch = await fetch(`${base}/api/tasks/dispatch`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ taskId: created.task.id, mode: 'new' }),
+      body: JSON.stringify({ taskId: created.task.id, mode: 'new', planReceipt: task.planReceipt }),
     })
     expect(okDispatch.status).toBe(200)
     const dispJson = (await okDispatch.json()) as { conversationId: string }
@@ -769,10 +776,11 @@ describe('HTTP Sidecar API, SSE live sync, CDP Jump, and CLI', () => {
     const dispRes = await fetch(`${base}/api/tasks/dispatch`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ taskId, mode: 'new' }),
+      body: JSON.stringify({ taskId, mode: 'new', planReceipt: ((await clearReminder.json()) as { task: { planReceipt: string } }).task.planReceipt }),
     })
     expect(dispRes.status).toBe(200)
-    const wtPath = ((await dispRes.json()) as { task: { worktreePath: string } }).task.worktreePath
+    const { task: running } = await dispRes.json() as { task: { worktreePath: string; planReceipt: string } }
+    const wtPath = running.worktreePath
     writeFileSync(join(wtPath, 'index.ts'), 'export const v = 2\n', 'utf8')
 
     const diffRes = await fetch(`${base}/api/tasks/worktree/diff?taskId=${taskId}`)
@@ -782,11 +790,22 @@ describe('HTTP Sidecar API, SSE live sync, CDP Jump, and CLI', () => {
     expect(diffJson.hasChanges).toBe(true)
     expect(diffJson.diff).toContain('export const v = 2')
 
-    const cleanRes = await fetch(`${base}/api/tasks/worktree/cleanup`, {
+    const cleanup = (planReceipt?: string) => fetch(`${base}/api/tasks/worktree/cleanup`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ taskId, force: true }),
+      body: JSON.stringify({ taskId, force: true, planReceipt }),
     })
+    expect((await cleanup(running.planReceipt)).status).toBe(409)
+    const settled = await fetch(`${base}/api/tasks/settle`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ taskId, outcome: 'cancelled' }),
+    })
+    expect(settled.status).toBe(200)
+    const { task: stopped } = await settled.json() as { task: { planReceipt: string } }
+    expect((await cleanup()).status).toBe(409)
+    expect((await cleanup(running.planReceipt)).status).toBe(409)
+    const cleanRes = await cleanup(stopped.planReceipt)
     expect(cleanRes.status).toBe(200)
   })
 
@@ -926,12 +945,18 @@ describe('HTTP Sidecar API, SSE live sync, CDP Jump, and CLI', () => {
     expect(created.task.schedule?.action).toBe('remind')
     const taskId = created.task.id
     const firstNext = created.task.schedule!.nextRunAt!
+    const shown = async () => {
+      const result = await fetch(baseUrl + '/api/tasks/get?taskId=' + encodeURIComponent(taskId))
+      const { task } = await result.json() as { task: { scheduleReceipt: string } }
+      expect(task.scheduleReceipt).toBeTruthy()
+      return { taskId, scheduleReceipt: task.scheduleReceipt }
+    }
 
     // /api/tasks/schedule/run-now (zero-token remind transitions to needs_you/reminder_due)
     const runNowRes = await fetch(`${baseUrl}/api/tasks/schedule/run-now`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ taskId }),
+      body: JSON.stringify(await shown()),
     })
     expect(runNowRes.status).toBe(200)
     const runNowJson = (await runNowRes.json()) as { ok: boolean; task: { phase: string; subPhase: string; schedule?: { runCount: number } } }
@@ -943,14 +968,14 @@ describe('HTTP Sidecar API, SSE live sync, CDP Jump, and CLI', () => {
     const blockedCycleRes = await fetch(`${baseUrl}/api/tasks/schedule/complete-cycle`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ taskId }),
+      body: JSON.stringify(await shown()),
     })
     expect(blockedCycleRes.status).toBe(409)
 
     const cycleRes = await fetch(`${baseUrl}/api/tasks/schedule/complete-cycle`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ taskId, force: true }),
+      body: JSON.stringify({ ...await shown(), force: true }),
     })
     expect(cycleRes.status).toBe(200)
     const cycleJson = (await cycleRes.json()) as { ok: boolean; task: { phase: string } }
@@ -960,7 +985,7 @@ describe('HTTP Sidecar API, SSE live sync, CDP Jump, and CLI', () => {
     const skipCycleRes = await fetch(`${baseUrl}/api/tasks/schedule/skip-cycle`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ taskId }),
+      body: JSON.stringify(await shown()),
     })
     expect(skipCycleRes.status).toBe(200)
     const skipCycleJson = (await skipCycleRes.json()) as { ok: boolean; task: { schedule?: { nextRunAt?: number } } }
@@ -977,7 +1002,7 @@ describe('HTTP Sidecar API, SSE live sync, CDP Jump, and CLI', () => {
     const catchUpSkipRes = await fetch(`${baseUrl}/api/tasks/schedule/catch-up`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ taskId, action: 'skip' }),
+      body: JSON.stringify({ ...await shown(), action: 'skip' }),
     })
     expect(catchUpSkipRes.status).toBe(200)
 
@@ -995,7 +1020,7 @@ describe('HTTP Sidecar API, SSE live sync, CDP Jump, and CLI', () => {
     const clearRes = await fetch(`${baseUrl}/api/tasks/schedule`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ taskId, clear: true }),
+      body: JSON.stringify({ ...await shown(), clear: true }),
     })
     expect(clearRes.status).toBe(200)
     const clearJson = (await clearRes.json()) as { ok: boolean; task: { schedule?: unknown } }
@@ -1034,7 +1059,7 @@ describe('HTTP Sidecar API, SSE live sync, CDP Jump, and CLI', () => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ title: 'HTTP Batch 1', pin: true, workspacePath: join(tmpRoot, 'repo') }),
     })
-    const t1 = (await create1.json()) as { task: { id: string; userMarks?: { pinnedAt?: number } } }
+    const t1 = (await create1.json()) as { task: { id: string; planReceipt: string; userMarks?: { pinnedAt?: number } } }
     expect(t1.task.userMarks?.pinnedAt).toBeTypeOf('number')
 
     const create2 = await fetch(`${base}/api/tasks/create`, {
@@ -1042,7 +1067,7 @@ describe('HTTP Sidecar API, SSE live sync, CDP Jump, and CLI', () => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ title: 'HTTP Batch 2' }),
     })
-    const t2 = (await create2.json()) as { task: { id: string } }
+    const t2 = (await create2.json()) as { task: { id: string; planReceipt: string } }
 
     // Snooze + unsnooze via /api/tasks/marks
     const future = Date.now() + 7_200_000
@@ -1059,25 +1084,51 @@ describe('HTTP Sidecar API, SSE live sync, CDP Jump, and CLI', () => {
     const batchRes = await fetch(`${base}/api/tasks/batch`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ taskIds: [t1.task.id, t2.task.id], action: 'set_sub_phase', subPhase: 'backlog' }),
+      body: JSON.stringify({
+        taskIds: [t1.task.id, t2.task.id], action: 'set_sub_phase', subPhase: 'backlog',
+        planReceipts: { [t1.task.id]: t1.task.planReceipt, [t2.task.id]: t2.task.planReceipt },
+      }),
     })
     expect(batchRes.status).toBe(200)
-    const batchJson = (await batchRes.json()) as { ok: boolean; affectedIds: string[]; tasks: Array<{ subPhase: string }> }
+    const batchJson = (await batchRes.json()) as { ok: boolean; affectedIds: string[]; tasks: Array<{ id: string; subPhase: string; planReceipt: string }> }
     expect(batchJson.ok).toBe(true)
     expect(batchJson.affectedIds).toHaveLength(2)
     expect(batchJson.tasks.every((t) => t.subPhase === 'backlog')).toBe(true)
 
-    // Batch delete returns 409 when one task has an open running execution
-    await fetch(`${base}/api/tasks/dispatch`, {
+    const dispatchBacklog = await fetch(`${base}/api/tasks/dispatch`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ taskId: t1.task.id, mode: 'new' }),
     })
+    expect(dispatchBacklog.ok).toBe(false)
+    expect(await dispatchBacklog.text()).toContain('draft-not-approved')
+    const promoted = await fetch(`${base}/api/tasks/transition`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        taskId: t1.task.id, phase: 'todo', subPhase: 'ready',
+        planReceipt: batchJson.tasks.find(t => t.id === t1.task.id)?.planReceipt,
+      }),
+    })
+    expect(promoted.ok).toBe(true)
+
+    // Batch delete returns 409 when one task has an open running execution
+    const dispatched = await fetch(`${base}/api/tasks/dispatch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ taskId: t1.task.id, mode: 'new', planReceipt: (await promoted.json() as typeof t1).task.planReceipt }),
+    })
+    expect(dispatched.ok).toBe(true)
+    const running = (await dispatched.json()) as typeof t1
     const badBatch = await fetch(`${base}/api/tasks/batch`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ taskIds: [t1.task.id, t2.task.id], action: 'delete' }),
+      body: JSON.stringify({
+        taskIds: [t1.task.id, t2.task.id], action: 'delete',
+        planReceipts: { [t1.task.id]: running.task.planReceipt, [t2.task.id]: batchJson.tasks.find(t => t.id === t2.task.id)?.planReceipt },
+      }),
     })
     expect(badBatch.status).toBe(409)
+    expect(await badBatch.text()).toContain('execution-open')
   })
 })

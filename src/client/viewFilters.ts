@@ -1,4 +1,4 @@
-import type { TaskPriority, TaskRecord } from '../core/types.ts'
+import { hasPlannedTime, type TaskPriority, type TaskRecord } from '../core/types.ts'
 import type { Locale } from './i18n.ts'
 import { sortTasksByDeadline } from './utils.ts'
 
@@ -53,17 +53,25 @@ export function isTaskSnoozed(task: TaskRecord, now: number): boolean {
   return task.userMarks?.snoozedUntil !== undefined && task.userMarks.snoozedUntil > now
 }
 
-export function isFocusTodayTodo(task: TaskRecord, now: number): boolean {
-  if (task.phase !== 'todo') return false
-  if (task.userMarks?.pinnedAt) return true
-  if (task.priority === 'urgent') return true
-  if (task.dueAt !== undefined && task.dueAt <= now + FORTY_EIGHT_HOURS_MS) return true
+// Keep an outstanding alert visible until it has actually been handled.
+// A previously acknowledged reminder must not mask the next deadline.
+export function pendingReminder(task: TaskRecord) {
+  if (task.reminderAt === undefined) return
+  if (task.remindedAt === undefined || task.remindedAt < task.reminderAt ||
+      (task.phase === 'needs_you' && task.subPhase === 'reminder_due')) return task.reminderAt
+}
+
+// "Today" is an explicit choice. A deadline can surface a task without
+// implicitly making that choice or making Remove from Today appear to fail.
+export function focusTodoSection(task: TaskRecord, now: number): 'today' | 'attention' | null {
+  if (task.phase !== 'todo' || task.archivedAt !== undefined || task.userMarks?.laterAt !== undefined ||
+    task.userMarks?.ignoredAt !== undefined || isTaskSnoozed(task, now)) return null
+  if (task.userMarks?.pinnedAt !== undefined) return 'today'
+  if (task.priority === 'urgent' || (task.dueAt !== undefined && task.dueAt <= now + FORTY_EIGHT_HOURS_MS)) return 'attention'
   const eod = endOfLocalDay(now)
-  if (task.reminderAt !== undefined && task.reminderAt <= eod) return true
-  if (task.schedule?.enabled && task.schedule.nextRunAt !== undefined && task.schedule.nextRunAt <= eod) {
-    return true
-  }
-  return false
+  if ((pendingReminder(task) ?? Infinity) <= eod || (task.schedule?.snoozedReminderAt ?? Infinity) <= eod) return 'attention'
+  if (task.schedule?.enabled && task.schedule.nextRunAt !== undefined && task.schedule.nextRunAt <= eod) return 'attention'
+  return null
 }
 
 export function isFocusPrimaryTask(task: TaskRecord, now: number): boolean {
@@ -72,7 +80,7 @@ export function isFocusPrimaryTask(task: TaskRecord, now: number): boolean {
   if (isTaskSnoozed(task, now)) return false
   if (task.phase === 'needs_you') return true
   if (task.phase === 'active' || task.phase === 'on_hold') return true
-  if (task.phase === 'todo') return isFocusTodayTodo(task, now)
+  if (task.phase === 'todo') return focusTodoSection(task, now) !== null
   if (task.phase === 'closed') {
     const completed = task.completedAt ?? task.updatedAt
     return completed >= startOfLocalDay(now)
@@ -84,6 +92,7 @@ export interface FocusPartition {
   needsYou: TaskRecord[]
   inProgress: TaskRecord[]
   todayTodos: TaskRecord[]
+  attention: TaskRecord[]
   todayClosed: TaskRecord[]
   quietPool: TaskRecord[]
   ignored: TaskRecord[]
@@ -94,6 +103,7 @@ export function partitionFocusTasks(tasks: readonly TaskRecord[], now: number): 
   const needsYou: TaskRecord[] = []
   const inProgress: TaskRecord[] = []
   const todayTodos: TaskRecord[] = []
+  const attention: TaskRecord[] = []
   const todayClosed: TaskRecord[] = []
   const quietPool: TaskRecord[] = []
   const ignored: TaskRecord[] = []
@@ -115,11 +125,10 @@ export function partitionFocusTasks(tasks: readonly TaskRecord[], now: number): 
     } else if (task.phase === 'active' || task.phase === 'on_hold') {
       inProgress.push(task)
     } else if (task.phase === 'todo') {
-      if (isFocusTodayTodo(task, now)) {
-        todayTodos.push(task)
-      } else {
-        quietPool.push(task)
-      }
+      const section = focusTodoSection(task, now)
+      if (section === 'today') todayTodos.push(task)
+      else if (section === 'attention') attention.push(task)
+      else quietPool.push(task)
     } else if (task.phase === 'closed') {
       if ((task.completedAt ?? task.updatedAt) >= sod) {
         todayClosed.push(task)
@@ -131,10 +140,52 @@ export function partitionFocusTasks(tasks: readonly TaskRecord[], now: number): 
     needsYou: sortTasksByDeadline(needsYou),
     inProgress: sortTasksByDeadline(inProgress),
     todayTodos: sortTasksByDeadline(todayTodos),
+    attention: sortTasksByDeadline(attention),
     todayClosed: [...todayClosed].sort((a, b) => (b.completedAt ?? b.updatedAt) - (a.completedAt ?? a.updatedAt)),
     quietPool: sortTasksByDeadline(quietPool),
     ignored,
   }
+}
+
+export function nextAttentionAt(task: TaskRecord, now: number): number | undefined {
+  if (isTaskSnoozed(task, now)) return task.userMarks!.snoozedUntil
+  if (task.dueAt !== undefined && task.dueAt < now) return task.dueAt
+  const times = [task.dueAt, pendingReminder(task), task.schedule?.snoozedReminderAt,
+    task.schedule?.enabled ? task.schedule.nextRunAt ?? task.schedule.at : undefined]
+    .filter((at): at is number => at !== undefined)
+  return times.length ? Math.min(...times) : undefined
+}
+
+/** A manual sequence is a plan, not a change to deadlines. If it no longer
+ * represents time order there is no honest place for a now marker. */
+export function timelinePosition(items: readonly TaskRecord[], now: number) {
+  let prior = -Infinity
+  let firstFuture: string | undefined
+  let lastTimed: string | undefined
+  for (const task of items) {
+    const at = nextAttentionAt(task, now) ?? Infinity
+    if (at < prior) return
+    prior = at
+    if (!Number.isFinite(at)) continue
+    lastTimed = task.id
+    if (at >= now && firstFuture === undefined) firstFuture = task.id
+  }
+  if (firstFuture) return { id: firstFuture, edge: 'before' as const }
+  if (lastTimed) return { id: lastTimed, edge: 'after' as const }
+}
+
+export function splitQuietPool(tasks: readonly TaskRecord[], now: number) {
+  const queue: TaskRecord[] = []
+  const dated: TaskRecord[] = []
+  const later: TaskRecord[] = []
+  for (const task of tasks) {
+    if (hasPlannedTime(task, now)) dated.push(task)
+    else if (task.userMarks?.laterAt !== undefined) later.push(task)
+    else queue.push(task)
+  }
+  dated.sort((a, b) => (nextAttentionAt(a, now) ?? Infinity) - (nextAttentionAt(b, now) ?? Infinity))
+  later.sort((a, b) => b.userMarks!.laterAt! - a.userMarks!.laterAt!)
+  return { queue, dated, later }
 }
 
 export interface KanbanFiltered {
@@ -143,6 +194,7 @@ export interface KanbanFiltered {
   onHold: TaskRecord[]
   readyTodos: TaskRecord[]
   recentClosed: TaskRecord[]
+  laterCount: number
   backlogCount: number
   scheduledFutureCount: number
   olderClosedCount: number
@@ -156,6 +208,7 @@ export function filterKanbanTasks(tasks: readonly TaskRecord[], now: number): Ka
   const onHold: TaskRecord[] = []
   const readyTodos: TaskRecord[] = []
   const recentClosed: TaskRecord[] = []
+  let laterCount = 0
   let backlogCount = 0
   let scheduledFutureCount = 0
   let olderClosedCount = 0
@@ -170,6 +223,10 @@ export function filterKanbanTasks(tasks: readonly TaskRecord[], now: number): Ka
     } else if (task.phase === 'on_hold') {
       onHold.push(task)
     } else if (task.phase === 'todo') {
+      if (task.userMarks?.laterAt !== undefined) {
+        laterCount += 1
+        continue
+      }
       if (task.subPhase === 'backlog') {
         backlogCount += 1
         continue
@@ -200,6 +257,7 @@ export function filterKanbanTasks(tasks: readonly TaskRecord[], now: number): Ka
     readyTodos: sortTasksByDeadline(readyTodos),
     recentClosed: [...recentClosed].sort((a, b) => (b.completedAt ?? b.updatedAt) - (a.completedAt ?? a.updatedAt)),
     backlogCount,
+    laterCount,
     scheduledFutureCount,
     olderClosedCount,
   }
@@ -271,10 +329,13 @@ export function classifyScheduleBucket(task: TaskRecord): ScheduleBucketKey {
   return 'unscheduled'
 }
 
-export type StatusBucketKey = 'needs_you' | 'active' | 'on_hold' | 'todo_ready' | 'todo_backlog' | 'closed'
+export type StatusBucketKey = 'needs_you' | 'active' | 'on_hold' | 'todo_idea' | 'todo_draft' | 'todo_ready' | 'todo_backlog' | 'later' | 'closed'
 
 export function classifyStatusBucket(task: TaskRecord): StatusBucketKey {
+  if (task.phase === 'todo' && task.userMarks?.laterAt !== undefined) return 'later'
   if (task.phase === 'todo') {
+    if (task.subPhase === 'idea') return 'todo_idea'
+    if (task.subPhase === 'draft') return 'todo_draft'
     return task.subPhase === 'backlog' ? 'todo_backlog' : 'todo_ready'
   }
   return task.phase
