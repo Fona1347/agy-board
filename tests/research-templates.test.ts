@@ -147,6 +147,20 @@ describe('Native research templates', () => {
     expect(extra.dependencies).toEqual(['s3'])
   })
 
+  it('preserves independent research stages when adding, moving and deleting an appointment', () => {
+    const task = fx.service.instantiateResearch(project())
+    fx.service.updateSubgoal(task.id, 's2', { dependencies: [] })
+    const added = fx.service.addSubgoal(task.id, { title: 'Appointment', assignee: 'human' })
+    const id = added.subgoals.at(-1)!.id
+    const dependencies = (plan: TaskRecord) => plan.subgoals.map(s => [s.id, s.dependencies])
+    expect(dependencies(added)).toEqual([['s1', []], ['s2', []], ['s3', ['s2']], [id, []]])
+
+    const moved = fx.service.reorderSubgoals(task.id, ['s1', id, 's2', 's3'])
+    expect(dependencies(moved)).toEqual([['s1', []], [id, []], ['s2', []], ['s3', ['s2']]])
+    const removed = fx.service.deleteSubgoal(task.id, id)
+    expect(dependencies(removed)).toEqual([['s1', []], ['s2', []], ['s3', ['s2']]])
+  })
+
   it('only schedules an offline appointment on handoff and cancels it when it is finished early', async () => {
     const input = project(2)
     const task = fx.service.instantiateResearch(input)

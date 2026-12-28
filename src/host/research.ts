@@ -122,8 +122,9 @@ export function reuseResearchTask(db: BoardDatabase, taskId: string, locale: Res
 export function updateResearchPlan(db: BoardDatabase, previous: TaskRecord): void {
   if (!previous.research || previous.research.group) return
   const current = db.getTask(previous.id)!
-  const linear = previous.subgoals.every((s, i, all) =>
-    !s.dependencies.length || (s.dependencies.length === 1 && i > 0 && s.dependencies[0] === all[i - 1].id))
+  const linear = previous.subgoals.every((s, i, all) => i === 0
+    ? s.dependencies.length === 0
+    : s.dependencies.length === 1 && s.dependencies[0] === all[i - 1].id)
   const oldIds = new Set(previous.subgoals.map((s) => s.id))
   const simple = linear && current.subgoals.every((s) => oldIds.has(s.id) || !s.dependencies.length)
   const assign = db.db.prepare(`UPDATE task_subgoals SET research_json=?, sandbox_dir=?, dependencies_json=?,
